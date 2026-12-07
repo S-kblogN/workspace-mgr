@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::Local;
 use serde::Serialize;
 
 use crate::config::{CONFIG_NAME, Config, S3Config};
@@ -871,7 +870,7 @@ pub fn create_task(options: &TaskCreateOptions) -> Result<TaskCreateReport> {
         TaskKind::Deliverable => {
             let timestamp = match &options.timestamp {
                 Some(value) => value.clone(),
-                None => Local::now().format("%Y%m%d-%H%M%S").to_string(),
+                None => crate::timestamp::local_task_timestamp(),
             };
             let task_id = build_task_id(options.kind, &options.slug, Some(&timestamp))?;
             let task_dir = repo.root.join(&task_id);
