@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -127,7 +126,7 @@ fn validate_archive_completion(
         if review.number == 0
             || !numbers.insert(review.number)
             || !branches.contains(&review.branch)
-            || chrono::DateTime::parse_from_rfc3339(&review.merged_at).is_err()
+            || !crate::timestamp::is_rfc3339(&review.merged_at)
             || !valid_oid(&review.merge_commit)
             || !valid_oid(&review.head_commit)
         {
@@ -554,7 +553,7 @@ pub fn validate_task_timestamp(timestamp: &str) -> Result<()> {
             .bytes()
             .enumerate()
             .all(|(index, byte)| index == 8 || byte.is_ascii_digit());
-    if !shape_is_valid || NaiveDateTime::parse_from_str(timestamp, "%Y%m%d-%H%M%S").is_err() {
+    if !shape_is_valid || jiff::civil::DateTime::strptime("%Y%m%d-%H%M%S", timestamp).is_err() {
         return Err(Error::message(
             "timestamp must be a valid local date and time using YYYYMMDD-HHMMSS",
         ));

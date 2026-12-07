@@ -5,6 +5,14 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Security
+
+- Update rustls, rustls-webpki, webpki-roots, serde_json and url to releases
+  that fix their published RustSec advisories.
+- Replace the unmaintained chrono dependency (RUSTSEC-2026-0543) with jiff.
+  Timestamp formats written to task identifiers, cloud-usage records, S3
+  signatures and archive receipts are unchanged.
+
 ## [0.8.11] - 2026-10-08
 
 ### Fixed
