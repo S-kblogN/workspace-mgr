@@ -202,6 +202,7 @@ mod tests {
         NextTimeout {
             after: TransportDuration::Exact(Duration::from_secs(60)),
             reason: Timeout::RecvResponse,
+            ..NextTimeout::default()
         }
     }
 
@@ -225,7 +226,13 @@ mod tests {
 
     #[test]
     fn interruptions_reduce_the_original_deadline_and_preserve_its_reason() {
-        let initial = timeout();
+        // A forwarding layer passes the per-read and per-write limits through
+        // unchanged; only the transport performing I/O applies them.
+        let initial = NextTimeout {
+            per_read: Some(TransportDuration::Exact(Duration::from_secs(5))),
+            per_write: Some(TransportDuration::Exact(Duration::from_secs(7))),
+            ..timeout()
+        };
         let mut transport = ReadResumingTransport {
             delegate: StubTransport::new([
                 ReadOutcome::Io(ErrorKind::Interrupted),
@@ -239,6 +246,9 @@ mod tests {
         assert!(observed[2].after < observed[0].after);
         assert!(observed[2].after <= observed[1].after);
         assert!(observed.iter().all(|value| value.reason == initial.reason));
+        assert!(observed.iter().all(|value| {
+            value.per_read == initial.per_read && value.per_write == initial.per_write
+        }));
 
         let mut expired = ReadResumingTransport {
             delegate: StubTransport::new([ReadOutcome::Io(ErrorKind::Interrupted)]),
@@ -247,6 +257,7 @@ mod tests {
             .await_input(NextTimeout {
                 after: TransportDuration::Exact(Duration::ZERO),
                 reason: Timeout::Global,
+                ..NextTimeout::default()
             })
             .unwrap_err();
         assert!(matches!(error, Error::Timeout(Timeout::Global)));
@@ -259,6 +270,7 @@ mod tests {
             .await_input(NextTimeout {
                 after: TransportDuration::Exact(Duration::from_millis(1)),
                 reason: Timeout::RecvResponse,
+                ..NextTimeout::default()
             })
             .unwrap_err();
         assert!(matches!(error, Error::Timeout(Timeout::RecvResponse)));
@@ -277,6 +289,7 @@ mod tests {
         let unlimited = NextTimeout {
             after: TransportDuration::NotHappening,
             reason: Timeout::Global,
+            ..NextTimeout::default()
         };
         assert!(transport.await_input(unlimited).unwrap());
         assert_eq!(transport.delegate.read_timeouts, vec![unlimited; 5]);
