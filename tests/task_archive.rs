@@ -197,6 +197,48 @@ fn archive_keeps_a_branch_with_an_open_pr_to_another_base_active() {
     assert!(!workplace.join(DESTINATION).exists());
 }
 
+#[test]
+fn archive_and_adoption_require_a_synchronized_shared_checkout() {
+    let (fixture, merged) = managed_fixture(false);
+    let gh = fake_gh(&fixture, &merged, false);
+    let (workplace, manifest) = organizer(&fixture, &[DONE, DESTINATION]);
+    std::fs::write(fixture.seed.join("upstream.md"), "newer upstream\n").unwrap();
+    fixture.commit_seed("Advance the shared branch");
+
+    let manifest = manifest.to_str().unwrap();
+    let stale = "archive requires a synchronized shared checkout";
+    rejected(&fixture.shared, &gh, &["archive", "--dry-run"], stale);
+    rejected(
+        &workplace,
+        &gh,
+        &["archive", DONE, "--manifest", manifest],
+        stale,
+    );
+    let stale = "task adoption requires a synchronized shared checkout";
+    let adopt = [
+        "task",
+        "adopt",
+        DONE,
+        "--title",
+        "Stale adoption",
+        "--purpose",
+        "Adoption must begin from the current shared branch",
+        "--dry-run",
+    ];
+    rejected(&fixture.shared, &gh, &adopt, stale);
+    assert!(workplace.join(DONE).is_dir());
+    assert!(!workplace.join(DESTINATION).exists());
+
+    workspace(&fixture.shared, ["refresh"]);
+    let applied = json(&archive(
+        &workplace,
+        &gh,
+        &["archive", DONE, "--manifest", manifest],
+    ));
+    assert_eq!(applied["tasks"][0]["destination"], DESTINATION);
+    assert!(workplace.join(DESTINATION).is_dir());
+}
+
 fn organizer(fixture: &GitFixture, scopes: &[&str]) -> (PathBuf, PathBuf) {
     let mut args = vec![
         "task",

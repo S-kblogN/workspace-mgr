@@ -266,8 +266,10 @@ tasks and no timestamped task directory or separate worktree. Because
 there is no deliverable task directory, the exact user-authorized manifest
 scopes are the infrastructure task's write boundary. Reading outside them is
 allowed for context; writing outside them is not.
-Creation requires the shared HEAD to match the fetched base revision; run
-`refresh` first when the shared checkout is behind.
+Creating, adopting, renaming or archiving a task requires the local shared
+branch to match the fetched base revision; run `refresh` first when the shared
+checkout is behind. Changing an existing task does not add this requirement;
+infrastructure planning and publication keep their own current-base check.
 
 ```sh
 task_manifest=/absolute/path/reported/by/task-create

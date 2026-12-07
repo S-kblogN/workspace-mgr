@@ -943,13 +943,12 @@ pub fn create_task(options: &TaskCreateOptions) -> Result<TaskCreateReport> {
         &base_oid,
         &format!("{}/{}", config.git.remote, config.git.branch),
     )?;
-    if options.kind == TaskKind::Infrastructure
-        && repo.optional_oid("HEAD")?.as_deref() != Some(&base_oid)
-    {
-        return Err(Error::message(
-            "shared main checkout is behind or differs from the fetched base; run workspace-mgr refresh before creating an infrastructure task",
-        ));
-    }
+    repo.require_synchronized(
+        &config.git.remote,
+        &config.git.branch,
+        &base_oid,
+        "task creation",
+    )?;
     let manifest = TaskManifest {
         schema_version: TASK_SCHEMA_VERSION,
         kind: options.kind,

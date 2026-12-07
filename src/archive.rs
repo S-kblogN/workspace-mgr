@@ -137,6 +137,7 @@ pub fn archive(options: &ArchiveOptions) -> Result<ArchiveReport> {
         &base_oid,
         &format!("{}/{}", config.git.remote, config.git.branch),
     )?;
+    repo.require_synchronized(&config.git.remote, &config.git.branch, &base_oid, "archive")?;
     let sources = task_sources(&repo, &options.paths)?;
     let mut prepared = Vec::new();
     let mut skipped = Vec::new();

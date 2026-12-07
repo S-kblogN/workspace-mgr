@@ -118,6 +118,12 @@ pub fn rename(options: &TaskRenameOptions) -> Result<TaskRenameReport> {
         &remote_base_oid,
         &format!("{}/{}", task.remote, task.base_branch),
     )?;
+    task_repo.require_synchronized(
+        &task.remote,
+        &task.base_branch,
+        &remote_base_oid,
+        "task rename",
+    )?;
     let remote_branch_oid = inspect_remote_task(&task_repo, &task, &remote_base_oid)?;
     validate_paths(
         &task_repo,

@@ -105,6 +105,23 @@ pub fn adopt(options: &ArchiveAdoptionOptions) -> Result<AdoptionReport> {
             "legacy adoption path escapes the infrastructure task's declared scopes",
         ));
     }
+    // Adoption registers a task identity, so it starts from the current shared
+    // branch, which may already require a newer workspace-mgr than the local
+    // checkout declares.
+    repo.validate_remote_name(&config.git.remote)?;
+    repo.validate_branch(&config.git.branch)?;
+    let base = repo.fetch_branch(&config.git.remote, &config.git.branch)?;
+    require_supported_cli_at(
+        &repo,
+        &base,
+        &format!("{}/{}", config.git.remote, config.git.branch),
+    )?;
+    repo.require_synchronized(
+        &config.git.remote,
+        &config.git.branch,
+        &base,
+        "task adoption",
+    )?;
     let next = TaskManifest {
         schema_version: 2,
         kind: TaskKind::Deliverable,
@@ -128,12 +145,6 @@ pub fn adopt(options: &ArchiveAdoptionOptions) -> Result<AdoptionReport> {
     let (review, legacy_branch, already) = if let Some(number) = options.pull_request {
         // The optional reviewed-adoption path retains its existing verification
         // and record format. Metadata-only adoption never enters this path.
-        let base = repo.fetch_branch(&config.git.remote, &config.git.branch)?;
-        require_supported_cli_at(
-            &repo,
-            &base,
-            &format!("{}/{}", config.git.remote, config.git.branch),
-        )?;
         let host = archive::hosting_repository(&repo, &config.git.remote)?;
         let (review, legacy_branch) = legacy_review(&repo, &config, &host, number, &base)?;
         let record = LegacyRecord {

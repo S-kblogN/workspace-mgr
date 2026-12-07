@@ -5,6 +5,16 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- `task create`, `task adopt`, `task rename` and `archive` now require a
+  synchronized shared checkout. After fetching the configured base branch they
+  refuse, including with `--dry-run`, unless the local shared branch equals the
+  fetched revision, and direct the agent to `workspace-mgr refresh`. Previously
+  only infrastructure task creation made this check. Commands that change an
+  existing task, such as `plan`, `publish` and storage commands, and
+  `archive --cancel` are unaffected.
+
 ## [0.8.11] - 2026-10-08
 
 ### Fixed
