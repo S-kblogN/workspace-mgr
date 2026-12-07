@@ -5,6 +5,8 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-07
+
 ### Changed
 
 - `task create`, `task adopt`, `task rename` and `archive` now require a
