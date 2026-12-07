@@ -279,10 +279,7 @@ fn merged_proof(
         .merge_commit
         .as_ref()
         .ok_or_else(|| Error::message("merged PR has no merge commit"))?;
-    if chrono::DateTime::parse_from_rfc3339(timestamp).is_err()
-        || !oid(&merge.oid)
-        || !oid(&pr.head_ref_oid)
-    {
+    if !crate::timestamp::is_rfc3339(timestamp) || !oid(&merge.oid) || !oid(&pr.head_ref_oid) {
         return Err(Error::message(
             "merged PR has invalid exact commit evidence",
         ));

@@ -249,7 +249,7 @@ fn legacy_review(
         || pr.state != "MERGED"
         || pr.is_cross_repository
         || pr.base_ref_name != config.git.branch
-        || chrono::DateTime::parse_from_rfc3339(&merged_at).is_err()
+        || !crate::timestamp::is_rfc3339(&merged_at)
         || !valid_oid(&merge.oid)
         || !valid_oid(&pr.head_ref_oid)
         || !archive::ancestor(repo, &merge.oid, base)?
