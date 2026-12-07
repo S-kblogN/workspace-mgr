@@ -5,7 +5,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
@@ -748,7 +747,9 @@ impl CloudUsageState {
 }
 
 pub(crate) fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
 pub(crate) fn state_path(state_dir: &Path) -> PathBuf {
@@ -3500,7 +3501,7 @@ mod tests {
         assert_eq!(pending.limit_bytes, 15);
         assert_eq!(pending.projected.total_bytes, 20);
         assert!(pending.remote_target_oid.is_none());
-        assert!(chrono::DateTime::parse_from_rfc3339(&pending.measured_at).is_ok());
+        assert!(crate::timestamp::is_rfc3339(&pending.measured_at));
         save_state(&state_dir, &state).unwrap();
         let raw = fs::read_to_string(state_path(&state_dir)).unwrap();
         let json: serde_json::Value = serde_json::from_str(&raw).unwrap();

@@ -1147,7 +1147,9 @@ impl S3Client {
             (plan.method, &plan.path, &query),
             &mut headers,
             &sha256,
-            &chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
+            &jiff::Timestamp::now()
+                .strftime("%Y%m%dT%H%M%SZ")
+                .to_string(),
         );
         let mut request = ureq::http::Request::builder().method(plan.method).uri(uri);
         for (name, value) in headers {
@@ -1753,17 +1755,14 @@ fn typed_object(node: &XmlNode) -> S3Result<Value> {
 /// microseconds. Existing receipt bytes are immutable; normalize only freshly
 /// received metadata before comparing it with the historical snapshot.
 pub(crate) fn normalize_timestamp(value: &str) -> S3Result<String> {
-    let date = chrono::DateTime::parse_from_rfc3339(value)
-        .or_else(|_| chrono::DateTime::parse_from_rfc2822(value))
-        .map_err(|_| S3Error::local("S3 history contains an invalid timezone-aware timestamp"))?
-        .with_timezone(&chrono::Utc);
-    let mut result = date.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let micros = date.timestamp_subsec_micros();
-    if micros != 0 {
-        result.push_str(&format!(".{micros:06}"));
-    }
-    result.push_str("+00:00");
-    Ok(result)
+    let date = crate::timestamp::parse_rfc3339(value)
+        .or_else(|| {
+            jiff::fmt::rfc2822::parse(value)
+                .ok()
+                .map(|date| date.timestamp())
+        })
+        .ok_or_else(|| S3Error::local("S3 history contains an invalid timezone-aware timestamp"))?;
+    Ok(crate::timestamp::utc_isoformat(date))
 }
 
 fn xml_escape(value: &str) -> String {
@@ -2278,9 +2277,10 @@ fn process_credentials(command: &str) -> Result<Credentials> {
         ));
     }
     if let Some(expiration) = value["Expiration"].as_str() {
-        let expiration = chrono::DateTime::parse_from_rfc3339(expiration)
-            .map_err(|_| Error::message("AWS credential_process returned an invalid expiration"))?;
-        if expiration <= chrono::Utc::now() {
+        let expired = crate::timestamp::rfc3339_has_passed(expiration).ok_or_else(|| {
+            Error::message("AWS credential_process returned an invalid expiration")
+        })?;
+        if expired {
             return Err(Error::message(
                 "AWS credential_process returned expired credentials",
             ));

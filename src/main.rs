@@ -48,6 +48,7 @@ mod task_approval;
 mod task_catalog;
 mod task_rename;
 mod task_upgrade;
+mod timestamp;
 mod transaction;
 mod update;
 
