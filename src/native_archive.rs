@@ -11,7 +11,6 @@ use std::thread;
 use std::time::Duration;
 
 use base64::Engine;
-use chrono::{DateTime, SecondsFormat, Utc};
 use md5::Md5;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -223,15 +222,9 @@ fn timestamp(value: &Value) -> Result<String> {
     let raw = value
         .as_str()
         .ok_or_else(|| message("S3 history contains no timezone-aware timestamp"))?;
-    let date = DateTime::parse_from_rfc3339(raw)
-        .map_err(|_| message("S3 history contains an invalid timestamp"))?
-        .with_timezone(&Utc);
-    let format = if date.timestamp_subsec_micros() == 0 {
-        SecondsFormat::Secs
-    } else {
-        SecondsFormat::Micros
-    };
-    Ok(date.to_rfc3339_opts(format, false))
+    let date = crate::timestamp::parse_rfc3339(raw)
+        .ok_or_else(|| message("S3 history contains an invalid timestamp"))?;
+    Ok(crate::timestamp::utc_isoformat(date))
 }
 fn relative_path(raw: &str) -> Result<&str> {
     if raw.is_empty()
