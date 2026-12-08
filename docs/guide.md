@@ -794,9 +794,17 @@ refresh to finish the durable queue. Group progress is printed to stderr.
 `storage.purge.deleted` lists only versions the provider deleted in this run,
 and `storage.purge.already_absent` lists queued versions that were already
 gone. A fetch or ref listing that cannot reach the Git remote during cleanup
-is repeated up to three times; one that has not finished after 60 seconds is
-stopped and counts as such a failure, and stderr says that cleanup is waiting
-for the remote once an answer takes more than 10 seconds. Cleanup never recreates a missing archive
+is repeated up to three times. A ref listing that has not finished after 60
+seconds, or a fetch that has not finished after 10 minutes, is stopped and
+counts as such a failure, and stderr says that cleanup is waiting for the
+remote once an answer takes more than 10 seconds. A remote that never answers
+therefore holds a question for a little over 4 minutes (ref listing) or 40
+minutes (fetch). The check of a retained archive destination's binding, in
+cleanup and in the archive command, is stopped after 60 seconds and not
+repeated. These limits include any
+credential prompt, so use an SSH agent, keychain or credential helper; a
+helper of a stopped Git command, such as `ssh`, may stay until its own
+timeout. Cleanup never recreates a missing archive
 registry binding: when the Git binding of a published archive is absent on the
 remote, that prefix is refused and nothing under it is deleted.
 

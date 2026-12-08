@@ -1612,12 +1612,30 @@ and before the prefix is reported clean, it lists the destination again and
 requires every row to equal the verified ones, reads the registry again, has
 the Git remote confirm the binding and the shared branch, and finally lists
 the source prefix. A fetch or ref listing that cannot reach the Git remote is
-repeated up to three times with backoff. One that has not finished after 60
-seconds is stopped and counts as such a failure; once an answer takes more
-than 10 seconds, a line on stderr says that cleanup is waiting for the Git
-remote. When the Git binding of a published
-archive is missing on the remote, cleanup of that prefix is refused; the
-binding is never recreated in order to delete.
+repeated up to three times with backoff. A ref listing that has not finished
+after 60 seconds, or a fetch that has not finished after 10 minutes, is
+stopped and counts as such a failure, so a remote that never answers holds a
+question for four attempts and about 9 seconds of backoff: a little over 4
+minutes for a ref listing, a little over 40 minutes for a fetch. Once an
+answer takes more than 10 seconds, a line on stderr says that cleanup is
+waiting for the Git remote. The ref listing that checks the binding of a
+retained archive destination, in cleanup and in the archive command, is
+stopped after 60 seconds too, and is the exception: it is asked once and its
+failure is not repeated.
+
+A stopped Git command is asked to end and killed 2 seconds later if it is
+still running; nothing it wrote is used. The limit includes any credential,
+passphrase or host-key prompt: a prompt answered within the limit works as
+before, so an SSH agent, keychain or credential helper is recommended. Only
+Git itself is stopped. A helper it started, such as `ssh`, may stay until its
+own timeout, and a prompt it left on the terminal no longer answers anything.
+A fetch that fails because a ref of the local repository is locked is neither
+repeated nor reported as an unreachable remote: the error is Git's message,
+with the advice to check for another running Git process and otherwise remove
+the stale lock file, which workspace-mgr never does itself.
+
+When the Git binding of a published archive is missing on the remote, cleanup
+of that prefix is refused; the binding is never recreated in order to delete.
 
 Up to eight unrelated source-prefix groups are cleaned at once; a prefix
 inside another one, or archived onward from another archive's destination,

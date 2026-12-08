@@ -847,7 +847,7 @@ fn bound_destination_receipts(
         // A cleanup run stops a fetch that hangs and repeats it.
         Some(run) => run.protection_refs(
             || {
-                repo.run_within(crate::purge_run::network_limit(), claims)
+                repo.run_within(crate::purge_run::fetch_limit(), claims)
                     .map(drop)
             },
             list_claims,

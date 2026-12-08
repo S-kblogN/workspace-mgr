@@ -3073,6 +3073,82 @@ fn a_retained_destination_whose_binding_cannot_be_asked_for_fails_as_unreachable
 
 #[cfg(unix)]
 #[test]
+fn claim_discovery_of_a_run_stops_a_fetch_that_hangs_and_repeats_it() {
+    use crate::purge_run::tests::{
+        ATTEMPTS, hang_round_trips, reset_network_times, round_trips, set_network_times,
+    };
+    use std::time::{Duration, Instant};
+
+    let fixture = cleanup_run_fixture(|_| {});
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let client = run.client(&fixture.repo).unwrap();
+    let hung = hang_round_trips(&fixture.repo, fixture._directory.path());
+    // The limit of a fetch, not that of a ref listing.
+    set_network_times(
+        Duration::from_secs(40),
+        Duration::from_secs(1),
+        Duration::from_secs(40),
+    );
+    let started = Instant::now();
+    let error = bound_destination_receipts(client, &fixture.repo, Some(&run))
+        .map(drop)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    reset_network_times();
+    let attempts = round_trips(&hung);
+    // The calls that still hang end with their log.
+    fs::remove_file(&hung).unwrap();
+    // The remote stays silent for about a minute, which is what a fetch
+    // without a limit takes.
+    assert!(elapsed < Duration::from_secs(40), "{elapsed:?}");
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("git fetch was stopped after 1 s"),
+        "{error}"
+    );
+    assert_eq!(attempts, ATTEMPTS);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_binding_check_of_a_retained_destination_stops_a_listing_that_hangs() {
+    use crate::purge_run::tests::{
+        hang_round_trips, reset_network_times, round_trips, set_network_times,
+    };
+    use std::time::{Duration, Instant};
+
+    let fixture = cleanup_run_fixture(|_| {});
+    let hung = hang_round_trips(&fixture.repo, fixture._directory.path());
+    // The limit of a ref listing, not that of a fetch.
+    set_network_times(
+        Duration::from_secs(1),
+        Duration::from_secs(40),
+        Duration::from_secs(40),
+    );
+    let started = Instant::now();
+    let error =
+        crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt)
+            .unwrap_err();
+    let elapsed = started.elapsed();
+    reset_network_times();
+    let attempts = round_trips(&hung);
+    fs::remove_file(&hung).unwrap();
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("git ls-remote was stopped after 1 s"),
+        "{error}"
+    );
+    // This check is asked once: it is not repeated.
+    assert_eq!(attempts, 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn cleanup_never_recreates_a_missing_binding_to_delete_source_versions() {
     let fixture = cleanup_run_fixture(|_| panic!("the source must not be listed"));
     let reference = crate::archive_registry::binding_ref(&fixture.receipt).unwrap();

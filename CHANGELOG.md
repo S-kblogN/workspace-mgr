@@ -49,11 +49,33 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   bindings that protect archive destinations; the final error is Git's own
   message. Groups that run together no longer fetch those bindings at the same
   time, which Git fails when two fetches lock the same local ref.
-- A fetch or ref listing of cleanup that has not finished after 60 seconds is
-  stopped and counts as a failed attempt, so a connection to the Git remote
-  that hangs no longer holds every waiting group for minutes; the final error
-  says that `git fetch` or `git ls-remote` was stopped, and a line on stderr
-  says that cleanup is waiting once a question is unanswered for 10 seconds.
+- A Git network call of cleanup has a time limit: a ref listing
+  (`git ls-remote`) that has not finished after 60 seconds and a fetch that
+  has not finished after 10 minutes are stopped and count as a failed attempt.
+  A connection to the Git remote that hangs therefore holds the waiting groups
+  for a bounded time instead of without limit: four attempts and about 9
+  seconds of backoff, which is a little over 4 minutes for a ref listing and a
+  little over 40 minutes for a fetch. The final error says that `git fetch` or
+  `git ls-remote` was stopped, and a line on stderr says that cleanup is
+  waiting once a question is unanswered for 10 seconds. The ref listing that
+  checks the binding of a retained archive destination, in cleanup and in the
+  archive command, is stopped after 60 seconds as well and is asked once, not
+  repeated. A stopped Git command is first asked to end, so that it
+  removes its own lock files, and killed 2 seconds later if it is still
+  running; its output is never used.
+- The time limit of these calls includes any credential, passphrase or
+  host-key prompt, which still works when answered within the limit. An SSH
+  agent, keychain or credential helper is recommended for cleanup. Only the
+  Git command is stopped: a helper it started, such as `ssh`, may stay until
+  its own timeout, and a prompt it left on the terminal answers nothing.
+- A Git command of cleanup that exited while a process it started still holds
+  its output open fails as "exited ... but its output did not end" and is
+  repeated like an unreachable remote, instead of being waited for.
+- A cleanup fetch that fails because a ref of the local repository is locked
+  ("cannot lock ref", "Unable to create '....lock'") is no longer repeated or
+  reported as an unreachable remote. The error is Git's message with the
+  advice to check for another running Git process and, if there is none, to
+  remove the stale lock file. workspace-mgr never removes a lock file.
 - The error for a receipt that is not published on the shared branch includes
   Git's answer instead of only "requires ... its exact published Git receipt".
 - The cleanup report's `deleted` lists only versions the provider deleted in

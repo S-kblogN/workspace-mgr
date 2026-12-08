@@ -1559,7 +1559,7 @@ pub(crate) fn verify_retained_destination_binding(
     let reference = crate::archive_registry::binding_ref(receipt)?;
     let observed = repo
         .run_within(
-            crate::purge_run::network_limit(),
+            crate::purge_run::listing_limit(),
             ["ls-remote", "--refs", "--", remote, &reference],
         )
         .map_err(Error::remote_unreachable)?;
