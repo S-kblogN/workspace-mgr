@@ -10,6 +10,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::git::GitRepo;
 use crate::hex::encode_lower;
+use crate::purge_run::PurgeRun;
 
 fn text<'a>(receipt: &'a Value, key: &str) -> Result<&'a str> {
     receipt
@@ -77,10 +78,83 @@ pub fn coordinate(repo: &GitRepo, receipt: &Value, create: bool) -> Result<Value
     coordinate_with_authority(repo, receipt, create, false)
 }
 
-/// Source retirement needs the reviewed shared-branch receipt. A private
-/// copy journal may authorize publication/cancellation, never source deletion.
+/// Fixtures bind a published receipt the way its publication did. Cleanup
+/// itself uses [`coordinate_cleanup`], which never creates a binding.
+#[cfg(test)]
 pub fn coordinate_published(repo: &GitRepo, receipt: &Value) -> Result<Value> {
     coordinate_with_authority(repo, receipt, true, true)
+}
+
+/// Why `receipt` is not the file published at `path` in `revision`, if it is not.
+fn unpublished(shown: std::result::Result<String, String>, receipt: &Value) -> Option<String> {
+    match shown {
+        Err(git) => Some(git),
+        Ok(raw) => (serde_json::from_str::<Value>(&raw).ok().as_ref() != Some(receipt))
+            .then(|| "the published file is another receipt".to_owned()),
+    }
+}
+
+fn requires_publication(reason: &str) -> Error {
+    Error::message(format!(
+        "archive registry mutation requires this attempt's verified private copy journal or its exact published Git receipt: {reason}"
+    ))
+}
+
+/// Source retirement needs the reviewed shared-branch receipt. A private
+/// copy journal may authorize publication/cancellation, never source deletion.
+///
+/// The proof is built from what the run already holds: the shared branch
+/// fetched once, and one remote answer for all bindings. Neither is the last
+/// word, because every deletion is preceded by a confirmation the remote
+/// gives after that group's verification began. The remote is asked again
+/// here only when what the run holds does not prove this receipt.
+///
+/// A missing binding is never created. Publication creates it and only the
+/// cancellation of an unpublished copy withdraws it, after the registry is
+/// gone. A published registry without its binding was changed out of band;
+/// writing a new claim and then deleting the source for good would remove
+/// the one difference the later confirmations exist to detect.
+pub(crate) fn coordinate_cleanup(run: &PurgeRun, repo: &GitRepo, receipt: &Value) -> Result<Value> {
+    run.validate_remote(repo)?;
+    let reference = binding_ref(receipt)?;
+    let body = serde_json::to_string(receipt).map_err(|error| Error::message(error.to_string()))?;
+    let ids = run.control_ids(repo, &body)?;
+    let path = format!("{}/{RECEIPT_NAME}", text(receipt, "destination")?);
+    let mut base = run.base(repo)?;
+    if let Some(reason) = unpublished(run.shown(repo, &base, &path)?, receipt) {
+        // Only a shared branch that moved since the fetch can change this.
+        let refs = run.fresh_refs(repo)?;
+        let tip = refs
+            .get(&run.branch_ref())
+            .filter(|tip| **tip != base)
+            .ok_or_else(|| requires_publication(&reason))?;
+        run.advance(repo, tip)?;
+        base = tip.clone();
+        if let Some(reason) = unpublished(run.shown(repo, &base, &path)?, receipt) {
+            return Err(requires_publication(&reason));
+        }
+    }
+    let owned = |held: &String| *held == ids.commit || *held == ids.legacy_blob;
+    let mut held = run.known_refs(repo)?.get(&reference).cloned();
+    if !held.as_ref().is_some_and(owned) {
+        held = run.fresh_refs(repo)?.get(&reference).cloned();
+    }
+    let Some(held) = held else {
+        return Err(Error::message(
+            "archive registry has no canonical Git coordination binding; cleanup never creates one, so no source version was deleted",
+        ));
+    };
+    if !owned(&held) {
+        return Err(Error::message(
+            "another archive transaction owns the canonical registry binding; its objects and mapping were preserved",
+        ));
+    }
+    Ok(json!({
+        "mode":"git-cas", "remote":run.remote(), "ref":reference,
+        "oid":held, "receipt_sha256":encode_lower(Sha256::digest(body.as_bytes())),
+        "transaction_id":receipt.get("transaction_id").cloned().unwrap_or(Value::Null),
+        "publication_oid":base, "receipt_path":path, "base_branch":run.branch(),
+    }))
 }
 
 fn coordinate_with_authority(
@@ -100,25 +174,27 @@ fn coordinate_with_authority(
         "oid":oid, "receipt_sha256":encode_lower(Sha256::digest(body.as_bytes())),
         "transaction_id":receipt.get("transaction_id").cloned().unwrap_or(Value::Null),
     });
-    let journal = crate::archive_cancel::copy_journal(
-        repo,
-        text(receipt, "source")?,
-        text(receipt, "destination")?,
-    )?;
     if !published_only && crate::archive_migration::trusted_copy_journal(repo, receipt)? {
+        let journal = crate::archive_cancel::copy_journal(
+            repo,
+            text(receipt, "source")?,
+            text(receipt, "destination")?,
+        )?;
         proof["state_path"] = journal.to_string_lossy().to_string().into();
     } else {
         let base = repo.fetch_branch(&config.git.remote, &config.git.branch)?;
         let path = format!("{}/{RECEIPT_NAME}", text(receipt, "destination")?);
         let actual = repo.run_unchecked(["show", &format!("{base}:{path}")])?;
-        let published: Option<Value> = actual
-            .success()
-            .then(|| serde_json::from_str(&actual.stdout).ok())
-            .flatten();
-        if published.as_ref() != Some(receipt) {
-            return Err(Error::message(
-                "archive registry mutation requires this attempt's verified private copy journal or its exact published Git receipt",
-            ));
+        let shown = if actual.success() {
+            Ok(actual.stdout)
+        } else {
+            Err(format!(
+                "git show {base}:{path} failed: {}",
+                actual.stderr.trim()
+            ))
+        };
+        if let Some(reason) = unpublished(shown, receipt) {
+            return Err(requires_publication(&reason));
         }
         proof["publication_oid"] = base.into();
         proof["receipt_path"] = path.into();
@@ -328,6 +404,127 @@ mod tests {
         release(&repo, &receipt).unwrap();
         release(&repo, &receipt).unwrap();
     }
+    fn publish(repo: &GitRepo, receipt: &Value) {
+        repo.run(["config", "user.name", "Fixture"]).unwrap();
+        repo.run(["config", "user.email", "fixture@example.invalid"])
+            .unwrap();
+        let path = repo.root.join("2026/07/task");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(RECEIPT_NAME), receipt.to_string()).unwrap();
+        repo.run(["add", "."]).unwrap();
+        repo.run(["commit", "-q", "-m", "publish receipt"]).unwrap();
+        repo.run(["push", "-q", "origin", "main"]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_proof_reuses_the_run_and_never_creates_a_missing_binding() {
+        use crate::purge_run::tests::{count_round_trips, round_trips};
+
+        let (temp, repo, receipt) = fixture();
+        publish(&repo, &receipt);
+        let reference = binding_ref(&receipt).unwrap();
+        let log = count_round_trips(&repo, temp.path());
+        let run = PurgeRun::new(&repo).unwrap();
+        let error = coordinate_cleanup(&run, &repo, &receipt)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no canonical Git coordination binding"),
+            "{error}"
+        );
+        assert!(
+            remote_oid(&repo, "origin", &reference).unwrap().is_none(),
+            "cleanup must not write the claim it is asked to prove"
+        );
+        // The owning publication binds the receipt; cleanup then proves it.
+        let bound = coordinate_published(&repo, &receipt).unwrap();
+        let before = round_trips(&log);
+        let proof = coordinate_cleanup(&run, &repo, &receipt).unwrap();
+        assert_eq!(proof, bound);
+        assert_eq!(
+            round_trips(&log),
+            before + 1,
+            "the binding is newer than the run's answer, so the remote is asked once"
+        );
+        // Nothing is asked again for a receipt the run can already prove.
+        assert_eq!(coordinate_cleanup(&run, &repo, &receipt).unwrap(), bound);
+        assert_eq!(round_trips(&log), before + 1);
+        assert_eq!(run.round_trips().1, 1, "one fetch of the shared branch");
+        // A binding that names another transaction's receipt is not ours.
+        let mut other = receipt.clone();
+        other["transaction_id"] = "competing-attempt".into();
+        let error = coordinate_cleanup(&PurgeRun::new(&repo).unwrap(), &repo, &other)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exact published Git receipt"), "{error}");
+        assert!(error.contains("another receipt"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_proof_follows_a_shared_branch_that_moved_after_the_runs_fetch() {
+        use crate::purge_run::tests::{count_round_trips, round_trips};
+
+        let (temp, repo, receipt) = fixture();
+        repo.run(["config", "user.name", "Fixture"]).unwrap();
+        repo.run(["config", "user.email", "fixture@example.invalid"])
+            .unwrap();
+        repo.run(["add", "."]).unwrap();
+        repo.run(["commit", "-q", "-m", "before publication"])
+            .unwrap();
+        repo.run(["push", "-q", "origin", "main"]).unwrap();
+        let log = count_round_trips(&repo, temp.path());
+        let run = PurgeRun::new(&repo).unwrap();
+        let stale = run.base(&repo).unwrap();
+        // Unpublished at the fetched revision: Git's own answer is reported.
+        let error = coordinate_cleanup(&run, &repo, &receipt)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exact published Git receipt"), "{error}");
+        assert!(error.contains("does not exist"), "{error}");
+        assert_eq!(round_trips(&log), 2, "one fetch and one answer: no move");
+        // Another checkout publishes the receipt after this run's fetch.
+        let other = GitRepo {
+            root: temp.path().join("publisher"),
+        };
+        repo.run([
+            "clone",
+            "-q",
+            temp.path().join("remote.git").to_str().unwrap(),
+            other.root.to_str().unwrap(),
+        ])
+        .unwrap();
+        publish(&other, &receipt);
+        coordinate_published(&other, &receipt).unwrap();
+        let proof = coordinate_cleanup(&run, &repo, &receipt).unwrap();
+        assert_ne!(proof["publication_oid"], stale.as_str());
+        assert_eq!(
+            proof["publication_oid"].as_str().unwrap(),
+            other.run(["rev-parse", "HEAD"]).unwrap().stdout.trim()
+        );
+        assert_eq!(run.round_trips().1, 2, "fetched again only after the move");
+    }
+
+    #[test]
+    fn unpublished_receipt_error_keeps_gits_answer() {
+        let (_temp, repo, receipt) = fixture();
+        repo.run(["config", "user.name", "Fixture"]).unwrap();
+        repo.run(["config", "user.email", "fixture@example.invalid"])
+            .unwrap();
+        repo.run(["add", "."]).unwrap();
+        repo.run(["commit", "-q", "-m", "no receipt"]).unwrap();
+        repo.run(["push", "-q", "origin", "main"]).unwrap();
+        let error = coordinate_published(&repo, &receipt)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exact published Git receipt"), "{error}");
+        assert!(
+            error.contains("git show") && error.contains("does not exist"),
+            "{error}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn large_registry_inventory_uses_commit_only_host_and_preserves_legacy_binding() {

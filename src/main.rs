@@ -34,6 +34,7 @@ mod path;
 mod policy;
 mod process;
 mod progress;
+mod purge_run;
 mod refresh;
 mod relocation;
 mod runtime;

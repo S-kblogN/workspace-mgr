@@ -26,6 +26,7 @@ use crate::git::GitRepo;
 use crate::hex::encode_lower;
 use crate::native_s3::{S3Client, S3Error, S3Response};
 use crate::process;
+use crate::purge_run::PurgeRun;
 
 const MAX_PAGES: usize = 100_000;
 const COPY_LIMIT: u64 = 5 * (1 << 30);
@@ -2654,6 +2655,19 @@ fn verify_coordination_with(
     proof: &Value,
     allow_published: bool,
 ) -> Result<()> {
+    verify_coordination_shared(store, repo, receipt, proof, allow_published, None)
+}
+/// What the remote must confirm about a proof. With a run, one answer that
+/// was requested after this call began covers the binding and the shared
+/// branch together, and the local objects it names are read once per run.
+fn verify_coordination_shared(
+    store: &impl Storage,
+    repo: &GitRepo,
+    receipt: &Value,
+    proof: &Value,
+    allow_published: bool,
+    run: Option<&PurgeRun>,
+) -> Result<()> {
     validate_registry_receipt(store, receipt)?;
     if proof["mode"] != "git-cas" {
         return Err(message(
@@ -2732,6 +2746,20 @@ fn verify_coordination_with(
         }
     }
     let reference = text(proof, "ref")?;
+    if let Some(run) = run {
+        let confirmed = confirm_remote(
+            run,
+            repo,
+            &configured,
+            proof,
+            (reference, oid, publication),
+            &body,
+        );
+        if confirmed.is_err() {
+            run.forget_refs();
+        }
+        return confirmed;
+    }
     let fetch = git(repo, &["remote", "get-url", "--all", remote])?;
     let push = git(repo, &["remote", "get-url", "--push", "--all", remote])?;
     if fetch
@@ -2780,14 +2808,84 @@ fn verify_coordination_with(
     }
     Ok(())
 }
+/// The remote part of a cleanup confirmation within a run: the binding still
+/// names the proof's control object, and the receipt is still the file
+/// published at the tip of the shared branch, both by one answer requested
+/// after this call began.
+///
+/// A shared branch that moved since the proof was built is not a refusal by
+/// itself. What must hold is that the receipt is published at the tip the
+/// remote now reports, so that revision is fetched and read instead.
+fn confirm_remote(
+    run: &PurgeRun,
+    repo: &GitRepo,
+    configured: &Config,
+    proof: &Value,
+    (reference, oid, publication): (&str, &str, Option<&str>),
+    body: &[u8],
+) -> Result<()> {
+    if configured.git.remote != run.remote() || configured.git.branch != run.branch() {
+        return Err(message(
+            "archive cleanup Git remote or shared branch was reconfigured during the run",
+        ));
+    }
+    let refs = run.fresh_refs(repo)?;
+    if refs.get(reference).map(String::as_str) != Some(oid) {
+        return Err(message(
+            "archive registry Git CAS binding was removed or replaced",
+        ));
+    }
+    if run.body(repo, oid)?.as_bytes() != body {
+        return Err(message(
+            "archive registry Git CAS control body differs from its receipt",
+        ));
+    }
+    let Some(revision) = publication else {
+        return Ok(());
+    };
+    let stale = || {
+        message("archive registry publication proof is not the current configured shared branch")
+    };
+    if proof
+        .get("base_branch")
+        .is_some_and(|value| value != run.branch())
+    {
+        return Err(stale());
+    }
+    let tip = refs.get(&run.branch_ref()).ok_or_else(stale)?;
+    if tip != revision {
+        run.advance(repo, tip)?;
+    }
+    let raw = run
+        .shown(repo, tip, text(proof, "receipt_path")?)?
+        .map_err(|git| {
+            message(format!(
+                "archive registry receipt is not published on the current shared branch: {git}"
+            ))
+        })?;
+    let published: Value = serde_json::from_str(&raw)
+        .map_err(|_| message("archive registry Git publication receipt is invalid"))?;
+    if canonical(&published)? != body {
+        return Err(message(
+            "archive registry Git publication selects another receipt",
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn verify_coordination(
     client: &S3Client,
     repo: &GitRepo,
     receipt: &Value,
     proof: &Value,
     allow_published: bool,
+    run: Option<&PurgeRun>,
 ) -> Result<()> {
-    verify_coordination_with(client, repo, receipt, proof, allow_published)
+    verify_coordination_shared(client, repo, receipt, proof, allow_published, run)
+}
+/// The registry receipt of `source` as cleanup reads it before coordinating.
+pub(crate) fn registry_inspect(client: &S3Client, source: &str) -> Result<Option<Value>> {
+    require_archive_protocol()?;
+    registry_read_with(client, source)
 }
 fn registry_versions(store: &impl Storage, object: &str) -> Result<BTreeSet<String>> {
     let mut versions = BTreeSet::new();

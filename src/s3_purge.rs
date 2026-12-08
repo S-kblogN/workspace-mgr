@@ -305,8 +305,17 @@ pub fn purge_pending(repo: &GitRepo, config: &Config, remote: &str) -> Result<Pu
     // old clients durably, even when no prefix promotion is necessary.
     write_state(repo, &state)?;
     storage_metadata::ensure_ready(repo, config)?;
-    storage_metadata::verify_object_versioning(repo, config)?;
-    let base = repo.fetch_branch(remote, &config.git.branch)?;
+    // One storage client, one versioning check and one fetch of the shared
+    // branch serve every group of this run.
+    let run = crate::purge_run::PurgeRun::new(repo)?;
+    if config.requires_object_versioning() {
+        run.client(repo)?;
+    }
+    let base = if remote == run.remote() && config.git.branch == run.branch() {
+        run.base(repo)?
+    } else {
+        repo.fetch_branch(remote, &config.git.branch)?
+    };
     let published = archive_receipts_at(repo, &base, &[])?;
     if promote_archive_prefixes(&mut state, &published)? {
         // A generic-only retirement under a canonical archived source also
@@ -337,7 +346,7 @@ pub fn purge_pending(repo: &GitRepo, config: &Config, remote: &str) -> Result<Pu
         state,
         protected_objects,
         &prefixes,
-        |payload| storage_metadata::version_purge_adapter(repo, "delete", payload),
+        |payload| storage_metadata::version_purge_delete(&run, repo, payload),
         |next| write_state(repo, next),
     )
 }
@@ -1042,8 +1051,18 @@ pub(crate) fn retained_archive_destinations(
     published: &[serde_json::Value],
     objects: &BTreeSet<String>,
 ) -> Result<BTreeSet<(String, String)>> {
+    retained_archive_destinations_with(repo, None, published, objects)
+}
+
+/// As above, over a storage client the caller already holds.
+pub(crate) fn retained_archive_destinations_with(
+    repo: &GitRepo,
+    held: Option<&crate::native_s3::S3Client>,
+    published: &[serde_json::Value],
+    objects: &BTreeSet<String>,
+) -> Result<BTreeSet<(String, String)>> {
     let mut retained = BTreeSet::new();
-    let mut client = None;
+    let mut client = held.cloned();
     for receipt in published {
         let rows = receipt["versions"]
             .as_array()

@@ -12,6 +12,7 @@ use crate::git::GitRepo;
 use crate::native_archive;
 use crate::native_engine::{self, StorageEntry};
 use crate::native_s3::S3Client;
+use crate::purge_run::PurgeRun;
 use crate::storage_metadata;
 
 const ARCHIVE_SUFFIX: &str = "/.workspace-mgr-archive.json";
@@ -727,10 +728,22 @@ pub(crate) fn purge(repo: &GitRepo, operation: &str, payload: &Value) -> Result<
     if operation != "delete" {
         return Err(Error::message("unknown native purge operation"));
     }
-    let client = S3Client::from_repo(repo)?;
-    check_client_versioning(&client)?;
-    delete_candidates_with_catalog(&client, repo, payload, || {
-        bound_destination_receipts(&client, repo)
+    purge_delete(&PurgeRun::new(repo)?, repo, payload, BTreeMap::new())
+}
+
+/// Permanent deletion within a cleanup run, over the run's one client.
+/// `inspected` holds the registry receipts the caller read from storage for
+/// this request, by source: each stands in for the first registry read of
+/// its own archive prefix and for nothing else.
+pub(crate) fn purge_delete(
+    run: &PurgeRun,
+    repo: &GitRepo,
+    payload: &Value,
+    inspected: BTreeMap<String, Value>,
+) -> Result<Value> {
+    let client = run.client(repo)?;
+    delete_candidates_shared(client, repo, payload, Some(run), inspected, || {
+        bound_destination_receipts(client, repo, Some(run))
     })
 }
 
@@ -745,7 +758,16 @@ struct DestinationCatalog {
     binding_snapshot: Option<(String, String)>,
 }
 
-fn destination_binding_snapshot(repo: &GitRepo, remote: &str) -> Result<String> {
+fn destination_binding_snapshot(
+    repo: &GitRepo,
+    remote: &str,
+    run: Option<&PurgeRun>,
+) -> Result<String> {
+    if let Some(run) = run.filter(|run| run.remote() == remote) {
+        // Workers that ask at the same moment share one answer that was
+        // requested after each of them asked.
+        return Ok(PurgeRun::binding_lines(&*run.fresh_refs(repo)?));
+    }
     let observed = repo.run([
         "ls-remote",
         "--refs",
@@ -779,7 +801,11 @@ fn destination_binding_snapshot(repo: &GitRepo, remote: &str) -> Result<String> 
 /// Registry claims survive removal of the receipt from a live task tree and
 /// exist before a task publication reaches the shared branch. Discover those
 /// canonical Git controls once, without listing the S3 registry namespace.
-fn bound_destination_receipts(client: &S3Client, repo: &GitRepo) -> Result<DestinationCatalog> {
+fn bound_destination_receipts(
+    client: &S3Client,
+    repo: &GitRepo,
+    run: Option<&PurgeRun>,
+) -> Result<DestinationCatalog> {
     use sha2::{Digest, Sha256};
 
     let config = crate::config::Config::load(repo)?;
@@ -822,7 +848,10 @@ fn bound_destination_receipts(client: &S3Client, repo: &GitRepo) -> Result<Desti
             .ok_or_else(|| {
                 Error::message("archive destination protection ref escaped its namespace")
             })?;
-        let body = crate::archive_git_control::read_body(&repo.root, oid)?;
+        let body = match run {
+            Some(run) => run.body(repo, oid)?,
+            None => crate::archive_git_control::read_body(&repo.root, oid)?,
+        };
         let receipt: Value = serde_json::from_str(&body)
             .map_err(|error| Error::message(format!("invalid bound archive receipt: {error}")))?;
         if crate::archive_registry::binding_ref(&receipt)?
@@ -844,7 +873,7 @@ fn bound_destination_receipts(client: &S3Client, repo: &GitRepo) -> Result<Desti
         .into_iter()
         .map(|(reference, oid)| format!("{oid}\t{reference}\n"))
         .collect::<String>();
-    if destination_binding_snapshot(repo, remote)? != snapshot {
+    if destination_binding_snapshot(repo, remote, run)? != snapshot {
         return Err(Error::message(
             "archive destination claims changed during discovery",
         ));
@@ -858,13 +887,19 @@ fn bound_destination_receipts(client: &S3Client, repo: &GitRepo) -> Result<Desti
 fn retained_destination_versions(
     client: &S3Client,
     repo: &GitRepo,
+    run: Option<&PurgeRun>,
     catalog: &DestinationCatalog,
     object: &str,
 ) -> Result<BTreeSet<String>> {
-    verify_destination_catalog(repo, catalog)?;
+    verify_destination_catalog(repo, run, catalog)?;
     let receipts = &catalog.receipts;
     let objects = BTreeSet::from([object.to_owned()]);
-    let protected = crate::s3_purge::retained_archive_destinations(repo, receipts, &objects)?;
+    let protected = crate::s3_purge::retained_archive_destinations_with(
+        repo,
+        Some(client),
+        receipts,
+        &objects,
+    )?;
     if protected.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -914,13 +949,17 @@ fn retained_destination_versions(
             }
         }
     }
-    verify_destination_catalog(repo, catalog)?;
+    verify_destination_catalog(repo, run, catalog)?;
     Ok(protected.into_iter().map(|(_, version)| version).collect())
 }
 
-fn verify_destination_catalog(repo: &GitRepo, catalog: &DestinationCatalog) -> Result<()> {
+fn verify_destination_catalog(
+    repo: &GitRepo,
+    run: Option<&PurgeRun>,
+    catalog: &DestinationCatalog,
+) -> Result<()> {
     if let Some((remote, expected)) = &catalog.binding_snapshot
-        && destination_binding_snapshot(repo, remote)? != *expected
+        && destination_binding_snapshot(repo, remote, run)? != *expected
     {
         return Err(Error::message(
             "archive destination claims changed during retirement",
@@ -929,10 +968,22 @@ fn verify_destination_catalog(repo: &GitRepo, catalog: &DestinationCatalog) -> R
     Ok(())
 }
 
+#[cfg(test)]
 fn delete_candidates_with_catalog(
     client: &S3Client,
     repo: &GitRepo,
     payload: &Value,
+    catalog: impl FnOnce() -> Result<DestinationCatalog>,
+) -> Result<Value> {
+    delete_candidates_shared(client, repo, payload, None, BTreeMap::new(), catalog)
+}
+
+fn delete_candidates_shared(
+    client: &S3Client,
+    repo: &GitRepo,
+    payload: &Value,
+    run: Option<&PurgeRun>,
+    mut inspected: BTreeMap<String, Value>,
     catalog: impl FnOnce() -> Result<DestinationCatalog>,
 ) -> Result<Value> {
     let candidates = payload
@@ -993,15 +1044,20 @@ fn delete_candidates_with_catalog(
     // `verified` is the caller's own record of the one complete destination
     // verification of this source: empty before it, and afterwards what each
     // repeat compares a fresh destination listing with. Everything else is
-    // read again on every call.
+    // read again on every call, except that `read` is a registry receipt the
+    // caller read from storage for this very request.
     let verify_registry = |source: &str,
                            objects: &BTreeMap<String, Vec<Value>>,
                            present: Option<&BTreeMap<(String, String), Value>>,
-                           verified: &mut Option<native_archive::VerifiedHistory>|
+                           verified: &mut Option<native_archive::VerifiedHistory>,
+                           read: Option<Value>|
      -> Result<Value> {
-        let receipt = native_archive::registry_read(client, repo, source)?.ok_or_else(|| {
-            Error::message("archive cleanup requires a published canonical registry")
-        })?;
+        let receipt = match read {
+            Some(receipt) => receipt,
+            None => native_archive::registry_read(client, repo, source)?.ok_or_else(|| {
+                Error::message("archive cleanup requires a published canonical registry")
+            })?,
+        };
         if prefixes
             .get(source)
             .is_some_and(|expected| *expected != receipt)
@@ -1028,7 +1084,14 @@ fn delete_candidates_with_catalog(
                 "archive cleanup requires a receipt published on the shared branch",
             ));
         }
-        native_archive::verify_coordination(client, repo, &receipt, &proof["coordination"], true)?;
+        native_archive::verify_coordination(
+            client,
+            repo,
+            &receipt,
+            &proof["coordination"],
+            true,
+            run,
+        )?;
         match verified.take() {
             // Versions are immutable: the destination is the history already
             // verified version by version when it lists the same rows.
@@ -1077,7 +1140,11 @@ fn delete_candidates_with_catalog(
             .map(|v| Ok((identity(&v)?, v)))
             .collect::<Result<BTreeMap<_, _>>>()?;
         let mut verified = None;
-        let receipt = verify_registry(source, objects, Some(&present), &mut verified)?;
+        // The caller read this receipt after the request began. Deletion
+        // still starts only after the listing above, a remote confirmation
+        // and the complete destination verification that follow it.
+        let read = inspected.remove(source);
+        let receipt = verify_registry(source, objects, Some(&present), &mut verified, read)?;
         let mapped = receipt["versions"]
             .as_array()
             .ok_or_else(|| Error::message("invalid canonical registry"))?
@@ -1115,7 +1182,7 @@ fn delete_candidates_with_catalog(
         // The batch helper deletes only these exact IDs and validates every
         // acknowledgement; retries cannot target a replacement generation.
         delete_archive_versions(client, &exact, || {
-            verify_registry(source, objects, Some(&present), &mut verified).map(|_| ())
+            verify_registry(source, objects, Some(&present), &mut verified, None).map(|_| ())
         })?;
         for (object, candidates) in objects {
             let existing = existing_by_object.remove(object).unwrap_or_default();
@@ -1140,7 +1207,7 @@ fn delete_candidates_with_catalog(
         // Without a request nothing was in flight: the verification above is
         // the one this report rests on, and repeating it proves nothing new.
         if !exact.is_empty() {
-            verify_registry(source, objects, Some(&present), &mut verified)?;
+            verify_registry(source, objects, Some(&present), &mut verified, None)?;
         }
         // Take the source snapshot last: a write during the destination
         // check must remain queued rather than disappearing from an earlier scan.
@@ -1235,7 +1302,7 @@ fn delete_candidates_with_catalog(
                     .collect::<Result<BTreeSet<_>>>()?;
                 let mut verified = None;
                 if !exact.is_empty() {
-                    verify_registry(&source, &objects, None, &mut verified)?;
+                    verify_registry(&source, &objects, None, &mut verified, None)?;
                 }
                 let mut present = BTreeSet::new();
                 let mut mapped_versions = Vec::new();
@@ -1259,10 +1326,10 @@ fn delete_candidates_with_catalog(
                     }
                 }
                 delete_archive_versions(client, &mapped_versions, || {
-                    verify_registry(&source, &objects, None, &mut verified).map(|_| ())
+                    verify_registry(&source, &objects, None, &mut verified, None).map(|_| ())
                 })?;
                 if !exact.is_empty() {
-                    verify_registry(&source, &objects, None, &mut verified)?;
+                    verify_registry(&source, &objects, None, &mut verified, None)?;
                     let remaining = client.list_versions(&remote)?;
                     if remaining.iter().any(|item| {
                         item["Key"] == remote
@@ -1295,8 +1362,9 @@ fn delete_candidates_with_catalog(
                     }
                 }
             } else {
-                let verify_destinations =
-                    || retained_destination_versions(client, repo, &destination_catalog, object);
+                let verify_destinations = || {
+                    retained_destination_versions(client, repo, run, &destination_catalog, object)
+                };
                 let protected = verify_destinations()?;
                 if versions.is_empty() {
                     absent.extend(candidates.iter().cloned());
