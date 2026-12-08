@@ -823,35 +823,100 @@ pub fn version_purge_adapter(
     operation: &str,
     payload: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    let mut coordination = Vec::new();
     if operation == "delete" {
-        let mut sources = BTreeSet::new();
-        let candidates = payload.get("candidates").unwrap_or(payload);
-        for candidate in candidates.as_array().into_iter().flatten() {
-            if let Some(source) = candidate["pointer"]
-                .as_str()
-                .and_then(|pointer| pointer.strip_suffix("/.workspace-mgr-archive.json"))
-            {
-                sources.insert(source.to_owned());
-            } else if let Some(object) = candidate["object"].as_str() {
-                let parts = object.split('/').collect::<Vec<_>>();
-                for length in 1..parts.len() {
-                    sources.insert(parts[..length].join("/"));
+        return version_purge_delete(&crate::purge_run::PurgeRun::new(repo)?, repo, payload);
+    }
+    // Purge journals can exceed execve's argument-size limit; keep the full
+    // request in-process instead of handing serialized JSON to a subprocess.
+    crate::native_versions::purge(repo, operation, payload)
+}
+
+/// Registry reads of one deletion request in flight at once.
+const INSPECT_WORKERS: usize = 8;
+
+/// One deletion request of a cleanup run. Every archived source the request
+/// can touch is read from its registry now and given a publication proof;
+/// the run supplies the storage client, the fetched shared branch and the
+/// remote's refs, so that none of them is fetched again for each request.
+pub(crate) fn version_purge_delete(
+    run: &crate::purge_run::PurgeRun,
+    repo: &GitRepo,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    const ARCHIVE_POINTER: &str = "/.workspace-mgr-archive.json";
+    let candidates = payload.get("candidates").unwrap_or(payload);
+    // Sources the deletion handles as one archived prefix.
+    let mut prefixes = BTreeSet::new();
+    for candidate in candidates.as_array().into_iter().flatten() {
+        if let Some(source) = candidate["pointer"]
+            .as_str()
+            .and_then(|pointer| pointer.strip_suffix(ARCHIVE_POINTER))
+        {
+            prefixes.insert(source.to_owned());
+        }
+    }
+    for receipt in payload["prefixes"].as_array().into_iter().flatten() {
+        if let Some(source) = receipt["source"].as_str() {
+            prefixes.insert(source.to_owned());
+        }
+    }
+    // Directories above an object retired on its own. The deletion never
+    // looks above an object that lies inside one of this request's prefixes:
+    // that object is retired with its prefix or not at all.
+    let mut ancestors = BTreeSet::new();
+    for candidate in candidates.as_array().into_iter().flatten() {
+        if candidate["pointer"]
+            .as_str()
+            .is_some_and(|pointer| pointer.ends_with(ARCHIVE_POINTER))
+        {
+            continue;
+        }
+        let Some(object) = candidate["object"].as_str() else {
+            continue;
+        };
+        let parts = object.split('/').collect::<Vec<_>>();
+        let directories = (1..parts.len())
+            .map(|length| parts[..length].join("/"))
+            .collect::<Vec<_>>();
+        if directories.iter().any(|source| prefixes.contains(source)) {
+            continue;
+        }
+        ancestors.extend(directories);
+    }
+    let sources = prefixes
+        .iter()
+        .map(|source| (source.clone(), true))
+        .chain(
+            ancestors
+                .into_iter()
+                .filter(|source| !prefixes.contains(source) && !run.is_unmapped(source))
+                .map(|source| (source, false)),
+        )
+        .collect::<Vec<_>>();
+    let mut coordination = Vec::new();
+    let mut inspected = BTreeMap::new();
+    if !sources.is_empty() {
+        let client = run.client(repo)?;
+        let receipts = crate::native_versions::bounded_map_with_workers(
+            &sources,
+            INSPECT_WORKERS,
+            false,
+            |(source, _)| crate::native_archive::registry_inspect(client, source),
+        )?;
+        for ((source, prefix), receipt) in sources.into_iter().zip(receipts) {
+            let Some(receipt) = receipt else {
+                if !prefix {
+                    run.mark_unmapped(&source);
                 }
-            }
-        }
-        for receipt in payload["prefixes"].as_array().into_iter().flatten() {
-            if let Some(source) = receipt["source"].as_str() {
-                sources.insert(source.to_owned());
-            }
-        }
-        for source in sources {
-            let inspected =
-                archive_registry_adapter(repo, "inspect", &serde_json::json!({"source":source}))?;
-            let Some(receipt) = inspected.get("receipt").filter(|value| value.is_object()) else {
                 continue;
             };
-            coordination.push(serde_json::json!({"receipt":receipt,"coordination":crate::archive_registry::coordinate_published(repo, receipt)?}));
+            coordination.push(serde_json::json!({
+                "receipt":receipt,
+                "coordination":crate::archive_registry::coordinate_cleanup(run, repo, &receipt)?,
+            }));
+            if prefix {
+                inspected.insert(source, receipt);
+            }
         }
     }
     let mut request = if payload.is_object() || coordination.is_empty() {
@@ -862,9 +927,7 @@ pub fn version_purge_adapter(
     if !coordination.is_empty() {
         request["coordination"] = coordination.into();
     }
-    // Purge journals can exceed execve's argument-size limit; keep the full
-    // request in-process instead of handing serialized JSON to a subprocess.
-    crate::native_versions::purge(repo, operation, &request)
+    crate::native_versions::purge_delete(run, repo, &request, inspected)
 }
 
 pub(crate) fn version_archive_adapter(

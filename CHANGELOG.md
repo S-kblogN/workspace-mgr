@@ -5,6 +5,117 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.14] - 2026-12-08
+
+### Fixed
+
+- `refresh` cleanup of a published archive prefix reads each destination
+  version's HEAD once per prefix instead of once more before every further
+  1,000-version delete batch and before the prefix is reported clean. Those
+  later checks list the destination again and require every row (key, version
+  ID, size, ETag, delete-marker kind, current flag) to equal the verified
+  pass; the registry is read again and the Git binding confirmed as before. A
+  prefix with nothing left to delete is verified once instead of twice.
+- A permanent exact-version deletion that fails transiently is sent again
+  after a growing delay, up to five sends, and a final failure names the
+  request, how many versions were still outstanding and how often it was sent.
+  Versions a provider refuses transiently inside an otherwise successful
+  `DeleteObjects` answer are asked again without the ones it acknowledged.
+- When the answer to a deletion is lost, or reports an internal error for a
+  version, and the repeat reports that version as no longer existing, it
+  counts as deleted. This holds per version: a version the provider only
+  refused as busy, or that was not part of a request whose outcome is unknown,
+  is still an error when it turns out to be gone, as on a first request.
+- A failure in one cleanup group no longer discards or stops the others.
+  Finished groups keep their checkpoints, unrelated groups still run, and the
+  report names every failed group and keeps what the run did delete. No
+  further group starts once eight groups in a row could not reach the storage
+  provider or the Git remote, or once progress could not be saved. Groups
+  refused for a reason of their own, such as a missing binding, are listed and
+  do not stop the others.
+- When a group's checkpoint cannot be saved, the report's `deleted` still
+  lists the versions the provider deleted for that group, while their records
+  stay queued as the last saved checkpoint holds them.
+- When the shared branch moves during cleanup, the receipt is checked again at
+  the new revision. Cleanup of that prefix is refused only if the receipt is
+  no longer published there or another receipt is. Before, any push to the
+  shared branch during a prefix failed it.
+- Cleanup no longer creates a missing archive registry binding. If the Git
+  binding of a published archive is absent on the remote, cleanup of that
+  prefix stops with "archive registry has no canonical Git coordination
+  binding" and deletes nothing.
+- A fetch or ref listing that cannot reach the Git remote during cleanup is
+  repeated up to three times with backoff, including the fetch of the registry
+  bindings that protect archive destinations; the final error is Git's own
+  message. Groups that run together no longer fetch those bindings at the same
+  time, which Git fails when two fetches lock the same local ref.
+- A Git network call of cleanup has a time limit: a ref listing
+  (`git ls-remote`) that has not finished after 60 seconds and a fetch that
+  has not finished after 10 minutes are stopped and count as a failed attempt.
+  A connection to the Git remote that hangs therefore holds the waiting groups
+  for a bounded time instead of without limit: four attempts and about 9
+  seconds of backoff, which is a little over 4 minutes for a ref listing and a
+  little over 40 minutes for a fetch. The final error says that `git fetch` or
+  `git ls-remote` was stopped, and a line on stderr says that cleanup is
+  waiting once a question is unanswered for 10 seconds. The ref listing that
+  checks the binding of a retained archive destination, in cleanup and in the
+  archive command, is stopped after 60 seconds as well and is asked once, not
+  repeated. A stopped Git command is first asked to end, so that it
+  removes its own lock files, and killed 2 seconds later if it is still
+  running; its output is never used.
+- The time limit of these calls includes any credential, passphrase or
+  host-key prompt, which still works when answered within the limit. An SSH
+  agent, keychain or credential helper is recommended for cleanup. Only the
+  Git command is stopped: a helper it started, such as `ssh`, may stay until
+  its own timeout, and a prompt it left on the terminal answers nothing.
+- A Git command of cleanup that exited while a process it started still holds
+  its output open fails as "exited ... but its output did not end" and is
+  repeated like an unreachable remote, instead of being waited for.
+- A cleanup fetch that fails because a ref of the local repository is locked
+  ("cannot lock ref", "Unable to create '....lock'") is no longer repeated or
+  reported as an unreachable remote. The error is Git's message with the
+  advice to check for another running Git process and, if there is none, to
+  remove the stale lock file. workspace-mgr never removes a lock file.
+- The error for a receipt that is not published on the shared branch includes
+  Git's answer instead of only "requires ... its exact published Git receipt".
+- The cleanup report's `deleted` lists only versions the provider deleted in
+  this run, including other generations of a retired object. Queued versions
+  that were already gone are listed in the new `already_absent` field, and
+  `refresh` no longer reports `s3_purged` when nothing was deleted.
+- A failed destination HEAD ends the verification of that prefix instead of
+  still reading the rest of its inventory.
+
+### Changed
+
+- `refresh` cleans up unrelated archived prefixes at the same time, up to
+  eight, instead of one after another. A prefix nested in another, or archived
+  onward from another archive's destination, still waits for it. Each group is
+  checkpointed as it finishes.
+- `refresh` remembers archive receipts whose source prefix was verified empty
+  in the private file `.workspace-mgr/local/s3-purge-clean.json`, keyed by the
+  SHA-256 of the receipt, and does not queue and verify them again on every
+  run. A record holds for seven days; after that the prefix is listed again,
+  so a version written under it in the meantime is reported. A changed receipt
+  is verified in full, and deleting the file forces full verification. The
+  record can only skip a verification and never authorizes a deletion.
+- Cleanup opens one storage connection, checks bucket versioning once and
+  fetches the shared branch once per run, instead of for every archived
+  prefix. It asks the Git remote once before and once after each prefix's
+  deletions, with one listing that covers the shared branch and all registry
+  bindings, instead of one fetch and five separate questions per prefix.
+  Cleanup reads each prefix's registry receipt once before deleting instead of
+  twice, and does not look for registries above objects that belong to a
+  prefix being cleaned.
+- Destination HEAD requests of one archive run through one rolling pool
+  instead of chunks of 16 that each waited for their slowest answer. All
+  prefixes verified at the same time share one limit of 32 requests in flight.
+- S3 cleanup prints progress on stderr: a line before it reads the remote, and
+  one line per group with deleted, already-absent, retained and protected
+  counts and the elapsed time, or the failure.
+- Cleanup with tens of thousands of queued versions no longer copies the whole
+  queue at every checkpoint or compares every version with every prefix, and
+  reads the shared branch's receipts once per run.
+
 ## [0.8.13] - 2026-12-08
 
 ### Fixed

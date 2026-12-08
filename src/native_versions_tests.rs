@@ -1238,7 +1238,8 @@ fn large_purge_adapter_validates_last_candidate_before_any_deletion() {
         .to_string();
     assert!(error.contains("missing or invalid version_id"), "{error}");
     let requests = worker.finish_requests();
-    assert!(requests.len() >= 4);
+    // One versioning check for the request, then the ancestor registry.
+    assert!(requests.len() >= 3);
     assert!(requests.iter().all(|request| request.method == "GET"));
     for request in requests {
         let url = url::Url::parse(&format!("http://fixture{}", request.target)).unwrap();
@@ -2033,15 +2034,22 @@ fn generic_destination_retirement_fails_closed_when_canonical_copies_are_missing
 
 #[test]
 fn published_archive_purge_deletes_only_mapped_versions_and_retains_new_writes() {
-    published_archive_purge(false);
+    published_archive_purge(false, false);
+}
+
+/// The same versions queued through an ordinary pointer of the archived
+/// task: the worker finds the registry of the ancestor prefix itself.
+#[test]
+fn generic_candidate_of_a_published_archive_reads_its_destination_heads_once() {
+    published_archive_purge(false, true);
 }
 
 #[test]
 fn published_archive_purge_replays_interrupted_reads_without_repeating_deletes() {
-    published_archive_purge(true);
+    published_archive_purge(true, false);
 }
 
-fn published_archive_purge(interrupt: bool) {
+fn published_archive_purge(interrupt: bool, generic: bool) {
     use crate::native_s3::tests::{interrupt_response_once, routed_fixture};
     use std::sync::{
         Arc,
@@ -2110,8 +2118,11 @@ fn published_archive_purge(interrupt: bool) {
             if !marker_flag.load(Ordering::SeqCst) {
                 rows.push_str(&marker_row("root/task/a", "d1"));
             }
-            rows.push_str(&version_row("root/task/b", "independent-new-version"));
-            rows.push_str(&marker_row("root/task/b", "independent-new-marker"));
+            // An ordinary object's worker lists that one object.
+            if !generic {
+                rows.push_str(&version_row("root/task/b", "independent-new-version"));
+                rows.push_str(&marker_row("root/task/b", "independent-new-marker"));
+            }
             return history(&rows);
         }
         assert_eq!(request.method, "GET");
@@ -2126,11 +2137,24 @@ fn published_archive_purge(interrupt: bool) {
     } else {
         (client, Arc::new(AtomicUsize::new(0)))
     };
-    let payload = json!({"candidates":[{"pointer":"task/.workspace-mgr-archive.json","object":"task/a","version_id":"v1"},{"pointer":"task/.workspace-mgr-archive.json","object":"task/a","version_id":"d1"}],"prefixes":[receipt],"coordination":[{"receipt":receipt,"coordination":proof}]});
+    let pointer = if generic {
+        "task/a.wm-storage.json"
+    } else {
+        "task/.workspace-mgr-archive.json"
+    };
+    let mut payload = json!({"candidates":[{"pointer":pointer,"object":"task/a","version_id":"v1"},{"pointer":pointer,"object":"task/a","version_id":"d1"}],"coordination":[{"receipt":receipt,"coordination":proof}]});
+    if !generic {
+        payload["prefixes"] = json!([receipt]);
+    }
     let result = delete_candidates(&client, &repo, &payload).unwrap();
     assert!(deleted_payload.load(Ordering::SeqCst));
     assert!(deleted_marker.load(Ordering::SeqCst));
-    assert_eq!(result["retained_unmapped"].as_array().unwrap().len(), 2);
+    // The prefix listing also shows another object's unmapped versions; the
+    // worker of one ordinary object sees that object alone.
+    assert_eq!(
+        result["retained_unmapped"].as_array().unwrap().len(),
+        if generic { 0 } else { 2 }
+    );
     assert_eq!(result["cleaned_prefixes"], json!([]));
     let attempts = worker.finish();
     let deletions = attempts
@@ -2139,8 +2163,14 @@ fn published_archive_purge(interrupt: bool) {
         .collect::<Vec<_>>();
     assert_eq!(deletions.len(), 1);
     assert!(deletions[0].response_sent);
+    // The archive path asks in sorted order, an ordinary object in listing
+    // order: the same two exact versions either way.
+    let mut asked = batch_delete_items(&deletions[0].request);
+    if generic {
+        asked.sort();
+    }
     assert_eq!(
-        batch_delete_items(&deletions[0].request),
+        asked,
         [
             ("root/task/a".into(), "d1".into()),
             ("root/task/a".into(), "v1".into())
@@ -2151,14 +2181,18 @@ fn published_archive_purge(interrupt: bool) {
         .iter()
         .filter(|attempt| attempt.request.target == registry_target)
         .count();
-    assert_eq!(registry_reads, 2 + usize::from(interrupt));
+    // An ordinary object first looks for a registry of its ancestor prefix.
+    assert_eq!(
+        registry_reads,
+        2 + usize::from(interrupt) + usize::from(generic)
+    );
     assert_eq!(
         attempts
             .iter()
             .filter(|attempt| attempt.request.method == "HEAD")
             .count(),
-        2,
-        "one destination HEAD per full verification pass"
+        1,
+        "one destination HEAD in all: later passes compare a listing"
     );
 }
 
@@ -2171,7 +2205,11 @@ enum ArchiveBatchFault {
     LostBatchResponse,
     ProtectedSibling,
     NullSource,
-    SourceWriteDuringFinalHead,
+    SourceWriteDuringFinalCheck,
+    /// A destination version disappears and another takes its place.
+    DestinationReplacedAfterBatch,
+    /// Every queued version is already gone from the source prefix.
+    SourceAlreadyEmpty,
 }
 
 fn archive_batch_fixture(
@@ -2268,11 +2306,6 @@ fn archive_batch_fixture(
                 url.path(),
                 format!("/fixture-bucket/root/archive/task/a{index:04}")
             );
-            if matches!(fault, ArchiveBatchFault::SourceWriteDuringFinalHead)
-                && !completed_worker.lock().unwrap().is_empty()
-            {
-                new_source_worker.store(true, Ordering::SeqCst);
-            }
             return (head(version, "copied", 3), FixtureResponsePolicy::Standard);
         }
         let completed = completed_worker.lock().unwrap();
@@ -2282,15 +2315,28 @@ fn archive_batch_fixture(
                 return (registry_listing(), FixtureResponsePolicy::Standard);
             }
             if prefix == "root/archive/task/" {
+                // The final destination check follows the deletion. A source
+                // write during it must show in the source listing after it.
+                if matches!(fault, ArchiveBatchFault::SourceWriteDuringFinalCheck)
+                    && !completed.is_empty()
+                {
+                    new_source_worker.store(true, Ordering::SeqCst);
+                }
                 let skip = usize::from(
                     matches!(fault, ArchiveBatchFault::DestinationAfterBatch)
                         && !completed.is_empty(),
                 );
+                let replaced = matches!(fault, ArchiveBatchFault::DestinationReplacedAfterBatch)
+                    && !completed.is_empty();
                 let rows = (skip..count)
                     .map(|index| {
                         version_row(
                             &format!("root/archive/task/a{index:04}"),
-                            &format!("dst{index}"),
+                            &if replaced && index == 0 {
+                                "replacement".to_owned()
+                            } else {
+                                format!("dst{index}")
+                            },
                         )
                         .replace("&quot;abc&quot;", "&quot;copied&quot;")
                         .replace("<IsLatest>false</IsLatest>", "<IsLatest>true</IsLatest>")
@@ -2308,7 +2354,9 @@ fn archive_batch_fixture(
             };
             let mut rows = (0..count)
                 .filter(|index| {
-                    !completed.contains(&(format!("root/task/a{index:04}"), version_for(*index)))
+                    !matches!(fault, ArchiveBatchFault::SourceAlreadyEmpty)
+                        && !completed
+                            .contains(&(format!("root/task/a{index:04}"), version_for(*index)))
                 })
                 .map(|index| version_row(&format!("root/task/a{index:04}"), &version_for(index)))
                 .collect::<String>();
@@ -2378,8 +2426,114 @@ fn published_archive_batches_large_prefix_with_linear_destination_verification()
             .iter()
             .filter(|request| request.method == "HEAD")
             .count(),
-        count * 2
+        count,
+        "every destination version is read once, not once per verification"
     );
+}
+
+fn count_requests(requests: &[WireRequest], matches: impl Fn(&WireRequest) -> bool) -> usize {
+    requests.iter().filter(|request| matches(request)).count()
+}
+
+fn is_destination_listing(request: &WireRequest) -> bool {
+    request.target.contains("versions=")
+        && request.target.contains("prefix=root%2Farchive%2Ftask%2F")
+}
+
+#[test]
+fn published_archive_reads_each_destination_version_once_across_delete_batches() {
+    let count = 2001;
+    let (result, requests, deleted) = archive_batch_fixture(count, ArchiveBatchFault::None);
+    assert_eq!(deleted, count);
+    assert_eq!(result.unwrap()["cleaned_prefixes"], json!(["task"]));
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "POST"),
+        2
+    );
+    // The last of 2001 versions is a batch of its own, sent as one DELETE.
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "DELETE"),
+        1
+    );
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "HEAD"),
+        count,
+        "N versions in three batches cost N HEADs, not N for each of four verifications"
+    );
+    // One destination listing for the complete verification and one for each
+    // confirmation: before batches two and three and at the end.
+    assert_eq!(count_requests(&requests, is_destination_listing), 4);
+}
+
+#[test]
+fn published_archive_stops_further_batches_when_the_destination_changes_between_batches() {
+    for fault in [
+        ArchiveBatchFault::DestinationAfterBatch,
+        ArchiveBatchFault::DestinationReplacedAfterBatch,
+    ] {
+        let (result, requests, deleted) = archive_batch_fixture(1001, fault);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("archive destination history changed after it was verified")
+        );
+        assert_eq!(deleted, 1000, "the second batch is never sent");
+        assert_eq!(
+            count_requests(&requests, |request| matches!(
+                request.method.as_str(),
+                "POST" | "DELETE"
+            )),
+            1
+        );
+        assert_eq!(
+            count_requests(&requests, |request| request.method == "HEAD"),
+            1001
+        );
+    }
+}
+
+#[test]
+fn published_archive_without_anything_to_delete_is_verified_once_and_reported_clean() {
+    let count = 4;
+    let (result, requests, deleted) =
+        archive_batch_fixture(count, ArchiveBatchFault::SourceAlreadyEmpty);
+    assert_eq!(deleted, 0);
+    let result = result.unwrap();
+    assert_eq!(result["cleaned_prefixes"], json!(["task"]));
+    assert!(result["deleted"].as_array().unwrap().is_empty());
+    assert_eq!(
+        result["already_absent"].as_array().unwrap().len(),
+        count + 1
+    );
+    assert_eq!(
+        count_requests(&requests, |request| !matches!(
+            request.method.as_str(),
+            "GET" | "HEAD"
+        )),
+        0
+    );
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "HEAD"),
+        count
+    );
+    assert_eq!(count_requests(&requests, is_destination_listing), 1);
+    // The source prefix is listed before the verification and again last.
+    assert_eq!(
+        count_requests(&requests, |request| request.target.contains("versions=")
+            && request.target.contains("prefix=root%2Ftask%2F")),
+        2
+    );
+    // One registry read: its version listing before and after, and the body.
+    let registry = requests
+        .iter()
+        .filter(|request| {
+            request.target.contains(".workspace-mgr%2Farchive%2F")
+                || request.target.contains(".workspace-mgr/archive/")
+        })
+        .count();
+    assert_eq!(registry, 3, "{requests:#?}");
+    assert_eq!(requests.len(), count + 1 + 2 + registry);
 }
 
 #[test]
@@ -2404,14 +2558,19 @@ fn published_archive_rechecks_changed_registry_before_next_batch() {
 
 #[test]
 fn published_archive_does_not_report_clean_prefix_after_destination_loss() {
-    let (result, _, deleted) = archive_batch_fixture(4, ArchiveBatchFault::DestinationAfterBatch);
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("lost a previously copied")
-    );
-    assert_eq!(deleted, 4);
+    for fault in [
+        ArchiveBatchFault::DestinationAfterBatch,
+        ArchiveBatchFault::DestinationReplacedAfterBatch,
+    ] {
+        let (result, _, deleted) = archive_batch_fixture(4, fault);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("archive destination history changed after it was verified")
+        );
+        assert_eq!(deleted, 4);
+    }
 }
 
 #[test]
@@ -2497,14 +2656,16 @@ fn published_archive_retires_pre_versioning_null_source_with_explicit_guarded_de
             .iter()
             .filter(|request| request.method == "HEAD")
             .count(),
-        12
+        // The null generation is a source version: the destination's four
+        // immutable versions are still read once.
+        4
     );
 }
 
 #[test]
-fn published_archive_final_inventory_retains_write_during_final_destination_heads() {
+fn published_archive_final_inventory_retains_write_during_final_destination_check() {
     let (result, _, deleted) =
-        archive_batch_fixture(4, ArchiveBatchFault::SourceWriteDuringFinalHead);
+        archive_batch_fixture(4, ArchiveBatchFault::SourceWriteDuringFinalCheck);
     let result = result.unwrap();
     assert_eq!(deleted, 4);
     assert_eq!(result["cleaned_prefixes"], json!([]));
@@ -2516,4 +2677,543 @@ fn published_archive_final_inventory_retains_write_during_final_destination_head
             "version_id":"late-source-version"
         }])
     );
+}
+
+/// One published archive of `task` with one queued source version, served to
+/// a cleanup run. `before_delete` runs once, when the source prefix is first
+/// listed: after the request's proof was built and before the confirmation
+/// that precedes the deletion.
+#[cfg(unix)]
+struct CleanupRunFixture {
+    _directory: tempfile::TempDir,
+    repo: GitRepo,
+    receipt: Value,
+    worker: RoutedFixture,
+    round_trips: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+fn registry_key_of(source: &str) -> String {
+    format!(
+        "root/.workspace-mgr/archive/{}.json",
+        crate::hex::encode_lower(Sha256::digest(source.as_bytes()))
+    )
+}
+
+#[cfg(unix)]
+fn cleanup_run_fixture(
+    before_delete: impl Fn(&std::path::Path) + Send + Sync + 'static,
+) -> CleanupRunFixture {
+    use std::sync::atomic::AtomicBool;
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = GitRepo {
+        root: directory.path().join("checkout"),
+    };
+    fs::create_dir(&repo.root).unwrap();
+    let receipt = copied_receipt();
+    published_proof(&repo, &directory.path().join("remote.git"), &receipt);
+    let stored = receipt.clone();
+    let retired = AtomicBool::new(false);
+    let listed = AtomicBool::new(false);
+    let home = directory.path().to_path_buf();
+    let (client, worker) = routed_fixture(move |request| {
+        if request.method == "DELETE" {
+            assert_eq!(request.target, "/fixture-bucket/root/task/a?versionId=v1");
+            assert!(!retired.swap(true, Ordering::SeqCst));
+            return deleted();
+        }
+        if request.method == "HEAD" {
+            return head("dst", "copied", 3);
+        }
+        assert_eq!(request.method, "GET");
+        let url = url::Url::parse(&format!("http://fixture{}", request.target)).unwrap();
+        let query = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+        if query.contains_key("versioning") {
+            return versioning();
+        }
+        if !query.contains_key("versions") {
+            return registry_body(&stored);
+        }
+        match query["prefix"].as_str() {
+            prefix if prefix == registry_object() => registry_listing(),
+            "root/archive/task/" => history(
+                &version_row("root/archive/task/a", "dst")
+                    .replace("&quot;abc&quot;", "&quot;copied&quot;")
+                    .replace("<IsLatest>false", "<IsLatest>true"),
+            ),
+            "root/task/" => {
+                if !listed.swap(true, Ordering::SeqCst) {
+                    before_delete(&home);
+                }
+                if retired.load(Ordering::SeqCst) {
+                    history("")
+                } else {
+                    history(
+                        &version_row("root/task/a", "v1")
+                            .replace("<IsLatest>false", "<IsLatest>true"),
+                    )
+                }
+            }
+            _ => history(""),
+        }
+    });
+    configure_repo(&client, &repo);
+    let round_trips = crate::purge_run::tests::count_round_trips(&repo, directory.path());
+    CleanupRunFixture {
+        _directory: directory,
+        repo,
+        receipt,
+        worker,
+        round_trips,
+    }
+}
+
+#[cfg(unix)]
+fn cleanup_request(receipt: &Value) -> Value {
+    json!({"candidates":[{"pointer":"task/.workspace-mgr-archive.json","object":"task/a","version_id":"v1"}],"prefixes":[receipt]})
+}
+
+/// What another checkout publishes on the shared branch during a cleanup.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum LaterPublication {
+    Unrelated,
+    RemoveReceipt,
+    /// Another valid receipt at the path of the published one.
+    RewriteReceipt,
+}
+
+/// Another checkout moves the shared branch, keeping, removing or rewriting
+/// the receipt.
+#[cfg(unix)]
+fn publish_from_another_checkout(home: &std::path::Path, later: LaterPublication) {
+    let other = GitRepo {
+        root: home.join(format!("other-{later:?}")),
+    };
+    crate::process::run(
+        "git",
+        [
+            "clone",
+            "-q",
+            // The remote's HEAD may name another default branch.
+            "--branch",
+            "main",
+            home.join("remote.git").to_str().unwrap(),
+            other.root.to_str().unwrap(),
+        ],
+        home,
+    )
+    .unwrap();
+    other.run(["config", "user.name", "Other"]).unwrap();
+    other
+        .run(["config", "user.email", "other@example.invalid"])
+        .unwrap();
+    match later {
+        LaterPublication::RemoveReceipt => {
+            other
+                .run(["rm", "-q", "archive/task/.workspace-mgr-archive.json"])
+                .unwrap();
+        }
+        LaterPublication::Unrelated => {
+            fs::write(other.root.join("unrelated.txt"), "later work").unwrap();
+            other.run(["add", "."]).unwrap();
+        }
+        LaterPublication::RewriteReceipt => {
+            let path = other.root.join("archive/task/.workspace-mgr-archive.json");
+            let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            // The same archive mapping another destination version.
+            receipt["versions"][0]["destination_version_id"] = "another".into();
+            fs::write(&path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+            other.run(["add", "."]).unwrap();
+        }
+    }
+    other.run(["commit", "-q", "-m", "later"]).unwrap();
+    other.run(["push", "-q", "origin", "main"]).unwrap();
+}
+
+#[cfg(unix)]
+fn mutations(requests: &[WireRequest]) -> usize {
+    count_requests(requests, |request| {
+        !matches!(request.method.as_str(), "GET" | "HEAD")
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_run_opens_one_client_fetches_once_and_asks_the_remote_twice_for_a_group() {
+    use crate::purge_run::tests::round_trips;
+
+    let fixture = cleanup_run_fixture(|_| {});
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let request = cleanup_request(&fixture.receipt);
+    let first =
+        crate::storage_metadata::version_purge_delete(&run, &fixture.repo, &request).unwrap();
+    assert_eq!(first["cleaned_prefixes"], json!(["task"]));
+    assert_eq!(first["deleted"].as_array().unwrap().len(), 1);
+    // For the run: one fetch of the shared branch and one answer to build
+    // proofs from. For the group: one confirmation after its verification
+    // began and before the deletion, and one before it is reported clean.
+    assert_eq!(round_trips(&fixture.round_trips), 4);
+    assert_eq!(run.round_trips(), (3, 1));
+    // A later group of the same run costs its own confirmation only: here
+    // nothing is left to delete, so there is no second one.
+    let second =
+        crate::storage_metadata::version_purge_delete(&run, &fixture.repo, &request).unwrap();
+    assert_eq!(second["cleaned_prefixes"], json!(["task"]));
+    assert!(second["deleted"].as_array().unwrap().is_empty());
+    assert_eq!(second["already_absent"].as_array().unwrap().len(), 1);
+    assert_eq!(round_trips(&fixture.round_trips), 5);
+    assert_eq!(run.round_trips(), (4, 1));
+    let requests = fixture.worker.finish_requests();
+    assert_eq!(
+        count_requests(&requests, |request| request.target.contains("versioning")),
+        1,
+        "one client and one bucket versioning check serve both requests"
+    );
+    // The registry is read once for the request and once more after a
+    // deletion: the first read is not repeated before the deletion.
+    assert_eq!(
+        count_requests(&requests, |request| request
+            .target
+            .contains(".workspace-mgr%2Farchive%2F")
+            || request.target.contains(".workspace-mgr/archive/")),
+        3 * 3,
+        "{requests:#?}"
+    );
+    assert_eq!(mutations(&requests), 1);
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "HEAD"),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_follows_a_shared_branch_that_moved_while_the_receipt_stays_published() {
+    let fixture = cleanup_run_fixture(|home| {
+        publish_from_another_checkout(home, LaterPublication::Unrelated)
+    });
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let stale = run.base(&fixture.repo).unwrap();
+    let result = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap();
+    assert_eq!(result["cleaned_prefixes"], json!(["task"]));
+    assert_ne!(run.base(&fixture.repo).unwrap(), stale);
+    assert_eq!(
+        run.round_trips().1,
+        2,
+        "fetched again once, for the revision the remote reported"
+    );
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_when_the_moved_shared_branch_no_longer_publishes_the_receipt() {
+    let fixture = cleanup_run_fixture(|home| {
+        publish_from_another_checkout(home, LaterPublication::RemoveReceipt)
+    });
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let error = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("not published on the current shared branch"),
+        "{error}"
+    );
+    assert!(error.contains("git show"), "{error}");
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_when_the_moved_shared_branch_publishes_another_receipt() {
+    // The binding and its control body are untouched and the S3 registry
+    // still holds the old receipt: only the file at the new tip differs.
+    let fixture = cleanup_run_fixture(|home| {
+        publish_from_another_checkout(home, LaterPublication::RewriteReceipt)
+    });
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let error = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("selects another receipt"), "{error}");
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_a_shared_branch_reconfigured_during_the_run() {
+    let fixture = cleanup_run_fixture(|home| {
+        let repo = GitRepo {
+            root: home.join("checkout"),
+        };
+        let mut config = crate::config::Config::load(&repo).unwrap();
+        config.git.branch = "another".into();
+        fs::write(crate::config::Config::path(&repo), config.render().unwrap()).unwrap();
+    });
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let error = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("reconfigured during the run"), "{error}");
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_a_binding_removed_or_replaced_after_its_proof_and_before_the_deletion() {
+    for replace in [false, true] {
+        let fixture = cleanup_run_fixture(move |home| {
+            let repo = GitRepo {
+                root: home.join("checkout"),
+            };
+            let reference = crate::archive_registry::binding_ref(&copied_receipt()).unwrap();
+            let refspec = if replace {
+                let other = crate::archive_git_control::object_ids(&repo.root, "{}", true).unwrap();
+                format!("+{}:{reference}", other.commit)
+            } else {
+                format!(":{reference}")
+            };
+            repo.run(["push", "-q", "origin", &refspec]).unwrap();
+        });
+        let run = PurgeRun::new(&fixture.repo).unwrap();
+        let error = crate::storage_metadata::version_purge_delete(
+            &run,
+            &fixture.repo,
+            &cleanup_request(&fixture.receipt),
+        )
+        .unwrap_err();
+        // A refusal of this group says nothing about reaching the remote.
+        assert!(!error.is_transient());
+        let error = error.to_string();
+        assert!(error.contains("removed or replaced"), "{error}");
+        // The refused answer is not left to a later reader of the run.
+        let asked = run.round_trips().0;
+        run.known_refs(&fixture.repo).unwrap();
+        assert_eq!(run.round_trips().0, asked + 1);
+        assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_discovery_of_a_run_repeats_a_fetch_the_remote_refused() {
+    use crate::purge_run::tests::round_trips;
+
+    let fixture = cleanup_run_fixture(|_| {});
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let client = run.client(&fixture.repo).unwrap();
+    fs::write(fixture._directory.path().join("refuse.1"), "").unwrap();
+    let catalog = bound_destination_receipts(client, &fixture.repo, Some(&run)).unwrap();
+    assert_eq!(catalog.receipts, vec![fixture.receipt.clone()]);
+    // The refused fetch, its repeat, and the remote's answer that confirms
+    // the fetched claims.
+    assert_eq!(round_trips(&fixture.round_trips), 3);
+    assert_eq!(run.round_trips(), (1, 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cleanup_group_that_cannot_reach_the_git_remote_fails_as_unreachable_not_as_refused() {
+    let fixture = cleanup_run_fixture(|_| panic!("the source must not be listed"));
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    for refusal in 0..8 {
+        fs::write(
+            fixture._directory.path().join(format!("refuse.{refusal}")),
+            "",
+        )
+        .unwrap();
+    }
+    let error = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err();
+    // This is what lets cleanup stop after a run of such groups, and only
+    // of such groups.
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error.to_string().starts_with("git failed with exit code "),
+        "{error}"
+    );
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retained_destination_whose_binding_cannot_be_asked_for_fails_as_unreachable() {
+    let fixture = cleanup_run_fixture(|_| {});
+    crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt).unwrap();
+    fs::write(fixture._directory.path().join("refuse.1"), "").unwrap();
+    let error =
+        crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt)
+            .unwrap_err();
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error.to_string().starts_with("git failed with exit code "),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_discovery_of_a_run_stops_a_fetch_that_hangs_and_repeats_it() {
+    use crate::purge_run::tests::{
+        ATTEMPTS, hang_round_trips, reset_network_times, round_trips, set_network_times,
+    };
+    use std::time::{Duration, Instant};
+
+    let fixture = cleanup_run_fixture(|_| {});
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let client = run.client(&fixture.repo).unwrap();
+    let hung = hang_round_trips(&fixture.repo, fixture._directory.path());
+    // The limit of a fetch, not that of a ref listing.
+    set_network_times(
+        Duration::from_secs(40),
+        Duration::from_secs(1),
+        Duration::from_secs(40),
+    );
+    let started = Instant::now();
+    let error = bound_destination_receipts(client, &fixture.repo, Some(&run))
+        .map(drop)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    reset_network_times();
+    let attempts = round_trips(&hung);
+    // The calls that still hang end with their log.
+    fs::remove_file(&hung).unwrap();
+    // The remote stays silent for about a minute, which is what a fetch
+    // without a limit takes.
+    assert!(elapsed < Duration::from_secs(40), "{elapsed:?}");
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("git fetch was stopped after 1 s"),
+        "{error}"
+    );
+    assert_eq!(attempts, ATTEMPTS);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_binding_check_of_a_retained_destination_stops_a_listing_that_hangs() {
+    use crate::purge_run::tests::{
+        hang_round_trips, reset_network_times, round_trips, set_network_times,
+    };
+    use std::time::{Duration, Instant};
+
+    let fixture = cleanup_run_fixture(|_| {});
+    let hung = hang_round_trips(&fixture.repo, fixture._directory.path());
+    // The limit of a ref listing, not that of a fetch.
+    set_network_times(
+        Duration::from_secs(1),
+        Duration::from_secs(40),
+        Duration::from_secs(40),
+    );
+    let started = Instant::now();
+    let error =
+        crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt)
+            .unwrap_err();
+    let elapsed = started.elapsed();
+    reset_network_times();
+    let attempts = round_trips(&hung);
+    fs::remove_file(&hung).unwrap();
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("git ls-remote was stopped after 1 s"),
+        "{error}"
+    );
+    // This check is asked once: it is not repeated.
+    assert_eq!(attempts, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_never_recreates_a_missing_binding_to_delete_source_versions() {
+    let fixture = cleanup_run_fixture(|_| panic!("the source must not be listed"));
+    let reference = crate::archive_registry::binding_ref(&fixture.receipt).unwrap();
+    fixture
+        .repo
+        .run(["push", "-q", "origin", &format!(":{reference}")])
+        .unwrap();
+    let error = crate::storage_metadata::version_purge_adapter(
+        &fixture.repo,
+        "delete",
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("no canonical Git coordination binding"),
+        "{error}"
+    );
+    assert!(
+        fixture
+            .repo
+            .run(["ls-remote", "--refs", "origin", &reference])
+            .unwrap()
+            .stdout
+            .is_empty()
+    );
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_request_probes_no_registry_above_objects_inside_its_prefix_and_remembers_unmapped_directories()
+ {
+    let fixture = cleanup_run_fixture(|_| {});
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let mut request = cleanup_request(&fixture.receipt);
+    request["candidates"].as_array_mut().unwrap().extend([
+        json!({"pointer":"task/sub/x.wm-storage.json","object":"task/sub/x","version_id":"g1"}),
+        json!({"pointer":"other/dir/y.wm-storage.json","object":"other/dir/y","version_id":"g2"}),
+    ]);
+    for _ in 0..2 {
+        let result =
+            crate::storage_metadata::version_purge_delete(&run, &fixture.repo, &request).unwrap();
+        assert_eq!(result["cleaned_prefixes"], json!(["task"]));
+    }
+    let requests = fixture.worker.finish_requests();
+    let probes = |source: &str| {
+        let key = registry_key_of(source);
+        count_requests(&requests, |request| {
+            let url = url::Url::parse(&format!("http://fixture{}", request.target)).unwrap();
+            url.query_pairs()
+                .any(|(name, value)| name == "prefix" && value == key.as_str())
+        })
+    };
+    assert_eq!(
+        probes("task/sub"),
+        0,
+        "retired with its prefix or not at all"
+    );
+    // Each deletion still looks for a registry above an object retired on
+    // its own (one read is two listings); the request looked once per run.
+    assert_eq!(probes("other"), 2 + 2 * 2);
+    assert_eq!(probes("other/dir"), 2 + 2 * 2);
+    assert_eq!(mutations(&requests), 1);
 }

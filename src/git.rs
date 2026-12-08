@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::process::{ByteOutput, CommandOutput, run_bytes, run_unchecked, run_with, stream};
+use crate::process::{
+    ByteOutput, CommandOutput, run_bytes, run_unchecked, run_with, run_within, stream,
+};
 
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -280,6 +282,20 @@ impl GitRepo {
         let mut full = vec!["-C".to_owned(), self.root.to_string_lossy().into_owned()];
         full.extend(args.into_iter().map(|arg| arg.as_ref().to_owned()));
         run_with("git", full, &self.root, &BTreeMap::new(), None, true)
+    }
+
+    /// Like [`Self::run`] for a command that talks to a remote: it is stopped
+    /// when it has not finished within `limit`, and the failure names only
+    /// the Git subcommand, the first argument.
+    pub fn run_within<I, S>(&self, limit: std::time::Duration, args: I) -> Result<CommandOutput>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut full = vec!["-C".to_owned(), self.root.to_string_lossy().into_owned()];
+        full.extend(args.into_iter().map(|arg| arg.as_ref().to_owned()));
+        let name = format!("git {}", full.get(2).map_or("", String::as_str));
+        run_within("git", &full, &self.root, limit, name.trim_end())
     }
 
     pub fn run_unchecked<I, S>(&self, args: I) -> Result<CommandOutput>
@@ -762,16 +778,31 @@ impl GitRepo {
     }
 
     pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<String> {
+        self.fetch_branch_within(None, remote, branch)
+    }
+
+    /// [`Self::fetch_branch`], stopped when a `limit` is given and the fetch
+    /// has not finished within it.
+    pub fn fetch_branch_within(
+        &self,
+        limit: Option<std::time::Duration>,
+        remote: &str,
+        branch: &str,
+    ) -> Result<String> {
         let remote_ref = format!("refs/remotes/{remote}/{branch}");
         let refspec = format!("+refs/heads/{branch}:{remote_ref}");
-        self.run([
+        let fetch = [
             "fetch",
             "--quiet",
             "--no-tags",
             "--no-write-fetch-head",
             remote,
             &refspec,
-        ])?;
+        ];
+        match limit {
+            Some(limit) => self.run_within(limit, fetch)?,
+            None => self.run(fetch)?,
+        };
         self.optional_oid(&remote_ref)?
             .ok_or_else(|| Error::message(format!("fetch did not create {remote_ref}")))
     }

@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -216,6 +218,217 @@ where
         return Err(failure(program, code, stderr.trim()));
     }
     Ok(StreamOutput { code, stderr })
+}
+
+/// How long the diagnostics of a stopped child are still waited for, and the
+/// least time the output of a finished child gets to end.
+const OUTPUT_GRACE: Duration = Duration::from_millis(200);
+/// The longest the output of a finished child is waited for. What the child
+/// wrote is read as it is written, so output that has not ended by then is
+/// held open by another process.
+const OUTPUT_END: Duration = Duration::from_secs(5);
+/// How long a child that was asked to end may take before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+type Drained = mpsc::Receiver<std::io::Result<Vec<u8>>>;
+
+/// Reads a pipe to its end on a thread of its own, and hands over either
+/// everything or the read error. The thread outlives the caller when another
+/// process still holds the pipe's other end.
+fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = send.send(pipe.read_to_end(&mut buffer).map(|_| buffer));
+    });
+    receive
+}
+
+/// Ends a child that is still running, and reaps it. On Unix it is first
+/// asked to end (`SIGTERM`), which lets Git remove the lock files it holds,
+/// and killed only when it is still there after [`STOP_GRACE`]. Only the
+/// child itself is signalled, never its process group: that is the group of
+/// this process when it runs in a terminal.
+fn stop(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // The child is not reaped yet, so its id still names it.
+        let asked = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if asked.is_ok_and(|status| status.success()) {
+            let asked = Instant::now();
+            while asked.elapsed() < STOP_GRACE {
+                match child.try_wait() {
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Ok(Some(_)) => return,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs a command that must exit with success within `limit`. `name` is what
+/// the failure calls it.
+///
+/// A child still running when the limit ends is stopped and reaped (see
+/// [`stop`]), and the call fails with [`Error::Stopped`] whatever the child
+/// had written or did while it ended. Standard input is inherited, so a
+/// command that asks on the terminal can be answered within the limit.
+///
+/// Both outputs are read on detached threads, so neither pipe can fill up,
+/// and a process the child started that survives it and keeps a pipe open
+/// (Git's `ssh`) cannot hold this call: once the child is gone, both outputs
+/// together get the rest of the limit, at most [`OUTPUT_END`], to end. Output
+/// that has not ended, or that could not be read to its end, is never
+/// returned: the call fails with [`Error::Unfinished`] or the read error.
+pub fn run_within<I, S>(
+    program: &str,
+    args: I,
+    cwd: &Path,
+    limit: Duration,
+    name: &str,
+) -> Result<CommandOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_owned())
+        .collect();
+    let mut child = Command::new(program)
+        .args(&args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound => Error::MissingCommand(program.to_owned()),
+            _ => Error::Io {
+                path: cwd.to_path_buf(),
+                source,
+            },
+        })?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        stop(&mut child);
+        return Err(Error::message("child output was not available"));
+    };
+    let (stdout, stderr) = (drain(stdout), drain(stderr));
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                stop(&mut child);
+                let said = match stderr.recv_timeout(OUTPUT_GRACE) {
+                    Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                    _ => String::new(),
+                };
+                return Err(Error::Stopped {
+                    command: name.to_owned(),
+                    seconds: limit.as_secs(),
+                    detail: diagnostic(&said, "no diagnostic output"),
+                });
+            }
+            Err(source) => {
+                stop(&mut child);
+                return Err(Error::Io {
+                    path: cwd.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    };
+    let wait = limit
+        .saturating_sub(started.elapsed())
+        .clamp(OUTPUT_GRACE, OUTPUT_END);
+    let exited = Exited {
+        program,
+        name,
+        cwd,
+        status,
+    };
+    exited.answer(Instant::now() + wait, &stdout, &stderr)
+}
+
+/// A child that exited by itself within its limit.
+struct Exited<'a> {
+    program: &'a str,
+    name: &'a str,
+    cwd: &'a Path,
+    status: ExitStatus,
+}
+
+impl Exited<'_> {
+    /// What the child answered, once both of its outputs ended and were read
+    /// completely. They share the one `deadline`.
+    fn answer(
+        &self,
+        deadline: Instant,
+        stdout: &Drained,
+        stderr: &Drained,
+    ) -> Result<CommandOutput> {
+        let within = |output: &Drained| {
+            output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        };
+        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+        let unread = |source| Error::Io {
+            path: self.cwd.to_path_buf(),
+            source,
+        };
+        let (stdout, stderr) = match (within(stdout), within(stderr)) {
+            (Some(stdout), Some(stderr)) => (stdout, stderr),
+            // Output that does not end is held open by a process the child
+            // left behind, and is no complete answer.
+            (_, stderr) => {
+                let said = match stderr {
+                    Some(Ok(bytes)) => text(bytes),
+                    _ => String::new(),
+                };
+                return Err(Error::Unfinished {
+                    command: self.name.to_owned(),
+                    status: self.status.to_string(),
+                    detail: diagnostic(&said, "no diagnostic output"),
+                });
+            }
+        };
+        let stdout = text(stdout.map_err(unread)?);
+        let stderr = text(stderr.map_err(unread)?);
+        let Some(code) = self.status.code() else {
+            return Err(Error::Terminated {
+                command: self.name.to_owned(),
+                status: self.status.to_string(),
+                detail: diagnostic(&stderr, "no diagnostic output"),
+            });
+        };
+        if code != 0 {
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            return Err(failure(self.program, code, detail));
+        }
+        Ok(CommandOutput {
+            code,
+            stdout,
+            stderr,
+        })
+    }
 }
 
 fn diagnostic(stderr: &str, fallback: &str) -> String {
@@ -494,6 +707,211 @@ mod tests {
             silent.to_string().ends_with("): no diagnostic output"),
             "{silent}"
         );
+    }
+
+    /// Whether a process with this id exists, running or not yet reaped.
+    #[cfg(unix)]
+    fn exists(pid: &str) -> bool {
+        run_unchecked("kill", ["-0", pid], Path::new("."))
+            .unwrap()
+            .success()
+    }
+
+    #[cfg(unix)]
+    fn recorded(path: &Path) -> String {
+        std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .trim()
+            .to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_outlives_its_limit_is_killed_and_reaped() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        // It ignores the request to end, so only a kill ends it.
+        let started = Instant::now();
+        let error = within_deadline({
+            let root = root.clone();
+            move || {
+                run_within(
+                    "sh",
+                    [
+                        "-c",
+                        "trap '' TERM; echo $$ > pid; echo waiting >&2; exec sleep 40",
+                    ],
+                    &root,
+                    Duration::from_secs(1),
+                    "sh sleeping",
+                )
+                .unwrap_err()
+            }
+        });
+        let elapsed = started.elapsed();
+        match &error {
+            Error::Stopped {
+                command,
+                seconds,
+                detail,
+            } => {
+                assert_eq!(command, "sh sleeping");
+                assert_eq!(*seconds, 1);
+                assert_eq!(detail, "waiting");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        // It was first asked to end and given the time to.
+        assert!(
+            elapsed >= Duration::from_secs(1) + STOP_GRACE,
+            "{elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        // A killed child that was not reaped still exists.
+        let pid = recorded(&root.join("pid"));
+        assert!(!exists(&pid), "process {pid} is still there");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_at_its_limit_is_asked_to_end_before_it_is_killed_and_answers_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        // What Git does when it is asked to end: it cleans up and exits. The
+        // exit code and the output of a stopped child are no answer.
+        let script = "trap 'echo asked > cleaned; echo done; exit 0' TERM; echo $$ > pid; \
+                      n=0; while [ $n -lt 800 ]; do sleep 0.05; n=$((n+1)); done";
+        let started = Instant::now();
+        let outcome = within_deadline({
+            let root = root.clone();
+            move || run_within("sh", ["-c", script], &root, Duration::from_secs(2), "sh")
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(outcome, Err(Error::Stopped { seconds: 2, .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(recorded(&root.join("cleaned")), "asked");
+        // It ended by itself, well before it would have been killed.
+        assert!(elapsed < Duration::from_secs(2) + STOP_GRACE, "{elapsed:?}");
+        assert!(!exists(&recorded(&root.join("pid"))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_held_open_after_the_child_exited_fails_within_one_deadline() {
+        // The process left behind holds both outputs; the child itself was
+        // done at once, with success and with a complete-looking answer.
+        let started = Instant::now();
+        let outcome = within_deadline(|| {
+            run_within(
+                "sh",
+                ["-c", "sleep 20 & echo answer; echo said >&2; exit 0"],
+                Path::new("."),
+                Duration::from_secs(3),
+                "sh leaving",
+            )
+        });
+        let elapsed = started.elapsed();
+        match outcome {
+            Err(Error::Unfinished {
+                command, status, ..
+            }) => {
+                assert_eq!(command, "sh leaving");
+                assert!(status.contains('0'), "{status}");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+        // Not twice the limit, once for each output.
+        assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let text = Error::Unfinished {
+            command: "git fetch".into(),
+            status: "exit status: 128".into(),
+            detail: "denied".into(),
+        }
+        .to_string();
+        assert_eq!(
+            text,
+            "git fetch exited (exit status: 128) but its output did not end, a process it started still holds it open: denied"
+        );
+        assert!(!text.contains("was stopped after"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_of_a_finished_child_is_not_waited_for_longer_than_its_cap() {
+        // A fetch may take ten minutes; a process it leaves behind may not.
+        let started = Instant::now();
+        let outcome = within_deadline(|| {
+            run_within(
+                "sh",
+                ["-c", "sleep 20 & exit 3"],
+                Path::new("."),
+                Duration::from_secs(600),
+                "sh",
+            )
+        });
+        assert!(
+            matches!(outcome, Err(Error::Unfinished { .. })),
+            "{outcome:?}"
+        );
+        assert!(started.elapsed() < OUTPUT_END + Duration::from_secs(5));
+    }
+
+    /// Gives `bytes`, then fails as a pipe that could not be read.
+    struct Broken(&'static [u8]);
+
+    impl Read for Broken {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(std::io::Error::other("fixture pipe failed"));
+            }
+            let count = self.0.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&self.0[..count]);
+            self.0 = &self.0[count..];
+            Ok(count)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_that_could_not_be_read_to_its_end_is_never_an_answer() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // What arrived before the failure ends on a line and reads as a
+        // complete, shorter ref listing.
+        let read = drain(Broken(b"1111\trefs/heads/main\n")).recv().unwrap();
+        assert_eq!(read.unwrap_err().to_string(), "fixture pipe failed");
+        let exited = Exited {
+            program: "git",
+            name: "git ls-remote",
+            cwd: Path::new("."),
+            status: ExitStatus::from_raw(0),
+        };
+        let soon = || Instant::now() + Duration::from_secs(30);
+        let whole = || drain(&b"1111\trefs/heads/main\n"[..]);
+        let answer = exited.answer(soon(), &whole(), &drain(&b""[..])).unwrap();
+        assert_eq!(answer.stdout, "1111\trefs/heads/main\n");
+        for (stdout, stderr) in [
+            (drain(Broken(b"1111\trefs/heads/main\n")), drain(&b""[..])),
+            (whole(), drain(Broken(b"warning\n"))),
+            (drain(Broken(b"")), drain(Broken(b""))),
+        ] {
+            match exited.answer(soon(), &stdout, &stderr) {
+                Err(Error::Io { source, .. }) => {
+                    assert_eq!(source.to_string(), "fixture pipe failed");
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        // A reader that is gone without a result is no answer either.
+        let (gone, lost) = mpsc::channel();
+        drop(gone);
+        assert!(matches!(
+            exited.answer(soon(), &lost, &drain(&b""[..])),
+            Err(Error::Unfinished { .. })
+        ));
     }
 
     #[cfg(unix)]

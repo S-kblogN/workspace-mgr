@@ -376,6 +376,26 @@ that intent. Historical revisions use workspace-mgr hydration to interpret the
 canonical archive mappings after
 their original versions have been retired.
 
+Refresh cleans up to eight unrelated source prefixes at once and checkpoints
+the private queue after each confirmed group, under one lock and in the order
+groups finish. Related prefixes, one inside another or one archived onward
+from another's destination, are never in flight together. A failed group
+changes nothing, stays queued and does not stop unrelated groups; cleanup
+stops starting groups only after eight in a row could not reach the storage
+provider or the Git remote, or when a checkpoint cannot be saved. Cleanup
+never creates an archive registry binding: a published archive whose Git
+binding is missing on the remote is refused. The report's `deleted` holds only
+versions the provider deleted in that run and `already_absent` the queued
+versions that were already gone.
+
+A confirmed empty scan is remembered per receipt in the private
+`.workspace-mgr/local/s3-purge-clean.json`, keyed by the SHA-256 of the
+canonical receipt body with the time of the scan. For seven days refresh does
+not queue an unchanged receipt again; a changed receipt, an older entry, a
+ledger of another schema or a missing file all lead to the full scan. The
+ledger is separate from the purge queue, can only skip a verification, and
+never authorizes a deletion.
+
 Private purge queues and copy journals use schema 2, fencing the released
 0.6.0 reader's schema-1 deletion/resume path. New clients read old schema 1
 journals for preview, then durably persist schema 2 before any copy,

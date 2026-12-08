@@ -632,7 +632,7 @@ fn immutable_archive_reads_overlap_with_a_bounded_worker_count_and_keep_request_
     for (request, head) in requests.iter().zip(heads) {
         assert_eq!(head["VersionId"], request["VersionId"]);
     }
-    assert!((2..=READ_WORKERS).contains(&store.peak.load(Ordering::SeqCst)));
+    assert!((2..=HEAD_WORKERS).contains(&store.peak.load(Ordering::SeqCst)));
     store.peak.store(0, Ordering::SeqCst);
     let receipts = parallel_registries(&store, &requests, READ_WORKERS).unwrap();
     for (index, receipt) in receipts.into_iter().enumerate() {
@@ -652,7 +652,48 @@ fn immutable_archive_reads_overlap_with_a_bounded_worker_count_and_keep_request_
         .insert("head_object".to_owned(), 38);
     assert!(parallel_heads(&store, &requests).is_err());
     assert_eq!(store.active.load(Ordering::SeqCst), 0);
-    assert_eq!(store.memory.lock().unwrap().count("head_object"), 66);
+    assert!(store.memory.lock().unwrap().count("head_object") <= 66);
+    // A failed HEAD ends a long inventory: the requests in flight finish and
+    // no worker takes another one.
+    let long = requests
+        .iter()
+        .cycle()
+        .take(330)
+        .cloned()
+        .collect::<Vec<_>>();
+    let before = store.memory.lock().unwrap().count("head_object");
+    store
+        .memory
+        .lock()
+        .unwrap()
+        .state
+        .borrow_mut()
+        .fail
+        .insert("head_object".to_owned(), before + 5);
+    assert!(parallel_heads(&store, &long).is_err());
+    assert_eq!(store.active.load(Ordering::SeqCst), 0);
+    let sent = store.memory.lock().unwrap().count("head_object") - before;
+    assert!(
+        (5..=5 + 2 * HEAD_WORKERS).contains(&sent),
+        "{sent} of {} requests were sent after the fifth failed",
+        long.len()
+    );
+    // Several inventories verified at once share one bound.
+    store
+        .memory
+        .lock()
+        .unwrap()
+        .state
+        .borrow_mut()
+        .fail
+        .remove("head_object");
+    store.peak.store(0, Ordering::SeqCst);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| parallel_heads(&store, &requests).unwrap());
+        }
+    });
+    assert!((2..=HEAD_WORKERS).contains(&store.peak.load(Ordering::SeqCst)));
 }
 
 struct Fixture {
@@ -3931,4 +3972,213 @@ fn a_registry_write_that_stays_unapplied_stops_within_its_budget() {
         fixture.registry("publish", &receipt, &proof).unwrap()["status"],
         "published"
     );
+}
+
+/// A copied archive of `objects` payload objects and one delete marker.
+fn verified_fixture(objects: usize) -> (Fixture, Value, Value) {
+    let mut fixture = Fixture::new();
+    for index in 0..objects {
+        fixture.store.source(
+            &format!("object-{index:03}"),
+            &format!("source-{index}"),
+            format!("payload {index}").as_bytes(),
+            false,
+        );
+    }
+    fixture.store.source("retired", "retired", b"", true);
+    fixture.reserve();
+    let receipt = fixture.run("copy").unwrap();
+    let context = receipt_context(&receipt);
+    (fixture, receipt, context)
+}
+
+#[test]
+fn destination_heads_of_one_inventory_are_one_request_list_for_the_workers() {
+    struct Batches<'a> {
+        memory: &'a Memory,
+        heads: RefCell<Vec<usize>>,
+    }
+    impl Storage for Batches<'_> {
+        fn call(
+            &self,
+            operation: &str,
+            args: &Value,
+            body: Option<&[u8]>,
+        ) -> std::result::Result<S3Response, S3Error> {
+            self.memory.call(operation, args, body)
+        }
+        fn bucket(&self) -> &str {
+            self.memory.bucket()
+        }
+        fn prefix(&self) -> &str {
+            self.memory.prefix()
+        }
+        fn b2(&self) -> bool {
+            false
+        }
+        fn read_heads(&self, requests: &[Value]) -> Result<Vec<Value>> {
+            self.heads.borrow_mut().push(requests.len());
+            requests
+                .iter()
+                .map(|args| Ok(self.call("head_object", args, None)?.value))
+                .collect()
+        }
+    }
+    let objects = 20;
+    let (fixture, receipt, context) = verified_fixture(objects);
+    let store = Batches {
+        memory: &fixture.store,
+        heads: RefCell::new(Vec::new()),
+    };
+    verify_history_with(&store, &context, &mut receipt.clone()).unwrap();
+    // A chunk per worker count made every chunk wait for its slowest answer.
+    assert_eq!(*store.heads.borrow(), [objects]);
+}
+
+#[test]
+fn a_verified_history_is_confirmed_by_one_listing_without_another_head() {
+    let (fixture, receipt, context) = verified_fixture(5);
+    let heads = fixture.store.count("head_object");
+    let verified = verified_history_with(&fixture.store, &context, &receipt).unwrap();
+    assert_eq!(fixture.store.count("head_object"), heads + 5);
+    assert!(!verified.additions);
+    assert_eq!(verified.rows.len(), 6);
+    let listings = fixture.store.count("list_object_versions");
+    confirm_history_with(&fixture.store, &context, &receipt, &verified).unwrap();
+    confirm_history_with(&fixture.store, &context, &receipt, &verified).unwrap();
+    assert_eq!(fixture.store.count("head_object"), heads + 5);
+    assert_eq!(fixture.store.count("list_object_versions"), listings + 2);
+}
+
+#[test]
+fn a_confirmation_fails_when_any_listed_row_of_the_destination_differs() {
+    let destination = "storage/2026/07/task/";
+    type Change = fn(&mut Vec<Version>);
+    let changes: [(&str, Change); 7] = [
+        ("lost payload", |versions| {
+            let at = versions
+                .iter()
+                .position(|row| row.value["delete_marker"] != true)
+                .unwrap();
+            versions.remove(at);
+        }),
+        ("lost marker", |versions| {
+            let at = versions
+                .iter()
+                .position(|row| row.value["delete_marker"] == true)
+                .unwrap();
+            versions.remove(at);
+        }),
+        ("replaced", |versions| {
+            versions[0].value["VersionId"] = "replacement".into();
+        }),
+        ("size", |versions| {
+            let row = versions
+                .iter_mut()
+                .find(|row| row.value["delete_marker"] != true)
+                .unwrap();
+            row.value["Size"] = 999.into();
+        }),
+        ("etag", |versions| {
+            let row = versions
+                .iter_mut()
+                .find(|row| row.value["delete_marker"] != true)
+                .unwrap();
+            row.value["ETag"] = "\"00000000000000000000000000000000\"".into();
+        }),
+        ("kind", |versions| {
+            let row = versions
+                .iter_mut()
+                .find(|row| row.value["delete_marker"] != true)
+                .unwrap();
+            row.value["delete_marker"] = true.into();
+        }),
+        ("no longer current", |versions| {
+            versions[0].value["IsLatest"] = false.into();
+        }),
+    ];
+    for (name, change) in changes {
+        let (fixture, receipt, context) = verified_fixture(3);
+        let verified = verified_history_with(&fixture.store, &context, &receipt).unwrap();
+        let heads = fixture.store.count("head_object");
+        {
+            let mut state = fixture.store.state.borrow_mut();
+            let (mut copied, mut others): (Vec<_>, Vec<_>) = state
+                .versions
+                .drain(..)
+                .partition(|row| row.value["Key"].as_str().unwrap().starts_with(destination));
+            assert_eq!(copied.len(), 4);
+            change(&mut copied);
+            others.extend(copied);
+            state.versions = others;
+        }
+        let error = confirm_history_with(&fixture.store, &context, &receipt, &verified)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("archive destination history changed after it was verified"),
+            "{name}: {error}"
+        );
+        assert_eq!(fixture.store.count("head_object"), heads, "{name}");
+    }
+    // A version nothing in the receipt names changes the history as well.
+    let (fixture, receipt, context) = verified_fixture(3);
+    let verified = verified_history_with(&fixture.store, &context, &receipt).unwrap();
+    fixture.store.add(
+        &format!("{destination}foreign"),
+        "foreign",
+        b"foreign",
+        false,
+        None,
+        Value::Null,
+    );
+    assert!(confirm_history_with(&fixture.store, &context, &receipt, &verified).is_err());
+}
+
+#[test]
+fn a_confirmation_reads_every_head_again_for_another_receipt() {
+    // The record of one receipt proves nothing about another.
+    let (fixture, receipt, context) = verified_fixture(3);
+    let verified = verified_history_with(&fixture.store, &context, &receipt).unwrap();
+    let mut other = receipt.clone();
+    other["versions"][0]["size"] = 12345.into();
+    let heads = fixture.store.count("head_object");
+    assert!(
+        confirm_history_with(&fixture.store, &context, &other, &verified)
+            .unwrap_err()
+            .to_string()
+            .contains("missing or mismatched")
+    );
+    assert!(fixture.store.count("head_object") > heads);
+    // Nor is a destination version ever the replaceable null generation.
+    let mut null = receipt.clone();
+    null["versions"][0]["destination_version_id"] = "null".into();
+    assert!(verified_history_with(&fixture.store, &context, &null).is_err());
+}
+
+#[test]
+fn a_renamed_task_confirmation_allows_later_versions_but_no_lost_copy() {
+    let (fixture, receipt) = renamed_history_fixture();
+    let context = receipt_context(&receipt);
+    let verified = verified_history_with(&fixture.store, &context, &receipt).unwrap();
+    assert!(verified.additions);
+    fixture.store.add(
+        "storage/20260702-123456-renamed/data",
+        "later",
+        b"updated payload",
+        false,
+        None,
+        Value::Null,
+    );
+    let heads = fixture.store.count("head_object");
+    confirm_history_with(&fixture.store, &context, &receipt, &verified).unwrap();
+    assert_eq!(fixture.store.count("head_object"), heads);
+    let copied = receipt["versions"][0]["destination_version_id"].clone();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .versions
+        .retain(|row| row.value["VersionId"] != copied);
+    assert!(confirm_history_with(&fixture.store, &context, &receipt, &verified).is_err());
 }

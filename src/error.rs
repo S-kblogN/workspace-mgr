@@ -52,6 +52,27 @@ pub enum Error {
         status: String,
         detail: String,
     },
+
+    /// A child that had not finished when its time limit ran out and was
+    /// stopped. Whatever it had written answers nothing.
+    #[error("{command} was stopped after {seconds} s without finishing: {detail}")]
+    Stopped {
+        command: String,
+        seconds: u64,
+        detail: String,
+    },
+
+    /// A child that exited within its time limit while a process it had
+    /// started kept its output open. Output that did not end is no complete
+    /// answer, whatever the exit status says.
+    #[error(
+        "{command} exited ({status}) but its output did not end, a process it started still holds it open: {detail}"
+    )]
+    Unfinished {
+        command: String,
+        status: String,
+        detail: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -77,6 +98,41 @@ impl Error {
         }
     }
 
+    /// The failure of a Git command that only asks the remote (a fetch or a
+    /// ref listing), after its repeats: the remote could not be reached,
+    /// which may differ when repeated and leaves nothing pending. It prints
+    /// as Git reported it.
+    ///
+    /// A fetch that could not lock a ref of this repository did reach the
+    /// remote, and repeating it changes nothing while the lock file exists:
+    /// that failure stays a plain one and says what to look at.
+    pub fn remote_unreachable(self) -> Self {
+        match self {
+            Self::Command { .. } if self.is_local_ref_lock() => Self::Message(format!(
+                "{self}\nA ref of this repository is locked, so this is not a failure to reach the Git remote: another Git process may be running in the repository. If none is, the lock file Git names is stale; remove it and retry. workspace-mgr never removes it."
+            )),
+            Self::Command { .. } | Self::Stopped { .. } | Self::Unfinished { .. } => {
+                Self::Transient {
+                    detail: self.to_string(),
+                    unanswered: false,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Git failed because it could not take the lock file of a ref or of
+    /// another file of the local repository.
+    pub fn is_local_ref_lock(&self) -> bool {
+        let Self::Command { detail, .. } = self else {
+            return false;
+        };
+        detail.contains("cannot lock ref")
+            || detail
+                .lines()
+                .any(|line| line.contains("Unable to create '") && line.contains(".lock'"))
+    }
+
     /// A transient failure after which the outcome of a write is unknown.
     pub fn is_unanswered(&self) -> bool {
         matches!(
@@ -97,5 +153,60 @@ impl<T> IoContext<T> for std::io::Result<T> {
     fn at(self, path: impl Into<PathBuf>) -> Result<T> {
         let path = path.into();
         self.map_err(|source| Error::Io { path, source })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(detail: &str) -> Error {
+        Error::Command {
+            command: "git".into(),
+            code: 1,
+            detail: detail.into(),
+        }
+    }
+
+    #[test]
+    fn a_locked_local_ref_is_told_apart_from_a_remote_that_cannot_be_reached() {
+        for detail in [
+            "error: cannot lock ref 'refs/remotes/origin/main': Unable to create '/r/.git/refs/remotes/origin/main.lock': File exists.",
+            "fatal: Unable to create '/r/.git/packed-refs.lock': File exists.\n\nAnother git process seems to be running in this repository",
+            "error: cannot lock ref 'refs/workspace-mgr/x/y': is at 1 but expected 2",
+        ] {
+            let error = git(detail);
+            assert!(error.is_local_ref_lock(), "{detail}");
+            let error = error.remote_unreachable();
+            assert!(!error.is_transient(), "{detail}");
+            let text = error.to_string();
+            assert!(text.starts_with("git failed with exit code 1: "), "{text}");
+            assert!(text.contains(detail), "{text}");
+            assert!(text.contains("stale; remove it and retry"), "{text}");
+        }
+        for detail in [
+            "fatal: Could not read from remote repository.",
+            "fatal: unable to access 'https://example.invalid/': Could not resolve host",
+            "fatal: Unable to create temporary file",
+            "remote: main.lock",
+        ] {
+            let error = git(detail);
+            assert!(!error.is_local_ref_lock(), "{detail}");
+            assert!(error.remote_unreachable().is_transient(), "{detail}");
+        }
+        // Only Git's own failure is read this way.
+        let stopped = Error::Stopped {
+            command: "git fetch".into(),
+            seconds: 600,
+            detail: "cannot lock ref".into(),
+        };
+        assert!(!stopped.is_local_ref_lock());
+        assert!(stopped.remote_unreachable().is_transient());
+        let unfinished = Error::Unfinished {
+            command: "git ls-remote".into(),
+            status: "exit status: 0".into(),
+            detail: "no diagnostic output".into(),
+        };
+        assert!(unfinished.remote_unreachable().is_transient());
     }
 }

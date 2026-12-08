@@ -47,20 +47,48 @@ up to 1,000 per request, while retaining the ancestor registry checks and final
 version inventory. Every response must cover the requested exact key/version
 pairs once; HTTP 200 with an item error fails the operation. A regression fixture
 retires 2,005 versions in three requests and proves that partial failure can be
-retried without deleting neighboring objects. Archive retirement revalidates
-the complete published receipt, canonical registry and destination history
-before each batch of at most 1,000 exact versions and once after mutation.
+retried without deleting neighboring objects. Archive retirement validates
+the complete published receipt, canonical registry, Git binding and
+destination history once per source prefix, with one HEAD per destination
+version from a pool of 32 requests shared by the whole run. Before each
+further batch of at most 1,000 exact versions and once after mutation it
+lists the destination again and requires every row (key, version ID, size,
+ETag, delete-marker kind, current flag) to equal the verified ones, reads the
+registry again and has the Git remote confirm the binding and shared branch.
+A failed HEAD ends the pass instead of reading the rest of the inventory. An
+exact deletion that fails transiently is sent again up to four more times,
+and only for the versions the provider did not acknowledge.
 Pre-versioning `null` source versions use freshly guarded single-version
 deletion. A final source inventory runs after the destination checks, so new
 source writes remain pending. Cancellation retains its per-version ownership
 and journal protocol.
 
-Cleanup saves each confirmed source-prefix group atomically, keeping generic
-and receipt aliases of the same physical version together. Generic cleanup
-groups have at most 1,000 queued records. An interrupted or failed group remains
-retryable, while previous checkpoints survive. Refresh preserves the successful
-Git result and reports cleanup errors, durable pending versions and prefixes
-in JSON; group progress goes to stderr.
+Cleanup runs up to eight unrelated source-prefix groups at once
+(`GROUP_WORKERS`); a prefix inside another one, or archived onward from
+another archive's destination, waits for it, and batches of other retired
+versions follow one at a time. One storage client, one bucket-versioning check
+and one fetch of the shared branch serve the whole run, and groups that need
+the Git remote's refs at the same moment share one answer that was requested
+after each of them asked. A fetch or ref listing that cannot reach the remote
+is repeated up to three times; a ref listing is stopped after 60 seconds and a
+fetch after 10 minutes (`GIT_LISTING_LIMIT`, `GIT_FETCH_LIMIT`), so a remote
+that never answers holds a question for a little over 4 or 40 minutes.
+
+Cleanup saves each confirmed source-prefix group atomically as it finishes,
+keeping generic and receipt aliases of the same physical version together.
+Generic cleanup groups have at most 1,000 queued records. An interrupted or
+failed group remains retryable and does not stop unrelated groups, while
+previous checkpoints survive. No further group starts once eight groups in a
+row could not reach the storage provider or the Git remote, or once a
+checkpoint could not be saved. Refresh preserves the successful Git result and
+reports cleanup errors, durable pending versions and prefixes in JSON; group
+progress goes to stderr.
+
+A receipt whose source prefix was listed empty is recorded in the private
+`.workspace-mgr/local/s3-purge-clean.json` under the SHA-256 of its body. For
+seven days an unchanged receipt is not queued or verified again, so a refresh
+with nothing to clean sends no cleanup request for it. After seven days, or
+when the file is deleted, the prefix is verified again in full.
 
 Task rename uses the same server-side history copy as archive at publication.
 Unchanged copied payloads require no client payload transfer. Active renamed

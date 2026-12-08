@@ -782,8 +782,38 @@ completes the update, run it again.
 
 If S3 cleanup fails after Git synchronization, refresh retains the successful
 Git result and reports `storage.purge.errors`, `cleanup_pending` and a warning.
-Confirmed source-prefix groups are checkpointed before the next group; rerun
+Cleanup works on up to eight unrelated archived source prefixes at once; a
+prefix inside another one, or archived onward from another archive's
+destination, waits for it. Each confirmed group is checkpointed atomically as
+it finishes. A failed group stays queued and is named in the errors while the
+unrelated groups continue. No further group starts once eight groups in a row
+could not reach the storage provider or the Git remote, or once progress could
+not be saved; a group refused for a reason of its own does not count. Rerun
 refresh to finish the durable queue. Group progress is printed to stderr.
+
+`storage.purge.deleted` lists only versions the provider deleted in this run,
+and `storage.purge.already_absent` lists queued versions that were already
+gone. A fetch or ref listing that cannot reach the Git remote during cleanup
+is repeated up to three times. A ref listing that has not finished after 60
+seconds, or a fetch that has not finished after 10 minutes, is stopped and
+counts as such a failure, and stderr says that cleanup is waiting for the
+remote once an answer takes more than 10 seconds. A remote that never answers
+therefore holds a question for a little over 4 minutes (ref listing) or 40
+minutes (fetch). The check of a retained archive destination's binding, in
+cleanup and in the archive command, is stopped after 60 seconds and not
+repeated. These limits include any
+credential prompt, so use an SSH agent, keychain or credential helper; a
+helper of a stopped Git command, such as `ssh`, may stay until its own
+timeout. Cleanup never recreates a missing archive
+registry binding: when the Git binding of a published archive is absent on the
+remote, that prefix is refused and nothing under it is deleted.
+
+A receipt whose source prefix cleanup listed empty is recorded in the private
+file `.workspace-mgr/local/s3-purge-clean.json`. For seven days refresh does
+not queue or list that prefix again unless the receipt changes; after that it
+is verified again, so a version written under the prefix in the meantime is
+reported. Delete the file to force full verification on the next refresh. The
+record only skips a verification and never authorizes a deletion.
 
 After incoming content is materialized and verified, refresh automatically
 cleans local and configured-remote branches that still match a verified merged
@@ -920,6 +950,8 @@ no old-prefix data versions or delete markers. `storage.purge` distinguishes
 retry state and report a warning even when Git push or refresh succeeded.
 An empty original inventory also keeps a `pending_prefixes` cleanup intent
 until its published receipt's full source scan confirms an empty prefix.
+That scan is then remembered for seven days per unchanged receipt in the
+private `.workspace-mgr/local/s3-purge-clean.json`, as described under refresh.
 Concurrent unmapped history is preserved and blocks completion. Preview and
 cancel an unpublished attempt with `archive --cancel --manifest <path> --dry-run`;
 apply restores local contents and metadata after verifying removal of its
