@@ -99,18 +99,19 @@ fn copy_response_bound(size: u64) -> Duration {
     Duration::from_secs((120 + size / (1 << 20)).min(1800))
 }
 
-/// How long to wait for a write whose answer never arrived before concluding
-/// that the provider did not apply it: as long as a copy of that size may take
-/// to answer, counted from the failure because the request may have been lost
-/// the moment it was sent.
-/// How much longer a write may still land that was sent no later than `sent`,
-/// the last time the journal was saved, when it can take `bound` to land. An
-/// unknown or future time of sending leaves the whole bound to wait.
+/// How much longer a write may still land that was sent no earlier than
+/// `sent`, when it can take `bound` to land. The journal is saved right before
+/// every request that creates a version, so its last save is that time. An
+/// unknown or future time leaves the whole bound to wait.
 fn settle_remaining(sent: Option<SystemTime>, now: SystemTime, bound: Duration) -> Duration {
     sent.and_then(|sent| now.duration_since(sent).ok())
         .map_or(bound, |elapsed| bound.saturating_sub(elapsed))
 }
 
+/// How long to wait for a write whose answer never arrived before concluding
+/// that the provider did not apply it: as long as a copy of that size may take
+/// to answer, counted from the failure because the request may have been lost
+/// the moment it was sent.
 fn settle_delay(size: u64) -> Duration {
     if cfg!(test) {
         return Duration::from_millis(1);
@@ -1442,10 +1443,6 @@ fn copy_batch(
     batch: &[usize],
     unanswered: &mut Vec<usize>,
 ) -> Result<()> {
-    for &index in batch {
-        journal["versions"][index]["started"] = true.into();
-    }
-    save_journal(state, journal)?;
     let sources = batch
         .iter()
         .map(|&index| {
@@ -1477,6 +1474,12 @@ fn copy_batch(
         ));
     }
     verify_recent_reservation(repo, context, payload, Some(journal)).map_err(Error::settled)?;
+    // Journaled right before the copies are sent: a later attempt counts the
+    // time they may still take to land from this save.
+    for &index in batch {
+        journal["versions"][index]["started"] = true.into();
+    }
+    save_journal(state, journal)?;
     let outcomes = store.copy_objects(&requests)?;
     if outcomes.len() != batch.len() {
         return Err(message("archive copy batch returned an incomplete result"));
@@ -1570,6 +1573,8 @@ fn copy_payload_steps(
         let request = single_copy_request(store, &row, &info, headers)?;
         verify_recent_reservation(repo, context, payload, Some(journal))?;
         let bound = copy_response_bound(row["size"].as_u64().unwrap_or(COPY_LIMIT));
+        // A later attempt counts the time this copy may take from this save.
+        save_journal(state, journal)?;
         creating.set(true);
         let response = store
             .call_within("copy_object", &request, None, bound)?
@@ -1624,6 +1629,9 @@ fn copy_payload_steps(
             );
         }
         verify_reservation(repo, context, payload, Some(journal))?;
+        // The parts may have taken long: a later attempt counts the time the
+        // completion may take from this save, not from the upload's start.
+        save_journal(state, journal)?;
         creating.set(true);
         let completed = store.call("complete_multipart_upload",&json!({"Bucket":store.bucket(),"Key":destination,"UploadId":upload,"MultipartUpload":{"Parts":parts}}),None)?.value;
         record_destination(
@@ -2068,6 +2076,7 @@ fn copy_one(
     if journal["versions"][index]["delete_marker"] == true {
         // A marker carries nothing that names its writer: always ask.
         verify_reservation(repo, context, payload, Some(journal))?;
+        save_journal(state, journal)?;
         let response = store
             .call(
                 "delete_object",
@@ -2276,26 +2285,39 @@ fn execute_with(
     // sent were unanswered. Until they have had the time to land, not finding
     // them proves nothing, and sending them again could write them twice.
     let last_saved = fs::metadata(state).and_then(|file| file.modified()).ok();
-    validate_destination(store, &context, &mut journal, true, false)?;
-    save_journal(state, &journal)?;
     let interrupted = rows(&journal)?
         .iter()
-        .filter(|row| row["started"] == true && !row["destination_version_id"].is_string())
-        .map(|row| row["size"].as_u64().unwrap_or(COPY_LIMIT))
-        .max();
-    if let Some(size) = interrupted {
+        .enumerate()
+        .filter(|(_, row)| row["started"] == true && !row["destination_version_id"].is_string())
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    validate_destination(store, &context, &mut journal, true, false)?;
+    if !interrupted.is_empty() {
+        // Also when the first look found them all: one found may be the first
+        // of two that an attempt before sent. Nothing is saved until the wait
+        // is over, so that an interrupted wait is not started anew.
+        let size = interrupted
+            .iter()
+            .map(|row| {
+                journal["versions"][*row]["size"]
+                    .as_u64()
+                    .unwrap_or(COPY_LIMIT)
+            })
+            .max()
+            .unwrap_or(COPY_LIMIT);
         let wait = settle_remaining(last_saved, SystemTime::now(), settle_delay(size));
         if !wait.is_zero() {
             eprintln!(
-                "workspace-mgr: archive copy {}: writes of an interrupted attempt may still land; waiting {}s before continuing",
+                "workspace-mgr: archive copy {}: {} write(s) of an interrupted attempt may still land; waiting {}s before continuing",
                 text(&context, "destination")?,
+                interrupted.len(),
                 wait.as_secs()
             );
             thread::sleep(wait);
         }
         validate_destination(store, &context, &mut journal, true, false)?;
-        save_journal(state, &journal)?;
     }
+    save_journal(state, &journal)?;
     let mut written = rows(&journal)?
         .iter()
         .filter(|row| row["destination_version_id"].is_string())
@@ -2308,8 +2330,12 @@ fn execute_with(
     );
     let mut index = 0;
     let mut failures = 0;
-    // The versions sent again after a write of theirs got no answer.
-    let mut resent = BTreeSet::new();
+    // The versions sent again after a write of theirs got no answer, here or
+    // in an interrupted attempt.
+    let mut resent = interrupted
+        .into_iter()
+        .filter(|row| !journal["versions"][*row]["destination_version_id"].is_string())
+        .collect::<BTreeSet<_>>();
     while index < total {
         let destination = text(&journal["versions"][index], "destination_object")?.to_owned();
         if journal["versions"][index]["destination_version_id"].is_string() {
@@ -2353,6 +2379,15 @@ fn execute_with(
         };
         if !together && copied.as_ref().is_err_and(Error::is_unanswered) {
             pending.push(index);
+        } else if !together
+            && copied
+                .as_ref()
+                .is_err_and(|error| error.is_transient() && !error.is_unanswered())
+        {
+            // Nothing was written and nothing is pending: a later attempt
+            // need not wait for this version.
+            object_mut(&mut journal["versions"][index])?.remove("started");
+            save_journal(state, &journal)?;
         }
         match copied {
             // A write repeated after an unanswered one may be the second to

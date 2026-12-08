@@ -25,6 +25,8 @@ struct State {
     lose_copies: BTreeSet<usize>,
     /// This call of `copy_object` is refused for good and not applied.
     refuse_copy: Option<usize>,
+    /// Every call of this operation is answered 503 and not applied.
+    busy_always: Option<String>,
     /// Every `copy_object` must find its version journaled as started.
     require_started: Option<PathBuf>,
     /// How many requests each `copy_objects` call carried.
@@ -467,7 +469,9 @@ impl Storage for Memory {
         {
             return Err(provider("TransportError"));
         }
-        if self.state.borrow().busy.get(method) == Some(&self.count(method)) {
+        if self.state.borrow().busy.get(method) == Some(&self.count(method))
+            || self.state.borrow().busy_always.as_deref() == Some(method)
+        {
             let mut error = provider("ServiceUnavailable");
             error.status = Some(503);
             return Err(error);
@@ -3869,4 +3873,62 @@ fn a_registry_write_with_an_unknown_outcome_is_not_repeated() {
         "published"
     );
     assert_eq!(fixture.store.count("put_object"), 2);
+}
+
+#[test]
+fn a_copy_answered_as_not_applied_leaves_nothing_for_a_later_attempt_to_wait_for() {
+    let mut fixture = batching_fixture(0);
+    objects(&fixture, &["a", "b", "c"]);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .busy
+        .insert("copy_object".to_owned(), 2);
+    let error = fixture.run("copy").unwrap_err();
+    assert!(error.is_transient() && !error.is_unanswered(), "{error}");
+    let journal = fixture.journal();
+    assert!(
+        journal["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("started").is_none())
+    );
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("copy_object"), 4);
+}
+
+#[test]
+fn a_version_copied_alone_and_answered_as_not_applied_is_not_left_started() {
+    let mut fixture = Fixture::new();
+    fixture.store.source("data", "source", b"payload", false);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .busy
+        .insert("copy_object".to_owned(), 1);
+    assert!(fixture.run("copy").is_err());
+    assert!(fixture.journal()["versions"][0].get("started").is_none());
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+}
+
+#[test]
+fn a_registry_write_that_stays_unapplied_stops_within_its_budget() {
+    let mut fixture = Fixture::new();
+    let (receipt, proof) = copied_receipt(&mut fixture);
+    fixture.store.state.borrow_mut().busy_always = Some("put_object".to_owned());
+    assert!(fixture.registry("publish", &receipt, &proof).is_err());
+    assert_eq!(
+        fixture.store.count("put_object"),
+        REGISTRY_WRITE_RETRIES + 1
+    );
+    fixture.store.state.borrow_mut().busy_always = None;
+    assert_eq!(
+        fixture.registry("publish", &receipt, &proof).unwrap()["status"],
+        "published"
+    );
 }

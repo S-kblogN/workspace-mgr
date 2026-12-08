@@ -26,8 +26,8 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   same invocation.
 - A Git claim read made for an archive write is repeated when Git cannot reach
   the remote; an answer that differs from the claim stays final.
-- A buffered S3 request body of 64 KiB or more is sent only after the provider
-  has given its go-ahead (`Expect: 100-continue`). A provider that refuses a
+- A buffered S3 request body of 64 KiB or more waits up to one second for the
+  provider's go-ahead (`Expect: 100-continue`) before it is sent. A provider that refuses a
   request from its headers alone, as Backblaze B2 does for the `If-None-Match`
   condition of a registry receipt, closes the connection without reading the
   body; with a large receipt, such as the one of a task with thousands of
@@ -60,7 +60,9 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   this version or later; an earlier version refuses it without writing.
 - A continued archive copy that finds writes of an earlier attempt unanswered
   waits until they have had the time to land, counted from the journal's last
-  save, and looks again before it sends anything a second time.
+  save, which now precedes every request that creates a version, and looks
+  again before it sends anything a second time. A version sent twice without
+  an answer is looked for once more after the second, also across attempts.
 - The S3 client keeps up to 32 idle connections for reuse instead of 3, so
   that 16 concurrent requests do not open most of their connections anew.
 - While versions are being copied, a payload copy reuses the remote's answer
