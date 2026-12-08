@@ -134,14 +134,20 @@ fn refresh_does_not_queue_a_receipt_an_earlier_cleanup_verified_clean() {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let record = |digest: &str| {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let record = |digest: &str, verified_at: u64| {
         std::fs::write(
             &ledger,
-            serde_json::json!({"schema_version":1,"receipts":{digest:source}}).to_string(),
+            serde_json::json!({"schema_version":2,"receipts":{
+                digest:{"source":source,"verified_at":verified_at}}})
+            .to_string(),
         )
         .unwrap();
     };
-    record(&digest);
+    record(&digest, now);
     let report = json(&workspace(&fixture.shared, ["refresh"]));
     assert_eq!(report["status"], "no_changes");
     assert_eq!(report["storage"]["purge"]["status"], "no_changes");
@@ -154,8 +160,34 @@ fn refresh_does_not_queue_a_receipt_an_earlier_cleanup_verified_clean() {
     assert!(!queue.exists());
 
     // A record of any other body settles nothing.
-    record(&digest.replace(|digit: char| digit.is_ascii_digit(), "f"));
+    record(
+        &digest.replace(|digit: char| digit.is_ascii_digit(), "f"),
+        now,
+    );
     let report = json(&workspace(&fixture.shared, ["refresh"]));
     assert_eq!(report["storage"]["purge"]["status"], "cleanup_pending");
     assert!(queue.is_file());
+
+    // The record spares the listing for seven days. After that, and for a
+    // record of the earlier format, the receipt is queued and verified again.
+    let week = 7 * 24 * 60 * 60;
+    for stale in [
+        serde_json::json!({"schema_version":2,"receipts":{
+            &digest:{"source":source,"verified_at":now - week - 60}}}),
+        serde_json::json!({"schema_version":1,"receipts":{&digest:source}}),
+    ] {
+        std::fs::remove_file(&queue).unwrap();
+        record(&digest, now - week + 3600);
+        let report = json(&workspace(&fixture.shared, ["refresh"]));
+        assert_eq!(report["storage"]["purge"]["status"], "no_changes");
+        assert!(!queue.exists());
+        std::fs::write(&ledger, stale.to_string()).unwrap();
+        let report = json(&workspace(&fixture.shared, ["refresh"]));
+        assert_eq!(report["storage"]["purge"]["status"], "cleanup_pending");
+        assert_eq!(
+            report["storage"]["purge"]["pending_prefixes"],
+            serde_json::json!([source])
+        );
+        assert!(queue.is_file());
+    }
 }

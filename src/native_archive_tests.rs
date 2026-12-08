@@ -652,7 +652,32 @@ fn immutable_archive_reads_overlap_with_a_bounded_worker_count_and_keep_request_
         .insert("head_object".to_owned(), 38);
     assert!(parallel_heads(&store, &requests).is_err());
     assert_eq!(store.active.load(Ordering::SeqCst), 0);
-    assert_eq!(store.memory.lock().unwrap().count("head_object"), 66);
+    assert!(store.memory.lock().unwrap().count("head_object") <= 66);
+    // A failed HEAD ends a long inventory: the requests in flight finish and
+    // no worker takes another one.
+    let long = requests
+        .iter()
+        .cycle()
+        .take(330)
+        .cloned()
+        .collect::<Vec<_>>();
+    let before = store.memory.lock().unwrap().count("head_object");
+    store
+        .memory
+        .lock()
+        .unwrap()
+        .state
+        .borrow_mut()
+        .fail
+        .insert("head_object".to_owned(), before + 5);
+    assert!(parallel_heads(&store, &long).is_err());
+    assert_eq!(store.active.load(Ordering::SeqCst), 0);
+    let sent = store.memory.lock().unwrap().count("head_object") - before;
+    assert!(
+        (5..=5 + 2 * HEAD_WORKERS).contains(&sent),
+        "{sent} of {} requests were sent after the fifth failed",
+        long.len()
+    );
     // Several inventories verified at once share one bound.
     store
         .memory

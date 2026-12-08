@@ -754,7 +754,13 @@ the original prefix. `storage.purge.status: cleanup_pending` reports protected
 history or a prefix waiting for its copied receipt to reach the shared branch.
 Even an archive whose original version inventory is empty keeps a durable
 `pending_prefixes` intent until a complete version-and-marker scan confirms
-that the old prefix is empty.
+that the old prefix is empty. A confirmed scan is recorded in the private file
+`.workspace-mgr/local/s3-purge-clean.json` under the SHA-256 of the receipt.
+For seven days `refresh` does not queue or list that source prefix again
+unless the receipt changes; afterwards it scans the prefix again, which
+reports a version written under it in the meantime as `blocked_unmapped`.
+Deleting the file forces the full verification on the next refresh. The record
+can only skip a verification; it never authorizes a deletion.
 `blocked_unmapped` reports concurrent versions without a verified
 mapping. Both preserve retry records and report a warning. Git's `pushed` or
 `updated` status does not mean storage retirement is complete. Concurrent
@@ -1599,15 +1605,39 @@ unaddressable boundaries described below, because a newer release may write
 metadata this one cannot read; `refresh --dry-run` applies it the same way.
 After the user approves and completes the update, rerun refresh.
 
-S3 retirement checks the complete receipt, canonical registry and copied
-destination history before each exact-version batch of at most 1,000, then
-rechecks destination history and lists the source prefix again. Confirmed
-source-prefix groups are atomically checkpointed; retries preserve unsubmitted
-groups and concurrent unmapped versions. If cleanup fails after Git succeeds,
-the report keeps the Git result and includes `storage.purge.errors`,
-`cleanup_pending` and an `s3-cleanup-failed` warning. Progress goes to stderr.
+S3 retirement checks the complete receipt, canonical registry, Git binding
+and copied destination history once per source-prefix group, reading every
+destination version. Before each further exact-version batch of at most 1,000
+and before the prefix is reported clean, it lists the destination again and
+requires every row to equal the verified ones, reads the registry again, has
+the Git remote confirm the binding and the shared branch, and finally lists
+the source prefix. A fetch or ref listing that cannot reach the Git remote is
+repeated up to three times with backoff. When the Git binding of a published
+archive is missing on the remote, cleanup of that prefix is refused; the
+binding is never recreated in order to delete.
+
+Up to eight unrelated source-prefix groups are cleaned at once; a prefix
+inside another one, or archived onward from another archive's destination,
+waits for it. Each confirmed group is checkpointed atomically as it finishes;
+retries preserve unsubmitted groups and concurrent unmapped versions. A failed
+group stays queued and is named in `storage.purge.errors` while unrelated
+groups continue. No further group starts once eight groups in a row could not
+reach the storage provider or the Git remote, or once a checkpoint could not
+be saved; groups refused for a reason of their own are listed and do not stop
+the others. If cleanup fails after Git succeeds, the report keeps the Git
+result and includes `storage.purge.errors`, `cleanup_pending` and an
+`s3-cleanup-failed` warning. Progress goes to stderr.
 Rerun refresh to finish the retained queue; `updated` alone does not establish
 completed storage retirement.
+
+`storage.purge.deleted` lists only the versions the provider deleted in this
+run. It can include other generations of a retired object that no queued
+record named, and the versions of a group whose checkpoint could not be
+saved, whose records then stay queued. Queued versions that were already gone
+are listed in `storage.purge.already_absent`. A source prefix verified empty
+is remembered for seven days in the private
+`.workspace-mgr/local/s3-purge-clean.json` and is not queued again while its
+receipt is unchanged; delete that file to force full verification.
 
 After incoming materialization and storage verification succeed, refresh
 automatically checks local and configured-remote branches for cleanup, even

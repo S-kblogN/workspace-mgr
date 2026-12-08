@@ -2774,11 +2774,22 @@ fn cleanup_request(receipt: &Value) -> Value {
     json!({"candidates":[{"pointer":"task/.workspace-mgr-archive.json","object":"task/a","version_id":"v1"}],"prefixes":[receipt]})
 }
 
-/// Another checkout moves the shared branch, keeping or removing the receipt.
+/// What another checkout publishes on the shared branch during a cleanup.
 #[cfg(unix)]
-fn publish_from_another_checkout(home: &std::path::Path, remove_receipt: bool) {
+#[derive(Clone, Copy, Debug)]
+enum LaterPublication {
+    Unrelated,
+    RemoveReceipt,
+    /// Another valid receipt at the path of the published one.
+    RewriteReceipt,
+}
+
+/// Another checkout moves the shared branch, keeping, removing or rewriting
+/// the receipt.
+#[cfg(unix)]
+fn publish_from_another_checkout(home: &std::path::Path, later: LaterPublication) {
     let other = GitRepo {
-        root: home.join(format!("other-{remove_receipt}")),
+        root: home.join(format!("other-{later:?}")),
     };
     crate::process::run(
         "git",
@@ -2795,13 +2806,24 @@ fn publish_from_another_checkout(home: &std::path::Path, remove_receipt: bool) {
     other
         .run(["config", "user.email", "other@example.invalid"])
         .unwrap();
-    if remove_receipt {
-        other
-            .run(["rm", "-q", "archive/task/.workspace-mgr-archive.json"])
-            .unwrap();
-    } else {
-        fs::write(other.root.join("unrelated.txt"), "later work").unwrap();
-        other.run(["add", "."]).unwrap();
+    match later {
+        LaterPublication::RemoveReceipt => {
+            other
+                .run(["rm", "-q", "archive/task/.workspace-mgr-archive.json"])
+                .unwrap();
+        }
+        LaterPublication::Unrelated => {
+            fs::write(other.root.join("unrelated.txt"), "later work").unwrap();
+            other.run(["add", "."]).unwrap();
+        }
+        LaterPublication::RewriteReceipt => {
+            let path = other.root.join("archive/task/.workspace-mgr-archive.json");
+            let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            // The same archive mapping another destination version.
+            receipt["versions"][0]["destination_version_id"] = "another".into();
+            fs::write(&path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+            other.run(["add", "."]).unwrap();
+        }
     }
     other.run(["commit", "-q", "-m", "later"]).unwrap();
     other.run(["push", "-q", "origin", "main"]).unwrap();
@@ -2866,7 +2888,9 @@ fn cleanup_run_opens_one_client_fetches_once_and_asks_the_remote_twice_for_a_gro
 #[cfg(unix)]
 #[test]
 fn cleanup_follows_a_shared_branch_that_moved_while_the_receipt_stays_published() {
-    let fixture = cleanup_run_fixture(|home| publish_from_another_checkout(home, false));
+    let fixture = cleanup_run_fixture(|home| {
+        publish_from_another_checkout(home, LaterPublication::Unrelated)
+    });
     let run = PurgeRun::new(&fixture.repo).unwrap();
     let stale = run.base(&fixture.repo).unwrap();
     let result = crate::storage_metadata::version_purge_delete(
@@ -2888,7 +2912,9 @@ fn cleanup_follows_a_shared_branch_that_moved_while_the_receipt_stays_published(
 #[cfg(unix)]
 #[test]
 fn cleanup_refuses_when_the_moved_shared_branch_no_longer_publishes_the_receipt() {
-    let fixture = cleanup_run_fixture(|home| publish_from_another_checkout(home, true));
+    let fixture = cleanup_run_fixture(|home| {
+        publish_from_another_checkout(home, LaterPublication::RemoveReceipt)
+    });
     let run = PurgeRun::new(&fixture.repo).unwrap();
     let error = crate::storage_metadata::version_purge_delete(
         &run,
@@ -2902,6 +2928,49 @@ fn cleanup_refuses_when_the_moved_shared_branch_no_longer_publishes_the_receipt(
         "{error}"
     );
     assert!(error.contains("git show"), "{error}");
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_when_the_moved_shared_branch_publishes_another_receipt() {
+    // The binding and its control body are untouched and the S3 registry
+    // still holds the old receipt: only the file at the new tip differs.
+    let fixture = cleanup_run_fixture(|home| {
+        publish_from_another_checkout(home, LaterPublication::RewriteReceipt)
+    });
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let error = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("selects another receipt"), "{error}");
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_a_shared_branch_reconfigured_during_the_run() {
+    let fixture = cleanup_run_fixture(|home| {
+        let repo = GitRepo {
+            root: home.join("checkout"),
+        };
+        let mut config = crate::config::Config::load(&repo).unwrap();
+        config.git.branch = "another".into();
+        fs::write(crate::config::Config::path(&repo), config.render().unwrap()).unwrap();
+    });
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let error = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("reconfigured during the run"), "{error}");
     assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
 }
 
@@ -2928,11 +2997,78 @@ fn cleanup_refuses_a_binding_removed_or_replaced_after_its_proof_and_before_the_
             &fixture.repo,
             &cleanup_request(&fixture.receipt),
         )
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+        // A refusal of this group says nothing about reaching the remote.
+        assert!(!error.is_transient());
+        let error = error.to_string();
         assert!(error.contains("removed or replaced"), "{error}");
+        // The refused answer is not left to a later reader of the run.
+        let asked = run.round_trips().0;
+        run.known_refs(&fixture.repo).unwrap();
+        assert_eq!(run.round_trips().0, asked + 1);
         assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn claim_discovery_of_a_run_repeats_a_fetch_the_remote_refused() {
+    use crate::purge_run::tests::round_trips;
+
+    let fixture = cleanup_run_fixture(|_| {});
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    let client = run.client(&fixture.repo).unwrap();
+    fs::write(fixture._directory.path().join("refuse.1"), "").unwrap();
+    let catalog = bound_destination_receipts(client, &fixture.repo, Some(&run)).unwrap();
+    assert_eq!(catalog.receipts, vec![fixture.receipt.clone()]);
+    // The refused fetch, its repeat, and the remote's answer that confirms
+    // the fetched claims.
+    assert_eq!(round_trips(&fixture.round_trips), 3);
+    assert_eq!(run.round_trips(), (1, 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cleanup_group_that_cannot_reach_the_git_remote_fails_as_unreachable_not_as_refused() {
+    let fixture = cleanup_run_fixture(|_| panic!("the source must not be listed"));
+    let run = PurgeRun::new(&fixture.repo).unwrap();
+    for refusal in 0..8 {
+        fs::write(
+            fixture._directory.path().join(format!("refuse.{refusal}")),
+            "",
+        )
+        .unwrap();
+    }
+    let error = crate::storage_metadata::version_purge_delete(
+        &run,
+        &fixture.repo,
+        &cleanup_request(&fixture.receipt),
+    )
+    .unwrap_err();
+    // This is what lets cleanup stop after a run of such groups, and only
+    // of such groups.
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error.to_string().starts_with("git failed with exit code "),
+        "{error}"
+    );
+    assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retained_destination_whose_binding_cannot_be_asked_for_fails_as_unreachable() {
+    let fixture = cleanup_run_fixture(|_| {});
+    crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt).unwrap();
+    fs::write(fixture._directory.path().join("refuse.1"), "").unwrap();
+    let error =
+        crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt)
+            .unwrap_err();
+    assert!(error.is_transient(), "{error}");
+    assert!(
+        error.to_string().starts_with("git failed with exit code "),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]

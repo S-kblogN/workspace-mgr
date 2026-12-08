@@ -823,20 +823,35 @@ fn bound_destination_receipts(
         crate::hex::encode_lower(Sha256::digest(fetch.stdout.as_bytes()))
     );
     let refspec = format!("+refs/tags/workspace-mgr/archive-registry/*:{namespace}/*");
-    repo.run([
-        "fetch",
-        "--quiet",
-        "--prune",
-        "--no-tags",
-        "--no-write-fetch-head",
-        remote,
-        &refspec,
-    ])?;
-    let listing = repo.run([
-        "for-each-ref",
-        "--format=%(objectname) %(refname)",
-        &namespace,
-    ])?;
+    let fetch_claims = || {
+        repo.run([
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            remote,
+            &refspec,
+        ])
+        .map(drop)
+    };
+    let list_claims = || {
+        repo.run([
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            &namespace,
+        ])
+    };
+    // Groups of one run discover the claims at the same time. Their fetches
+    // write the same local refs, and Git fails a fetch that finds a ref
+    // locked by another instead of waiting for it.
+    let listing = match run {
+        Some(run) => run.protection_refs(fetch_claims, list_claims)?,
+        None => {
+            fetch_claims()?;
+            list_claims()?
+        }
+    };
     let mut receipts = Vec::new();
     let mut bindings = BTreeMap::new();
     for line in listing.stdout.lines() {

@@ -77,6 +77,20 @@ impl Error {
         }
     }
 
+    /// The failure of a Git command that only asks the remote (a fetch or a
+    /// ref listing), after its repeats: the remote could not be reached,
+    /// which may differ when repeated and leaves nothing pending. It prints
+    /// as Git reported it.
+    pub fn remote_unreachable(self) -> Self {
+        match self {
+            Self::Command { .. } => Self::Transient {
+                detail: self.to_string(),
+                unanswered: false,
+            },
+            other => other,
+        }
+    }
+
     /// A transient failure after which the outcome of a write is unknown.
     pub fn is_unanswered(&self) -> bool {
         matches!(

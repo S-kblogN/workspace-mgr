@@ -317,11 +317,13 @@ impl Drop for HeadSlot {
     }
 }
 
+/// The answers are used only when every request succeeded, so no further
+/// request is started once one has failed.
 fn parallel_heads(store: &(impl Storage + Sync), requests: &[Value]) -> Result<Vec<Value>> {
     crate::native_versions::bounded_map_with_workers(
         requests,
         HEAD_WORKERS,
-        false,
+        true,
         |args: &Value| {
             let _slot = HeadSlot::take();
             Ok(store.call("head_object", args, None)?.value)

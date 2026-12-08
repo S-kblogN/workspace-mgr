@@ -51,6 +51,9 @@ pub(crate) struct PurgeRun {
     controls: Mutex<BTreeMap<String, ControlOids>>,
     shown: Mutex<BTreeMap<(String, String), String>>,
     unmapped: Mutex<BTreeSet<String>>,
+    /// Held while the registry claims are fetched into their local
+    /// namespace and listed from it.
+    protection: Mutex<()>,
     listings: AtomicUsize,
     fetches: AtomicUsize,
 }
@@ -82,6 +85,7 @@ impl PurgeRun {
             controls: Mutex::new(BTreeMap::new()),
             shown: Mutex::new(BTreeMap::new()),
             unmapped: Mutex::new(BTreeSet::new()),
+            protection: Mutex::new(()),
             listings: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
         })
@@ -138,7 +142,6 @@ impl PurgeRun {
         let mut failed = 0;
         loop {
             match call() {
-                // The last failure is returned as Git reported it.
                 Err(Error::Command { .. }) if failed < GIT_NETWORK_RETRIES => {
                     failed += 1;
                     thread::sleep(crate::native_s3::retry_delay(
@@ -147,9 +150,27 @@ impl PurgeRun {
                         Duration::from_secs(8),
                     ));
                 }
-                other => return other,
+                // The last failure is returned in Git's words, and as what it
+                // is: a remote that could not be reached, not a refusal.
+                other => return other.map_err(Error::remote_unreachable),
             }
         }
+    }
+
+    /// Fetches the registry claims into their local namespace and lists
+    /// them, one caller at a time. Every caller still gets its own fetch and
+    /// listing; only two fetches that write the same local refs never run
+    /// together, because Git fails the one that finds a ref locked. A fetch
+    /// that cannot reach the remote is repeated like every other network
+    /// call of the run.
+    pub(crate) fn protection_refs<T>(
+        &self,
+        fetch: impl FnMut() -> Result<()>,
+        list: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _one_at_a_time = lock(&self.protection);
+        self.network(fetch)?;
+        list()
     }
 
     fn tick(&self) -> u64 {
@@ -209,6 +230,9 @@ impl PurgeRun {
         }
         // A failed question leaves no answer behind.
         *answer = None;
+        // The answer is stamped with the moment its question is sent, so the
+        // clock is read before asking: a caller whose need began while the
+        // question was in flight must not be served this answer.
         let asked = self.tick();
         let refs = Arc::new(self.ask(repo)?);
         *answer = Some(Answer {
@@ -343,6 +367,11 @@ impl PurgeRun {
 
     pub(crate) fn mark_unmapped(&self, source: &str) {
         lock(&self.unmapped).insert(source.to_owned());
+    }
+
+    #[cfg(test)]
+    fn clock_now(&self) -> u64 {
+        self.clock.load(Ordering::SeqCst)
     }
 
     /// Git network calls this run made: (ref listings, branch fetches).
@@ -485,7 +514,11 @@ pub(crate) mod tests {
         for refusal in 0..=GIT_NETWORK_RETRIES {
             fs::write(temp.path().join(format!("refuse.{refusal}")), "").unwrap();
         }
-        let error = run.fresh_refs(&repo).unwrap_err().to_string();
+        let error = run.fresh_refs(&repo).unwrap_err();
+        // A remote that could not be reached is not a refusal.
+        assert!(error.is_transient());
+        let error = error.to_string();
+        assert!(error.starts_with("git failed with exit code "), "{error}");
         assert!(
             error.contains("fixture remote is unavailable")
                 || error.contains("Could not read from remote repository"),
@@ -495,6 +528,140 @@ pub(crate) mod tests {
         // The failed question left no answer behind for a later reader.
         run.known_refs(&repo).unwrap();
         assert_eq!(round_trips(&log), 4 + GIT_NETWORK_RETRIES + 2);
+    }
+
+    /// Like [`count_round_trips`], and every call waits, after it was
+    /// recorded, until a file named `release` exists beside the log.
+    fn hold_round_trips(repo: &GitRepo, directory: &Path) -> PathBuf {
+        let log = directory.join("held-upload-pack.log");
+        let script = directory.join("held-upload-pack");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho call >> '{log}'\nwhile [ ! -e '{release}' ]; do sleep 0.02; done\nexec git upload-pack \"$@\"\n",
+                log = log.display(),
+                release = directory.join("release").display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        repo.run([
+            "config",
+            "remote.origin.uploadpack",
+            script.to_str().unwrap(),
+        ])
+        .unwrap();
+        log
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "timed out waiting until {what}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_answer_asked_before_a_caller_began_to_need_one_is_never_served_to_it() {
+        let (temp, repo, _) = fixture();
+        let tip = head(&repo);
+        let tag = format!("{BINDING_NAMESPACE}fixture");
+        repo.run(["push", "-q", "origin", &format!("{tip}:{tag}")])
+            .unwrap();
+        let log = hold_round_trips(&repo, temp.path());
+        let run = PurgeRun::new(&repo).unwrap();
+        let (first, second) = thread::scope(|scope| {
+            // The first caller's question is on its way: the remote was
+            // reached and still has the binding.
+            let first = scope.spawn(|| run.fresh_refs(&repo).unwrap());
+            wait_until("the first question is sent", || round_trips(&log) == 1);
+            let sent = run.clock_now();
+            // The binding is removed in the remote itself, and only then
+            // does a second caller begin to need an answer.
+            crate::process::run(
+                "git",
+                [
+                    "--git-dir",
+                    temp.path().join("remote.git").to_str().unwrap(),
+                    "update-ref",
+                    "-d",
+                    &tag,
+                ],
+                temp.path(),
+            )
+            .unwrap();
+            let second = scope.spawn(|| run.fresh_refs(&repo).unwrap());
+            wait_until("the second caller needs an answer", || {
+                run.clock_now() > sent
+            });
+            fs::write(temp.path().join("release"), "").unwrap();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        // Whatever the first question was answered, it was asked before the
+        // second caller arrived, so the remote is asked again for that one.
+        assert!(!second.contains_key(&tag), "{second:?}");
+        assert!(first.contains_key(&run.branch_ref()));
+        assert_eq!(round_trips(&log), 2);
+        assert_eq!(run.round_trips().0, 2);
+    }
+
+    #[test]
+    fn claim_fetches_of_one_run_never_overlap_and_a_refused_one_is_repeated() {
+        let run_fixture = fixture();
+        let (temp, repo, log) = (&run_fixture.0, &run_fixture.1, &run_fixture.2);
+        let run = PurgeRun::new(repo).unwrap();
+        let inside = AtomicUsize::new(0);
+        let overlaps = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    run.protection_refs(
+                        || {
+                            if inside.fetch_add(1, Ordering::SeqCst) > 0 {
+                                overlaps.fetch_add(1, Ordering::SeqCst);
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                            Ok(())
+                        },
+                        || {
+                            // The listing belongs to the same turn.
+                            thread::sleep(Duration::from_millis(5));
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(overlaps.load(Ordering::SeqCst), 0);
+        // A fetch the remote refused is sent again; the last failure is
+        // Git's own and says that the remote could not be reached.
+        let fetch = || {
+            repo.run([
+                "fetch",
+                "--quiet",
+                "--no-write-fetch-head",
+                "origin",
+                "main",
+            ])
+            .map(drop)
+        };
+        fs::write(temp.path().join("refuse.1"), "").unwrap();
+        run.protection_refs(fetch, || Ok(())).unwrap();
+        assert_eq!(round_trips(log), 2);
+        for refusal in 0..=GIT_NETWORK_RETRIES {
+            fs::write(temp.path().join(format!("refuse.{refusal}")), "").unwrap();
+        }
+        let error = run
+            .protection_refs(fetch, || -> Result<()> { panic!("nothing was fetched") })
+            .unwrap_err();
+        assert!(error.is_transient(), "{error}");
+        assert_eq!(round_trips(log), 2 + GIT_NETWORK_RETRIES + 1);
     }
 
     #[test]

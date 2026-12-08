@@ -742,15 +742,17 @@ impl S3Client {
     fn delete_version_batch(&self, versions: &[(String, String)]) -> S3Result<()> {
         exact_delete_xml(versions)?;
         let mut pending = versions.to_vec();
-        // Whether an earlier request of this batch may have been applied
-        // although its answer was lost or reported an internal error. Only
-        // then does the provider's "no such version" for a version of the
-        // batch mean that the earlier request deleted it.
-        let mut replayed = false;
+        // The versions an earlier request of this batch may have deleted
+        // although its answer was lost or reported an internal error for
+        // them. Only for these does the provider's "no such version" mean
+        // that the earlier request deleted it. A version the provider merely
+        // refused as busy was not touched, so its absence is someone else's
+        // deletion.
+        let mut unknown = BTreeSet::<(String, String)>::new();
         let mut sent = 0;
         loop {
             sent += 1;
-            let (description, result) = self.delete_exact_once(&pending, replayed);
+            let (description, result) = self.delete_exact_once(&pending, &unknown);
             let mut error = match result {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
@@ -764,13 +766,11 @@ impl S3Client {
             };
             match again {
                 Some(again) if sent <= DELETE_RETRIES => {
-                    replayed |= if error.status == Some(200) {
-                        error.details["Errors"].as_array().is_some_and(|items| {
-                            items.iter().any(|item| item["Code"] == "InternalError")
-                        })
-                    } else {
-                        error.outcome_unknown()
-                    };
+                    if error.status == Some(200) {
+                        unknown.extend(internal_error_items(&error));
+                    } else if error.outcome_unknown() {
+                        unknown.extend(pending.iter().cloned());
+                    }
                     pending = again;
                     std::thread::sleep(retry_delay(
                         sent,
@@ -799,7 +799,7 @@ impl S3Client {
     fn delete_exact_once(
         &self,
         versions: &[(String, String)],
-        replayed: bool,
+        unknown: &BTreeSet<(String, String)>,
     ) -> (String, S3Result<()>) {
         let (operation, args) = if let [(key, version)] = versions {
             (
@@ -831,11 +831,14 @@ impl S3Client {
                     }
                     Ok(())
                 } else {
-                    validate_delete_result(&response.value, versions, replayed)
+                    validate_delete_result(&response.value, versions, unknown)
                 }
             })
             .or_else(|error| {
-                if replayed && versions.len() == 1 && absent_version_code(&error.code) {
+                if versions.len() == 1
+                    && unknown.contains(&versions[0])
+                    && absent_version_code(&error.code)
+                {
                     Ok(())
                 } else {
                     Err(error)
@@ -2159,12 +2162,30 @@ fn transient_delete_items(
     (!again.is_empty()).then_some(again)
 }
 
-/// `absent_is_done` accepts the provider's "no such version" for a requested
-/// version as its deletion. That holds only for a replayed request.
+/// The versions an HTTP 200 answer reported an internal error for: their
+/// deletion may have been applied all the same.
+fn internal_error_items(error: &S3Error) -> Vec<(String, String)> {
+    error.details["Errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["Code"] == "InternalError")
+        .filter_map(|item| {
+            Some((
+                item["Key"].as_str()?.to_owned(),
+                item["VersionId"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// `absent_done` names the requested versions for which the provider's "no
+/// such version" counts as their deletion: the ones an earlier request of
+/// this batch may already have deleted.
 fn validate_delete_result(
     value: &Value,
     versions: &[(String, String)],
-    absent_is_done: bool,
+    absent_done: &BTreeSet<(String, String)>,
 ) -> S3Result<()> {
     let mut remaining = versions
         .iter()
@@ -2194,7 +2215,9 @@ fn validate_delete_result(
                     .as_str()
                     .filter(|code| !code.is_empty())
                     .ok_or_else(|| S3Error::local("S3 batch deletion item error has no code"))?;
-                if !(absent_is_done && absent_version_code(code)) {
+                if !(absent_version_code(code)
+                    && absent_done.contains(&(key.to_owned(), version.to_owned())))
+                {
                     failures.push(record.clone());
                 }
             } else if record["DeleteMarkerVersionId"]
@@ -4284,6 +4307,50 @@ pub(crate) mod tests {
                     ),
                     "{error}"
                 );
+            }
+            assert_eq!(worker.finish_requests().len(), 2);
+        }
+    }
+
+    #[test]
+    fn absence_after_a_mixed_answer_counts_only_for_the_version_with_the_internal_error() {
+        // One answer reports an internal error for v2 and "slow down" for v3.
+        // Only v2's deletion may have been applied. When both are gone at the
+        // next request, v3 was deleted by someone else, which is refused.
+        for (second, accepted) in [
+            (
+                [item_error("v2", "NoSuchVersion"), item_deleted("v3")],
+                true,
+            ),
+            (
+                [item_deleted("v2"), item_error("v3", "NoSuchVersion")],
+                false,
+            ),
+            (
+                [
+                    item_error("v2", "NoSuchVersion"),
+                    item_error("v3", "NoSuchKey"),
+                ],
+                false,
+            ),
+        ] {
+            let (client, worker) = routed_fixture(move |request| {
+                assert_eq!(request.method, "POST");
+                match requested_versions(request).len() {
+                    3 => result(&[
+                        item_deleted("v1"),
+                        item_error("v2", "InternalError"),
+                        item_error("v3", "SlowDown"),
+                    ]),
+                    2 => result(&second),
+                    other => panic!("unexpected batch of {other}"),
+                }
+            });
+            let outcome = client.delete_versions(&versions_of_a(3));
+            assert_eq!(outcome.is_ok(), accepted, "{outcome:?}");
+            if let Err(error) = outcome {
+                assert!(absent_version_code(&error.code), "{error}");
+                assert!(error.to_string().contains("\"v3\""), "{error}");
             }
             assert_eq!(worker.finish_requests().len(), 2);
         }
