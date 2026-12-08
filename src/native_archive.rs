@@ -36,6 +36,8 @@ const READ_WORKERS: usize = 16;
 const COPY_RETRIES: usize = 5;
 /// Repeats of the read-only Git claim check when Git cannot answer.
 const CLAIM_READ_RETRIES: usize = 3;
+/// Versions of different objects whose copy requests are in flight at once.
+const COPY_WORKERS: usize = 16;
 /// How long the remote's answer about a copy claim stands in for asking again
 /// while versions are being copied. Asking before every version cost one Git
 /// round trip each, most of the time of a copy of thousands of small versions.
@@ -162,6 +164,21 @@ trait Storage {
     fn copy_retries(&self) -> usize {
         COPY_RETRIES
     }
+    /// How many versions of different objects are copied at once.
+    fn copy_workers(&self) -> usize {
+        1
+    }
+    /// Sends one `copy_object` per request, each with its own response bound,
+    /// and returns every outcome in request order.
+    fn copy_objects(
+        &self,
+        requests: &[(Value, Duration)],
+    ) -> Result<Vec<std::result::Result<S3Response, S3Error>>> {
+        Ok(requests
+            .iter()
+            .map(|(args, bound)| self.call_within("copy_object", args, None, *bound))
+            .collect())
+    }
     fn read_heads(&self, requests: &[Value]) -> Result<Vec<Value>> {
         requests
             .iter()
@@ -208,6 +225,28 @@ impl Storage for S3Client {
     }
     fn b2(&self) -> bool {
         self.b2
+    }
+    fn copy_workers(&self) -> usize {
+        COPY_WORKERS
+    }
+    fn copy_objects(
+        &self,
+        requests: &[(Value, Duration)],
+    ) -> Result<Vec<std::result::Result<S3Response, S3Error>>> {
+        crate::native_versions::bounded_map_with_workers(
+            requests,
+            COPY_WORKERS,
+            false,
+            |(args, bound): &(Value, Duration)| {
+                Ok(S3Client::call_within(
+                    self,
+                    "copy_object",
+                    args,
+                    None,
+                    Some(*bound),
+                ))
+            },
+        )
     }
     fn read_heads(&self, requests: &[Value]) -> Result<Vec<Value>> {
         parallel_heads(self, requests)
@@ -1052,50 +1091,68 @@ fn validate_destination(
             ))
         })
         .collect::<Vec<_>>();
-    let mut recovered = false;
-    if recover && unknown.len() == 1 && pending.len() == 1 {
-        let index = pending[0];
-        let row = &journal["versions"][index];
-        let item = unknown[0];
-        if item["Key"] == key(store, text(row, "destination_object")?)
-            && item["delete_marker"] == row["delete_marker"]
-        {
-            let owned = if row["delete_marker"] == true {
-                true
-            } else {
-                let info = head_payload(
-                    store,
-                    text(row, "destination_object")?,
-                    text(item, "VersionId")?,
-                    &row["size"],
-                    &item["ETag"],
-                )?;
-                metadata_owned(
-                    &info,
-                    &metadata_key(journal)?,
-                    &legacy_metadata_key(journal)?,
-                    &token(journal, row)?,
-                )
-            };
-            if owned {
-                wanted.insert(
-                    (
-                        text(item, "Key")?.to_owned(),
-                        text(item, "VersionId")?.to_owned(),
-                    ),
-                    index,
-                );
-                record_destination(
-                    &mut journal["versions"][index],
-                    &item["VersionId"],
-                    &item["ETag"],
-                    &item["LastModified"],
-                )?;
-                recovered = true;
+    // A version nothing in the journal names belongs to this transaction only
+    // when a started version of the same object is still waiting for its
+    // answer and the version proves it: a payload by the ownership token its
+    // copy wrote, which several copies in flight at once each carry; a delete
+    // marker, which carries nothing, only when it is the one unknown version
+    // and its row the one waiting.
+    let lone = unknown.len() == 1 && pending.len() == 1;
+    let mut adopted = 0;
+    if recover {
+        let mut waiting = pending;
+        for item in &unknown {
+            let mut owner = None;
+            for (slot, &index) in waiting.iter().enumerate() {
+                let row = &journal["versions"][index];
+                if item["Key"] != key(store, text(row, "destination_object")?)
+                    || item["delete_marker"] != row["delete_marker"]
+                {
+                    continue;
+                }
+                let owned = if row["delete_marker"] == true {
+                    lone
+                } else {
+                    let info = head_payload(
+                        store,
+                        text(row, "destination_object")?,
+                        text(item, "VersionId")?,
+                        &row["size"],
+                        &item["ETag"],
+                    )?;
+                    metadata_owned(
+                        &info,
+                        &metadata_key(journal)?,
+                        &legacy_metadata_key(journal)?,
+                        &token(journal, row)?,
+                    )
+                };
+                if owned {
+                    owner = Some((slot, index));
+                    break;
+                }
             }
+            let Some((slot, index)) = owner else {
+                continue;
+            };
+            waiting.swap_remove(slot);
+            wanted.insert(
+                (
+                    text(item, "Key")?.to_owned(),
+                    text(item, "VersionId")?.to_owned(),
+                ),
+                index,
+            );
+            record_destination(
+                &mut journal["versions"][index],
+                &item["VersionId"],
+                &item["ETag"],
+                &item["LastModified"],
+            )?;
+            adopted += 1;
         }
     }
-    if !unknown.is_empty() && !recovered {
+    if unknown.len() != adopted {
         return Err(message(
             "archive destination contains unrelated or ambiguous object history",
         ));
@@ -1286,6 +1343,160 @@ fn abort_upload(
     }
     Ok(())
 }
+/// The headers a copy of `row` carries over from its source, whose HEAD
+/// answered `info`, with this transaction's ownership token added.
+fn copy_headers(journal: &Value, row: &Value, info: &Value) -> Result<Map<String, Value>> {
+    let mut headers = Map::new();
+    for field in COPY_HEADERS {
+        if let Some(value) = info.get(field) {
+            headers.insert(field.to_owned(), value.clone());
+        }
+    }
+    let mut metadata = info["Metadata"].as_object().cloned().unwrap_or_default();
+    let metadata_key = metadata_key(journal)?;
+    let legacy_key = legacy_metadata_key(journal)?;
+    if metadata.keys().any(|name| {
+        name.eq_ignore_ascii_case(&metadata_key) || name.eq_ignore_ascii_case(&legacy_key)
+    }) {
+        return Err(message(
+            "archive transaction metadata would replace existing source metadata",
+        ));
+    }
+    metadata.insert(metadata_key, token(journal, row)?.into());
+    headers.insert("Metadata".to_owned(), metadata.into());
+    Ok(headers)
+}
+
+/// The one `copy_object` request that copies the payload version `row`.
+fn single_copy_request(
+    store: &impl Storage,
+    row: &Value,
+    info: &Value,
+    headers: Map<String, Value>,
+) -> Result<Value> {
+    let mut request = Value::Object(headers);
+    request["Bucket"] = store.bucket().into();
+    request["Key"] = key(store, text(row, "destination_object")?).into();
+    request["CopySource"] = json!({"Bucket":store.bucket(),"Key":key(store,text(row,"source_object")?),"VersionId":row["source_version_id"]});
+    request["CopySourceIfMatch"] = info["ETag"].clone();
+    request["MetadataDirective"] = "REPLACE".into();
+    request["TaggingDirective"] = "COPY".into();
+    Ok(request)
+}
+
+/// The versions from `start` on that can be copied at once: payload versions
+/// that one copy request each can write, every one of a different object. The
+/// batch ends at the first version that has to be written alone or that
+/// follows another version of its object, so the versions of one object are
+/// still written in their order.
+fn copy_batch_rows(journal: &Value, start: usize, limit: usize) -> Result<Vec<usize>> {
+    let mut batch = Vec::new();
+    let mut objects = BTreeSet::new();
+    for (index, row) in rows(journal)?.iter().enumerate().skip(start) {
+        if batch.len() >= limit {
+            break;
+        }
+        let fresh = objects.insert(text(row, "destination_object")?);
+        if row["destination_version_id"].is_string() {
+            continue;
+        }
+        if !fresh
+            || row["delete_marker"] == true
+            || !row["multipart_upload_id"].is_null()
+            || row["size"].as_u64().is_none_or(|size| size > COPY_LIMIT)
+        {
+            break;
+        }
+        batch.push(index);
+    }
+    Ok(batch)
+}
+
+/// Copies the payload versions `batch`, each of a different object, at once.
+/// Every outcome is journaled before a failure is reported: a refusal before
+/// an unanswered copy before any other. `unanswered` receives the versions
+/// whose copy got no answer and may still land.
+#[allow(clippy::too_many_arguments)]
+fn copy_batch(
+    store: &impl Storage,
+    repo: &GitRepo,
+    context: &Value,
+    payload: &Value,
+    journal: &mut Value,
+    state: &Path,
+    batch: &[usize],
+    unanswered: &mut Vec<usize>,
+) -> Result<()> {
+    for &index in batch {
+        journal["versions"][index]["started"] = true.into();
+    }
+    save_journal(state, journal)?;
+    let sources = batch
+        .iter()
+        .map(|&index| {
+            let row = &journal["versions"][index];
+            Ok(
+                json!({"Bucket":store.bucket(),"Key":key(store,text(row,"source_object")?),
+                "VersionId":text(row,"source_version_id")?}),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Nothing has been written yet: a failed read leaves no copy pending.
+    let heads = checked_heads(store, &sources).map_err(Error::settled)?;
+    let mut requests = Vec::new();
+    for (&index, info) in batch.iter().zip(&heads) {
+        let row = &journal["versions"][index];
+        validate_payload_head(
+            info,
+            text(row, "source_object")?,
+            text(row, "source_version_id")?,
+            &row["size"],
+            &row["source_etag"],
+        )?;
+        let size = row["size"]
+            .as_u64()
+            .ok_or_else(|| message("archive payload has no size"))?;
+        requests.push((
+            single_copy_request(store, row, info, copy_headers(journal, row, info)?)?,
+            copy_response_bound(size),
+        ));
+    }
+    verify_recent_reservation(repo, context, payload, Some(journal)).map_err(Error::settled)?;
+    let outcomes = store.copy_objects(&requests)?;
+    if outcomes.len() != batch.len() {
+        return Err(message("archive copy batch returned an incomplete result"));
+    }
+    let rank = |error: &Error| match (error.is_transient(), error.is_unanswered()) {
+        (false, _) => 2,
+        (true, true) => 1,
+        (true, false) => 0,
+    };
+    let mut failure: Option<Error> = None;
+    for (&index, outcome) in batch.iter().zip(outcomes) {
+        let recorded = outcome.map_err(Error::from).and_then(|response| {
+            record_destination(
+                &mut journal["versions"][index],
+                &response.value["VersionId"],
+                &response.value["CopyObjectResult"]["ETag"],
+                &response.value["CopyObjectResult"]["LastModified"],
+            )
+        });
+        if let Err(error) = recorded {
+            if error.is_unanswered() {
+                unanswered.push(index);
+            }
+            if failure
+                .as_ref()
+                .is_none_or(|kept| rank(&error) > rank(kept))
+            {
+                failure = Some(error);
+            }
+        }
+    }
+    save_journal(state, journal)?;
+    failure.map_or(Ok(()), Err)
+}
+
 /// Copies one payload version. Only the request that creates the destination
 /// version, a single copy or a multipart completion, can leave a write
 /// pending; a transient failure of any other step is reported as settled.
@@ -1330,24 +1541,7 @@ fn copy_payload_steps(
         &row["size"],
         &row["source_etag"],
     )?;
-    let mut headers = Map::new();
-    for field in COPY_HEADERS {
-        if let Some(value) = info.get(field) {
-            headers.insert(field.to_owned(), value.clone());
-        }
-    }
-    let mut metadata = info["Metadata"].as_object().cloned().unwrap_or_default();
-    let metadata_key = metadata_key(journal)?;
-    let legacy_key = legacy_metadata_key(journal)?;
-    if metadata.keys().any(|name| {
-        name.eq_ignore_ascii_case(&metadata_key) || name.eq_ignore_ascii_case(&legacy_key)
-    }) {
-        return Err(message(
-            "archive transaction metadata would replace existing source metadata",
-        ));
-    }
-    metadata.insert(metadata_key, token(journal, &row)?.into());
-    headers.insert("Metadata".to_owned(), metadata.into());
+    let headers = copy_headers(journal, &row, &info)?;
     let source = json!({"Bucket":store.bucket(),"Key":key(store,text(&row,"source_object")?),"VersionId":row["source_version_id"]});
     let destination = key(store, text(&row, "destination_object")?);
     if row["size"]
@@ -1355,13 +1549,7 @@ fn copy_payload_steps(
         .ok_or_else(|| message("archive payload has no size"))?
         <= COPY_LIMIT
     {
-        let mut request = Value::Object(headers);
-        request["Bucket"] = store.bucket().into();
-        request["Key"] = destination.into();
-        request["CopySource"] = source;
-        request["CopySourceIfMatch"] = info["ETag"].clone();
-        request["MetadataDirective"] = "REPLACE".into();
-        request["TaggingDirective"] = "COPY".into();
+        let request = single_copy_request(store, &row, &info, headers)?;
         verify_recent_reservation(repo, context, payload, Some(journal))?;
         let bound = copy_response_bound(row["size"].as_u64().unwrap_or(COPY_LIMIT));
         creating.set(true);
@@ -1375,6 +1563,7 @@ fn copy_payload_steps(
             &response["CopyObjectResult"]["LastModified"],
         );
     }
+    let mut headers = headers;
     let tags = store.call("get_object_tagging",&json!({"Bucket":store.bucket(),"Key":key(store,text(&row,"source_object")?),"VersionId":row["source_version_id"]}),None)?.value;
     if let Some(tags) = tags["TagSet"].as_array().filter(|tags| !tags.is_empty()) {
         let mut encoded = url::form_urlencoded::Serializer::new(String::new());
@@ -1836,6 +2025,54 @@ fn reconcile(
     }
 }
 
+/// Writes the one version `index` alone: a delete marker, a multipart copy
+/// or a payload version that follows another version of its object.
+fn copy_one(
+    store: &impl Storage,
+    repo: &GitRepo,
+    context: &Value,
+    payload: &Value,
+    journal: &mut Value,
+    state: &Path,
+    index: usize,
+) -> Result<()> {
+    let destination = text(&journal["versions"][index], "destination_object")?.to_owned();
+    let mut row = journal["versions"][index].clone();
+    // Aborting an upload cannot create a version.
+    abort_upload(store, &mut row, || {
+        verify_recent_reservation(repo, context, payload, Some(journal))
+    })
+    .map_err(Error::settled)?;
+    journal["versions"][index] = row;
+    journal["versions"][index]["started"] = true.into();
+    save_journal(state, journal)?;
+    if journal["versions"][index]["delete_marker"] == true {
+        // A marker carries nothing that names its writer: always ask.
+        verify_reservation(repo, context, payload, Some(journal))?;
+        let response = store
+            .call(
+                "delete_object",
+                &json!({"Bucket":store.bucket(),"Key":key(store,&destination)}),
+                None,
+            )?
+            .value;
+        if response["DeleteMarker"] != true {
+            return Err(message(
+                "archive delete-marker copy did not return a delete marker",
+            ));
+        }
+        record_destination(
+            &mut journal["versions"][index],
+            &response["VersionId"],
+            &Value::Null,
+            &Value::Null,
+        )?;
+    } else {
+        copy_payload(store, repo, context, payload, journal, index, state)?;
+    }
+    save_journal(state, journal)
+}
+
 pub(crate) fn execute(repo: &GitRepo, operation: &str, payload: &Value) -> Result<Value> {
     require_archive_protocol()?;
     let client = S3Client::from_repo(repo)?;
@@ -2041,45 +2278,40 @@ fn execute_with(
             progress.tick(index);
             continue;
         }
-        if store.b2() && written.contains(&destination) {
+        let batch = if store.copy_workers() > 1 {
+            copy_batch_rows(&journal, index, store.copy_workers())?
+        } else {
+            Vec::new()
+        };
+        let together = batch.len() > 1;
+        let rewrites = |row: &usize| {
+            journal["versions"][*row]["destination_object"]
+                .as_str()
+                .is_some_and(|object| written.contains(object))
+        };
+        if store.b2() && (written.contains(&destination) || together && batch.iter().any(rewrites))
+        {
             thread::sleep(Duration::from_millis(1050));
         }
-        let copied = (|| -> Result<()> {
-            let mut row = journal["versions"][index].clone();
-            // Aborting an upload cannot create a version.
-            abort_upload(store, &mut row, || {
-                verify_recent_reservation(repo, &context, payload, Some(&journal))
-            })
-            .map_err(Error::settled)?;
-            journal["versions"][index] = row;
-            journal["versions"][index]["started"] = true.into();
-            save_journal(state, &journal)?;
-            if journal["versions"][index]["delete_marker"] == true {
-                // A marker carries nothing that names its writer: always ask.
-                verify_reservation(repo, &context, payload, Some(&journal))?;
-                let response = store
-                    .call(
-                        "delete_object",
-                        &json!({"Bucket":store.bucket(),"Key":key(store,&destination)}),
-                        None,
-                    )?
-                    .value;
-                if response["DeleteMarker"] != true {
-                    return Err(message(
-                        "archive delete-marker copy did not return a delete marker",
-                    ));
-                }
-                record_destination(
-                    &mut journal["versions"][index],
-                    &response["VersionId"],
-                    &Value::Null,
-                    &Value::Null,
-                )?;
-            } else {
-                copy_payload(store, repo, &context, payload, &mut journal, index, state)?;
-            }
-            save_journal(state, &journal)
-        })();
+        // The versions whose write got no answer and may still land.
+        let mut pending = Vec::new();
+        let copied = if together {
+            copy_batch(
+                store,
+                repo,
+                &context,
+                payload,
+                &mut journal,
+                state,
+                &batch,
+                &mut pending,
+            )
+        } else {
+            copy_one(store, repo, &context, payload, &mut journal, state, index)
+        };
+        if !together && copied.as_ref().is_err_and(Error::is_unanswered) {
+            pending.push(index);
+        }
         match copied {
             // A write repeated after an unanswered one may be the second to
             // land. Look now, while the duplicate is the only fault, rather
@@ -2091,12 +2323,21 @@ fn execute_with(
             Ok(()) => (),
             Err(error) if error.is_transient() && failures < store.copy_retries() => {
                 failures += 1;
-                let unanswered = error.is_unanswered();
-                eprintln!(
-                    "workspace-mgr: archive copy {destination}: version {} of {total} failed ({error}); reconciling before retry {failures} of {}",
-                    index + 1,
-                    store.copy_retries()
-                );
+                if together {
+                    eprintln!(
+                        "workspace-mgr: archive copy {}: {} versions copied together from version {} of {total} did not all succeed ({error}); reconciling before retry {failures} of {}",
+                        text(&context, "destination")?,
+                        batch.len(),
+                        index + 1,
+                        store.copy_retries()
+                    );
+                } else {
+                    eprintln!(
+                        "workspace-mgr: archive copy {destination}: version {} of {total} failed ({error}); reconciling before retry {failures} of {}",
+                        index + 1,
+                        store.copy_retries()
+                    );
+                }
                 thread::sleep(crate::native_s3::retry_delay(
                     failures,
                     Duration::from_secs(2),
@@ -2106,30 +2347,48 @@ fn execute_with(
                 // invocation would: a version this transaction wrote is
                 // adopted and anything else unknown is refused.
                 reconcile(store, &context, &mut journal, state, &mut failures)?;
-                let adopted = |journal: &Value| {
-                    journal["versions"][index]["destination_version_id"].is_string()
+                let waiting = |journal: &Value| {
+                    pending
+                        .iter()
+                        .copied()
+                        .filter(|row| {
+                            !journal["versions"][*row]["destination_version_id"].is_string()
+                        })
+                        .collect::<Vec<_>>()
                 };
-                if unanswered && !adopted(&journal) {
+                let unsettled = waiting(&journal);
+                if !unsettled.is_empty() {
                     // A duplicate delete marker carries nothing that proves
                     // who wrote it, so a marker whose outcome is unknown is
                     // adopted when it is there and never written again here.
-                    if journal["versions"][index]["delete_marker"] == true {
+                    if unsettled
+                        .iter()
+                        .any(|row| journal["versions"][*row]["delete_marker"] == true)
+                    {
                         return Err(error);
                     }
                     // The provider may still be applying the write. Absence
-                    // now proves nothing, so wait as long as a copy this size
-                    // can take and look again before writing a second time.
-                    let size = journal["versions"][index]["size"]
-                        .as_u64()
+                    // now proves nothing, so wait as long as the largest of
+                    // these copies can take and look again before writing a
+                    // second time.
+                    let size = unsettled
+                        .iter()
+                        .map(|row| {
+                            journal["versions"][*row]["size"]
+                                .as_u64()
+                                .unwrap_or(COPY_LIMIT)
+                        })
+                        .max()
                         .unwrap_or(COPY_LIMIT);
                     let wait = settle_delay(size);
                     eprintln!(
-                        "workspace-mgr: archive copy {destination}: the failed write may still land; waiting {}s before looking again",
+                        "workspace-mgr: archive copy {destination}: {} failed write(s) may still land; waiting {}s before looking again",
+                        unsettled.len(),
                         wait.as_secs()
                     );
                     thread::sleep(wait);
                     reconcile(store, &context, &mut journal, state, &mut failures)?;
-                    resent_unanswered = !adopted(&journal);
+                    resent_unanswered = !waiting(&journal).is_empty();
                 }
             }
             Err(error) => return Err(error),

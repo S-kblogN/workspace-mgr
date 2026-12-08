@@ -19,6 +19,12 @@ struct State {
     /// In-invocation copy retries. Zero, the default here, leaves a failed
     /// copy interrupted so a test can cancel it or resume it in a later call.
     copy_retries: usize,
+    /// Versions copied at once; one keeps every copy on the sequential path.
+    copy_workers: usize,
+    /// These calls of `copy_object` are applied and then get no answer.
+    lose_copies: BTreeSet<usize>,
+    /// This call of `copy_object` is refused for good and not applied.
+    refuse_copy: Option<usize>,
     /// Every call of this operation fails before it is applied.
     fail_always: Option<String>,
     /// The nth call of the operation is answered 503 and not applied.
@@ -474,7 +480,21 @@ impl Storage for Memory {
             error.status = Some(404);
             return Err(error);
         }
+        if method == "copy_object" && self.state.borrow().refuse_copy == Some(self.count(method)) {
+            let mut error = provider("AccessDenied");
+            error.status = Some(403);
+            return Err(error);
+        }
         let result = self.response(method, args, body)?;
+        if method == "copy_object"
+            && self
+                .state
+                .borrow()
+                .lose_copies
+                .contains(&self.count(method))
+        {
+            return Err(provider("TransportError"));
+        }
         if let Some((after, remote, reference)) = self
             .state
             .borrow()
@@ -506,6 +526,9 @@ impl Storage for Memory {
     }
     fn copy_retries(&self) -> usize {
         self.state.borrow().copy_retries
+    }
+    fn copy_workers(&self) -> usize {
+        self.state.borrow().copy_workers.max(1)
     }
 }
 
@@ -3362,4 +3385,241 @@ fn without_a_window_the_copy_after_a_lost_claim_is_not_sent() {
     claim_removed_after_first_copy(&fixture);
     assert!(fixture.run("copy").is_err());
     assert_eq!(fixture.store.count("copy_object"), 1);
+}
+
+/// A fixture that copies up to four versions at once and repeats failures.
+fn batching_fixture(retries: usize) -> Fixture {
+    let fixture = Fixture::new();
+    fixture.store.state.borrow_mut().copy_retries = retries;
+    fixture.store.state.borrow_mut().copy_workers = 4;
+    fixture
+}
+
+fn copied_rows(fixture: &Fixture) -> usize {
+    fixture.journal()["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["destination_version_id"].is_string())
+        .count()
+}
+
+#[test]
+fn versions_of_different_objects_are_copied_together_and_one_object_keeps_its_order() {
+    let mut fixture = batching_fixture(0);
+    for object in ["a", "b", "c", "d", "e"] {
+        fixture.store.source(object, "one", b"first", false);
+    }
+    fixture.store.source("a", "two", b"second", false);
+    fixture.store.source("b", "gone", b"", true);
+    fixture.store.source("f", "one", b"first", false);
+    fixture.reserve();
+    let receipt = fixture.run("copy").unwrap();
+    assert_eq!(receipt["status"], "copied");
+    assert_eq!(fixture.store.count("copy_object"), 7);
+    assert_eq!(fixture.store.count("delete_object"), 1);
+    assert_eq!(destination_versions(&fixture), 8);
+    // The newest version of each object is the newest of its source.
+    let latest = |object: &str| {
+        fixture
+            .store
+            .versions(&format!("storage/2026/07/task/{object}"))
+            .into_iter()
+            .find(|version| version.value["IsLatest"] == true)
+            .unwrap()
+    };
+    assert_eq!(latest("a").body, b"second");
+    assert_eq!(latest("b").value["delete_marker"], true);
+    assert_eq!(fixture.run("verify").unwrap()["status"], "verified");
+}
+
+#[test]
+fn a_batch_never_holds_two_versions_of_one_object_or_a_version_written_alone() {
+    let row = |object: &str, extra: Value| {
+        let mut row = json!({"destination_object":object,"size":1,"delete_marker":false});
+        for (name, value) in extra.as_object().unwrap() {
+            row[name] = value.clone();
+        }
+        row
+    };
+    let journal = json!({"versions":[
+        row("a", json!({"destination_version_id":"done"})),
+        row("b", json!({})),
+        row("c", json!({})),
+        row("a", json!({})),
+        row("d", json!({})),
+    ]});
+    // `a` was copied earlier in this scan, so its next version waits.
+    assert_eq!(copy_batch_rows(&journal, 0, 16).unwrap(), [1, 2]);
+    assert_eq!(copy_batch_rows(&journal, 0, 1).unwrap(), [1]);
+    assert_eq!(copy_batch_rows(&journal, 3, 16).unwrap(), [3, 4]);
+    for alone in [
+        json!({"delete_marker":true}),
+        json!({"multipart_upload_id":"upload"}),
+        json!({"size":COPY_LIMIT + 1}),
+        json!({"size":null}),
+    ] {
+        let journal =
+            json!({"versions":[row("a", json!({})), row("b", alone), row("c", json!({}))]});
+        assert_eq!(copy_batch_rows(&journal, 0, 16).unwrap(), [0]);
+        assert!(copy_batch_rows(&journal, 1, 16).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn several_lost_answers_of_one_batch_are_each_adopted_by_their_token() {
+    let mut fixture = batching_fixture(5);
+    for object in ["a", "b", "c", "d"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    fixture.store.state.borrow_mut().lose_copies = BTreeSet::from([2, 3]);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    // Nothing was written twice.
+    assert_eq!(fixture.store.count("copy_object"), 4);
+    assert_eq!(destination_versions(&fixture), 4);
+}
+
+#[test]
+fn an_interrupted_batch_with_several_pending_copies_resumes_without_another_copy() {
+    let mut fixture = batching_fixture(0);
+    for object in ["a", "b", "c", "d"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    fixture.store.state.borrow_mut().lose_copies = BTreeSet::from([1, 4]);
+    let error = fixture.run("copy").unwrap_err();
+    assert!(error.is_transient() && error.is_unanswered(), "{error}");
+    // The two answered copies were journaled before the failure was reported.
+    assert_eq!(copied_rows(&fixture), 2);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("copy_object"), 4);
+    assert_eq!(destination_versions(&fixture), 4);
+}
+
+#[test]
+fn an_interrupted_batch_with_several_pending_copies_is_cancelled_completely() {
+    let mut fixture = batching_fixture(0);
+    for object in ["a", "b", "c", "d"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    fixture.store.state.borrow_mut().lose_copies = BTreeSet::from([1, 4]);
+    assert!(fixture.run("copy").is_err());
+    assert_eq!(destination_versions(&fixture), 4);
+    fixture.run("cancel").unwrap();
+    assert_eq!(destination_versions(&fixture), 0);
+}
+
+#[test]
+fn a_busy_copy_in_a_batch_is_sent_again_and_the_others_are_not() {
+    let mut fixture = batching_fixture(5);
+    for object in ["a", "b", "c", "d"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .busy
+        .insert("copy_object".to_owned(), 2);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("copy_object"), 5);
+    assert_eq!(destination_versions(&fixture), 4);
+}
+
+#[test]
+fn a_batch_copy_that_lands_after_its_repeat_is_refused_and_cancellable() {
+    let mut fixture = batching_fixture(5);
+    for object in ["a", "b", "c", "d", "e", "f"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    // Absent at both looks; it lands only once the repeat has been sent.
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .late
+        .insert("copy_object".to_owned(), (2, 3));
+    let error = fixture.run("copy").unwrap_err();
+    assert!(!error.is_transient(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("unrelated or ambiguous object history"),
+        "{error}"
+    );
+    // The first four, then the repeat together with the next two; the
+    // duplicate was found before anything further was sent.
+    assert_eq!(fixture.store.count("copy_object"), 7);
+    assert_eq!(destination_versions(&fixture), 7);
+    fixture.run("cancel").unwrap();
+    assert_eq!(destination_versions(&fixture), 0);
+}
+
+#[test]
+fn a_refused_copy_in_a_batch_is_not_repeated_and_keeps_what_was_answered() {
+    let mut fixture = batching_fixture(5);
+    for object in ["a", "b", "c", "d"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    fixture.store.state.borrow_mut().refuse_copy = Some(2);
+    fixture.store.state.borrow_mut().lose_copies = BTreeSet::from([3]);
+    let error = fixture.run("copy").unwrap_err();
+    // The refusal is what is reported, ahead of the unanswered copy.
+    assert!(!error.is_transient(), "{error}");
+    assert_eq!(fixture.store.count("copy_object"), 4);
+    assert_eq!(copied_rows(&fixture), 2);
+    // A later attempt adopts the unanswered copy and sends only the refused.
+    fixture.store.state.borrow_mut().refuse_copy = None;
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("copy_object"), 5);
+    assert_eq!(destination_versions(&fixture), 4);
+}
+
+#[test]
+fn a_foreign_version_at_a_pending_object_is_refused_whatever_else_is_pending() {
+    let mut fixture = batching_fixture(0);
+    for object in ["a", "b", "c"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    fixture.store.state.borrow_mut().lose_copies = BTreeSet::from([1, 2]);
+    assert!(fixture.run("copy").is_err());
+    // Same object and bytes as a pending copy, but without its token.
+    fixture.store.add(
+        "storage/2026/07/task/a",
+        "foreign",
+        b"payload",
+        false,
+        None,
+        Value::Null,
+    );
+    let error = fixture.run("copy").unwrap_err().to_string();
+    assert!(
+        error.contains("unrelated or ambiguous object history"),
+        "{error}"
+    );
+    assert_eq!(fixture.store.count("copy_object"), 3);
+}
+
+#[test]
+fn a_batch_persistently_failing_stops_within_its_budget_and_resumes() {
+    let mut fixture = batching_fixture(2);
+    for object in ["a", "b", "c"] {
+        fixture.store.source(object, "one", b"payload", false);
+    }
+    fixture.reserve();
+    fixture.store.state.borrow_mut().fail_always = Some("copy_object".to_owned());
+    let error = fixture.run("copy").unwrap_err();
+    assert!(error.is_transient(), "{error}");
+    // Three attempts of three copies each, none applied.
+    assert_eq!(fixture.store.count("copy_object"), 9);
+    assert_eq!(destination_versions(&fixture), 0);
+    fixture.store.state.borrow_mut().fail_always = None;
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(destination_versions(&fixture), 3);
 }
