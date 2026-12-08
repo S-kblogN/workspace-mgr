@@ -27,6 +27,9 @@ use crate::git::GitRepo;
 use crate::hex::encode_lower;
 use crate::s3_transport::{ReadResumingConnector, ReadResumingReader};
 
+/// The smallest buffered request body that waits for the provider's go-ahead
+/// (`Expect: 100-continue`) before it is sent.
+const EXPECT_CONTINUE_BODY: usize = 64 * 1024;
 /// Idle connections kept for reuse, per host and in all.
 const IDLE_CONNECTIONS: usize = 32;
 const MAX_LIST_PAGES: usize = 100_000;
@@ -1369,6 +1372,13 @@ impl S3Client {
         let mut request = ureq::http::Request::builder().method(plan.method).uri(uri);
         for (name, value) in headers {
             request = request.header(name, value);
+        }
+        // A provider that refuses a request from its headers alone, such as
+        // an unsupported condition, answers and closes without reading the
+        // body. Sending a large body regardless ends in a broken pipe that
+        // hides that answer, so let the provider speak first.
+        if file_hash.is_none() && plan.body.len() >= EXPECT_CONTINUE_BODY {
+            request = request.header("expect", "100-continue");
         }
         request.body(body).map_err(|_| {
             S3Error::local(format!(
@@ -4348,6 +4358,65 @@ pub(crate) mod tests {
             );
             assert!(worker.finish_requests().is_empty());
         }
+    }
+
+    #[test]
+    fn a_large_write_refused_from_its_headers_reports_the_providers_answer() {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                connection.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            // Refuse without reading any of the body, as a provider does
+            // that does not implement a request header.
+            let body = "<Error><Code>NotImplemented</Code><Message>header</Message></Error>";
+            write!(
+                connection,
+                "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        });
+        let body = vec![b'x'; 8 * 1024 * 1024];
+        let error = client(&endpoint)
+            .call_s3(
+                "put_object",
+                &json!({"Bucket":"fixture-bucket","Key":"root/receipt","IfNoneMatch":"*"}),
+                Some(&body),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "NotImplemented", "{error}");
+        assert_eq!(error.status, Some(501));
+        assert!(server.join().unwrap().contains("expect: 100-continue"));
+    }
+
+    #[test]
+    fn a_small_write_does_not_wait_for_a_go_ahead() {
+        let (client, worker) = routed_fixture(|_| Reply {
+            status: 200,
+            headers: vec![("etag", "\"e\"".to_owned())],
+            body: Vec::new(),
+        });
+        client
+            .call_s3(
+                "put_object",
+                &json!({"Bucket":"fixture-bucket","Key":"root/small"}),
+                Some(b"small"),
+            )
+            .unwrap();
+        let requests = worker.finish_requests();
+        assert!(
+            !format!("{:?}", requests[0])
+                .to_ascii_lowercase()
+                .contains("100-continue")
+        );
     }
 
     #[test]

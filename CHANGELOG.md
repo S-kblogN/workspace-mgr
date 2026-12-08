@@ -26,6 +26,13 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   same invocation.
 - A Git claim read made for an archive write is repeated when Git cannot reach
   the remote; an answer that differs from the claim stays final.
+- A buffered S3 request body of 64 KiB or more is sent only after the provider
+  has given its go-ahead (`Expect: 100-continue`). A provider that refuses a
+  request from its headers alone, as Backblaze B2 does for the `If-None-Match`
+  condition of a registry receipt, closes the connection without reading the
+  body; with a large receipt, such as the one of a task with thousands of
+  versions, that ended in a broken pipe which hid the answer, so the
+  unconditional fallback was never reached and publication failed every time.
 - Archive registry publication repeats the write of a registry receipt, up
   to four times with increasing delays, when the provider is known not to
   have applied it: it answered as busy, or the connection broke while the
