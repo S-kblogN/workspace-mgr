@@ -653,6 +653,22 @@ fn immutable_archive_reads_overlap_with_a_bounded_worker_count_and_keep_request_
     assert!(parallel_heads(&store, &requests).is_err());
     assert_eq!(store.active.load(Ordering::SeqCst), 0);
     assert_eq!(store.memory.lock().unwrap().count("head_object"), 66);
+    // Several inventories verified at once share one bound.
+    store
+        .memory
+        .lock()
+        .unwrap()
+        .state
+        .borrow_mut()
+        .fail
+        .remove("head_object");
+    store.peak.store(0, Ordering::SeqCst);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| parallel_heads(&store, &requests).unwrap());
+        }
+    });
+    assert!((2..=HEAD_WORKERS).contains(&store.peak.load(Ordering::SeqCst)));
 }
 
 struct Fixture {

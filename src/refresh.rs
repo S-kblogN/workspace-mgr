@@ -206,12 +206,16 @@ pub fn execute(options: &RefreshOptions) -> Result<RefreshReport> {
         .collect();
     let warnings = unaddressable_warnings(&unaddressable_boundaries);
     let working_before = working_changes(&repo)?;
+    let archive_receipts = s3_purge::archive_receipts_at(&repo, &new_oid, &[])?;
     let purge_candidates = if old_oid == new_oid {
-        s3_purge::archive_candidates_at(&repo, &new_oid, &[])?
+        crate::archive_migration::purge_candidates(&archive_receipts)?
     } else {
         s3_purge::candidates_between(&repo, &config, &old_oid, &new_oid, &[])?
     };
-    let archive_receipts = s3_purge::archive_receipts_at(&repo, &new_oid, &[])?;
+    // A receipt whose source prefix an earlier cleanup listed empty has
+    // nothing left to retire: do not queue and verify it again.
+    let (purge_candidates, archive_receipts) =
+        s3_purge::unsettled(&repo, purge_candidates, archive_receipts)?;
     let mut report = RefreshReport {
         status: if old_oid == new_oid {
             "no_changes"

@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +18,17 @@ use crate::storage_metadata;
 // additional fields. An extra protection field in schema 1 cannot fence it.
 const STATE_SCHEMA: u32 = 2;
 const STATE_NAME: &str = "s3-purge.json";
+/// Receipts whose source prefix a cleanup run listed empty. A separate file:
+/// the queue above keeps its schema, its readers and its "no file when
+/// nothing is queued" rule, and a client that predates this file ignores it.
+const CLEAN_NAME: &str = "s3-purge-clean.json";
+const CLEAN_SCHEMA: u32 = 1;
+/// Archive groups of one run that are in flight at once. Each waits on the
+/// storage provider and the Git remote, not on this machine.
+const GROUP_WORKERS: usize = 8;
+/// This many groups failing one after another, with none succeeding between
+/// them, means the provider or the remote is unreachable: stop asking.
+const GROUP_FAILURES: usize = GROUP_WORKERS;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ObjectVersion {
@@ -36,7 +49,10 @@ struct PurgeState {
 pub struct PurgeReport {
     pub status: String,
     pub queued: Vec<ObjectVersion>,
+    /// Versions the provider deleted in this run.
     pub deleted: Vec<ObjectVersion>,
+    /// Queued versions the provider no longer had when this run looked.
+    pub already_absent: Vec<ObjectVersion>,
     pub protected: Vec<ObjectVersion>,
     pub pending: Vec<ObjectVersion>,
     pub retained_unmapped: Vec<ObjectVersion>,
@@ -163,6 +179,37 @@ pub fn queue(repo: &GitRepo, candidates: &[ObjectVersion]) -> Result<()> {
     state.pending.sort();
     state.pending.dedup();
     write_state(repo, &state)
+}
+
+/// Leaves out what a receipt already verified clean would queue again: the
+/// receipt itself and the exact source versions it lists. A receipt is clean
+/// only by the digest of its complete body, recorded after a cleanup run
+/// listed its source prefix empty, so a changed receipt is queued in full.
+/// This can only skip a verification. Nothing is deleted without a queued
+/// record, and every queued record is verified again before any deletion.
+pub fn unsettled(
+    repo: &GitRepo,
+    mut candidates: Vec<ObjectVersion>,
+    receipts: Vec<serde_json::Value>,
+) -> Result<(Vec<ObjectVersion>, Vec<serde_json::Value>)> {
+    let ledger = read_ledger_at(&ledger_path(repo)?);
+    if ledger.receipts.is_empty() {
+        return Ok((candidates, receipts));
+    }
+    let (settled, open): (Vec<_>, Vec<_>) = receipts
+        .into_iter()
+        .partition(|receipt| ledger.settles(receipt));
+    if settled.is_empty() {
+        return Ok((candidates, open));
+    }
+    let skipped = crate::archive_migration::purge_candidates(&settled)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let wanted = crate::archive_migration::purge_candidates(&open)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    candidates.retain(|candidate| !skipped.contains(candidate) || wanted.contains(candidate));
+    Ok((candidates, open))
 }
 
 pub fn archive_prefixes(repo: &GitRepo) -> Result<BTreeMap<String, serde_json::Value>> {
@@ -294,7 +341,20 @@ pub(crate) fn has_pending_read_only(repo: &GitRepo) -> Result<bool> {
 }
 
 pub fn purge_pending(repo: &GitRepo, config: &Config, remote: &str) -> Result<PurgeReport> {
-    let mut state = read_state(repo)?;
+    let report = purge_run(repo, config, remote)?;
+    if report.errors.is_empty() {
+        Ok(report)
+    } else {
+        Err(Error::message(report.errors.join("; ")))
+    }
+}
+
+/// One cleanup run. A failure before any group is the error; a failure of a
+/// group is listed in the report next to what the other groups finished.
+fn purge_run(repo: &GitRepo, config: &Config, remote: &str) -> Result<PurgeReport> {
+    // Resolved once: every later checkpoint writes to this path.
+    let path = state_path(repo)?;
+    let mut state = read_state_at(&path)?;
     if state.pending.is_empty() && state.pending_prefixes.is_empty() {
         return Ok(PurgeReport {
             status: "no_changes".to_owned(),
@@ -303,14 +363,21 @@ pub fn purge_pending(repo: &GitRepo, config: &Config, remote: &str) -> Result<Pu
     }
     // A legacy queue may be read for preview, but any retry must first fence
     // old clients durably, even when no prefix promotion is necessary.
-    write_state(repo, &state)?;
+    write_state_at(&path, &state)?;
     storage_metadata::ensure_ready(repo, config)?;
+    eprintln!(
+        "workspace-mgr: S3 cleanup: {} queued version records and {} archive prefixes; reading the shared branch and every live branch and tag of {remote:?} before any deletion",
+        state.pending.len(),
+        state.pending_prefixes.len(),
+    );
     // One storage client, one versioning check and one fetch of the shared
     // branch serve every group of this run.
     let run = crate::purge_run::PurgeRun::new(repo)?;
-    if config.requires_object_versioning() {
-        run.client(repo)?;
-    }
+    let client = if config.requires_object_versioning() {
+        Some(run.client(repo)?)
+    } else {
+        None
+    };
     let base = if remote == run.remote() && config.git.branch == run.branch() {
         run.base(repo)?
     } else {
@@ -321,7 +388,7 @@ pub fn purge_pending(repo: &GitRepo, config: &Config, remote: &str) -> Result<Pu
         // A generic-only retirement under a canonical archived source also
         // needs the complete prefix scan. Persist this expansion before any
         // adapter call so interruption cannot lose retired keys or markers.
-        write_state(repo, &state)?;
+        write_state_at(&path, &state)?;
     }
     let prefixes = state
         .pending_prefixes
@@ -329,36 +396,50 @@ pub fn purge_pending(repo: &GitRepo, config: &Config, remote: &str) -> Result<Pu
         .filter(|receipt| published.contains(receipt))
         .cloned()
         .collect::<Vec<_>>();
-    let mut protected_objects = referenced_objects(repo, config, remote, &state.pending)?;
+    let mut protected_objects =
+        referenced_objects_at(repo, remote, &state.pending, &published, client)?;
     // A task publication can remove every live pointer at the original path
     // before its copied receipt reaches the shared branch. Those generic
     // aliases are still archive SOURCE retirement, and must wait for the same
     // shared publication proof as the unsubmitted prefix itself.
     protected_objects.extend(deferred_archive_source_candidates(
         repo,
+        client,
         &state.pending,
         &state.pending_prefixes,
         &published,
     )?);
     protected_objects.sort();
     protected_objects.dedup();
+    let ledger = path.with_file_name(CLEAN_NAME);
     purge_groups(
         state,
         protected_objects,
         &prefixes,
         |payload| storage_metadata::version_purge_delete(&run, repo, payload),
-        |next| write_state(repo, next),
+        |next, clean| {
+            write_state_at(&path, next)?;
+            // The ledger only spares a later run this verification. Failing
+            // to keep it must not turn a finished group into a failed one.
+            if let Err(error) = record_clean(&ledger, clean) {
+                eprintln!(
+                    "workspace-mgr: S3 cleanup could not remember a verified clean prefix ({error}); the next run verifies it again"
+                );
+            }
+            Ok(())
+        },
     )
 }
 
 fn deferred_archive_source_candidates(
     repo: &GitRepo,
+    held: Option<&crate::native_s3::S3Client>,
     candidates: &[ObjectVersion],
     pending_prefixes: &BTreeMap<String, serde_json::Value>,
     published: &[serde_json::Value],
 ) -> Result<Vec<ObjectVersion>> {
     let mut deferred = BTreeSet::new();
-    let mut client = None;
+    let mut client = held.cloned();
     for receipt in pending_prefixes
         .values()
         .filter(|receipt| !published.contains(receipt))
@@ -381,14 +462,12 @@ fn deferred_archive_source_candidates(
         // attempt to create/republish a claim or require a shared receipt that
         // this very source retirement is waiting for.
         verify_retained_destination_binding(repo, receipt)?;
-        deferred.insert(format!("{source}/"));
+        deferred.insert(source);
     }
     Ok(candidates
         .iter()
         .filter(|candidate| {
-            deferred
-                .iter()
-                .any(|source| candidate.object.starts_with(source))
+            enclosing(&candidate.object, |source| deferred.contains(source)).is_some()
         })
         .cloned()
         .collect())
@@ -396,12 +475,14 @@ fn deferred_archive_source_candidates(
 
 /// Keep the successful shared-checkout result reviewable when retirement fails.
 /// Destructive callers still use `purge_pending` and receive its error normally.
+/// A run that failed in one group keeps its own report: what it deleted, what
+/// it left queued and every failure.
 pub(crate) fn purge_after_sync(
     repo: &GitRepo,
     config: &Config,
     remote: &str,
 ) -> Result<PurgeReport> {
-    match purge_pending(repo, config, remote) {
+    match purge_run(repo, config, remote) {
         Ok(report) => Ok(report),
         Err(error) => {
             let mut report = preview(repo)?;
@@ -412,22 +493,158 @@ pub(crate) fn purge_after_sync(
     }
 }
 
+/// The longest directory above `object` that `known` accepts.
+fn enclosing(object: &str, known: impl Fn(&str) -> bool) -> Option<&str> {
+    object
+        .rmatch_indices('/')
+        .map(|(end, _)| &object[..end])
+        .find(|directory| known(directory))
+}
+
 #[derive(Default)]
 struct PurgeGroup {
     candidates: Vec<ObjectVersion>,
     prefixes: Vec<serde_json::Value>,
 }
 
+/// Groups that must not be in flight together, each list in queue order. Two
+/// archive groups are related when a source or destination of one is, or lies
+/// inside, a source or destination of the other: a nested task, or a task
+/// archived onward from another archive's destination. Related groups keep
+/// the order and the isolation they had when every group ran alone.
+fn independent_chains(groups: &[(String, PurgeGroup)]) -> Vec<Vec<usize>> {
+    let mut touched = BTreeMap::<&str, Vec<usize>>::new();
+    for (index, (source, group)) in groups.iter().enumerate() {
+        touched.entry(source.as_str()).or_default().push(index);
+        for receipt in &group.prefixes {
+            if let Some(destination) = receipt["destination"].as_str() {
+                touched.entry(destination).or_default().push(index);
+            }
+        }
+    }
+    let mut chain = (0..groups.len()).collect::<Vec<_>>();
+    fn head(chain: &mut [usize], mut index: usize) -> usize {
+        while chain[index] != index {
+            chain[index] = chain[chain[index]];
+            index = chain[index];
+        }
+        index
+    }
+    for (path, members) in &touched {
+        let first = members[0];
+        let join = |other: usize, chain: &mut Vec<usize>| {
+            let (left, right) = (head(chain, first), head(chain, other));
+            // The earliest group names its chain.
+            chain[left.max(right)] = left.min(right);
+        };
+        for other in &members[1..] {
+            join(*other, &mut chain);
+        }
+        for (end, _) in path.match_indices('/') {
+            for other in touched.get(&path[..end]).into_iter().flatten() {
+                join(*other, &mut chain);
+            }
+        }
+    }
+    let mut chains = BTreeMap::<usize, Vec<usize>>::new();
+    for index in 0..groups.len() {
+        chains
+            .entry(head(&mut chain, index))
+            .or_default()
+            .push(index);
+    }
+    chains.into_values().collect()
+}
+
+/// Every exact version an inventory of the storage answer names.
+fn acknowledged(response: &serde_json::Value, field: &str) -> Vec<ObjectVersion> {
+    let mut versions = Vec::new();
+    for row in response[field].as_array().into_iter().flatten() {
+        let text = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
+        let ids = match row
+            .get("deleted_version_ids")
+            .filter(|_| field == "deleted")
+        {
+            Some(ids) => ids
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_owned))
+                .collect(),
+            None => vec![text("version_id")],
+        };
+        for version_id in ids {
+            versions.push(ObjectVersion {
+                pointer: text("pointer"),
+                object: text("object"),
+                version_id,
+            });
+        }
+    }
+    versions
+}
+
+/// What one group's validated storage answer changes.
+struct GroupAnswer {
+    protected: Vec<ObjectVersion>,
+    submitted: Vec<ObjectVersion>,
+    sources: BTreeSet<String>,
+    requested: bool,
+    deleted: Vec<ObjectVersion>,
+    retained_unmapped: Vec<ObjectVersion>,
+    retained_mapped: Vec<ObjectVersion>,
+    cleaned: Vec<String>,
+}
+
+struct Progress<C> {
+    state: PurgeState,
+    report: PurgeReport,
+    checkpoint: C,
+    finished: usize,
+    failed_in_a_row: usize,
+    /// Why no further group starts.
+    halted: Option<&'static str>,
+}
+
+impl<C> Progress<C> {
+    fn fail(&mut self, position: &str, label: &str, seconds: f64, error: &Error) {
+        eprintln!(
+            "workspace-mgr: S3 cleanup {position}: {label} FAILED after {seconds:.1} s: {error}"
+        );
+        self.report.errors.push(format!("{label}: {error}"));
+        self.failed_in_a_row += 1;
+        if self.failed_in_a_row >= GROUP_FAILURES && self.halted.is_none() {
+            self.halted = Some("that many groups failed one after another");
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // A panic leaves the state as the last completed group left it.
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A group is the entire source namespace of one bound receipt. Generic and
 /// archive aliases of the same physical version stay together. Never split a
 /// prefix: its final inventory must account for all mapped/protected history.
+///
+/// Unrelated archive groups are in flight together. What a finished group
+/// changes is validated, applied to the queue and checkpointed under one
+/// lock, in the order groups finish. A failed group changes nothing, is
+/// reported by its label, and does not stop groups unrelated to it. `clean`
+/// in a checkpoint names the receipts this group proved clean.
 fn purge_groups(
     mut state: PurgeState,
     protected: Vec<ObjectVersion>,
     prefixes: &[serde_json::Value],
-    mut adapter: impl FnMut(&serde_json::Value) -> Result<serde_json::Value>,
-    mut checkpoint: impl FnMut(&PurgeState) -> Result<()>,
+    adapter: impl Fn(&serde_json::Value) -> Result<serde_json::Value> + Sync,
+    checkpoint: impl FnMut(&PurgeState, &[serde_json::Value]) -> Result<()> + Send,
 ) -> Result<PurgeReport> {
+    // Every update below keeps the queue sorted and free of duplicates.
+    state.pending.sort();
+    state.pending.dedup();
     let mut groups = BTreeMap::<String, PurgeGroup>::new();
     for receipt in prefixes {
         let source = receipt_prefix(receipt)?;
@@ -439,22 +656,17 @@ fn purge_groups(
     }
     let mut generic = Vec::new();
     for candidate in &state.pending {
-        let source = groups
-            .keys()
-            .filter(|source| candidate.object.starts_with(&format!("{source}/")))
-            .max_by_key(|source| source.len())
-            .cloned();
-        if let Some(source) = source {
-            groups
-                .get_mut(&source)
+        match enclosing(&candidate.object, |source| groups.contains_key(source)) {
+            Some(source) => groups
+                .get_mut(source)
                 .expect("known purge group")
                 .candidates
-                .push(candidate.clone());
-        } else {
-            generic.push(candidate.clone());
+                .push(candidate.clone()),
+            None => generic.push(candidate.clone()),
         }
     }
     let mut groups = groups.into_iter().collect::<Vec<_>>();
+    let archives = groups.len();
     // Bound generic batches limit lost progress without inventing receipt
     // ownership or claiming an unscanned prefix is empty.
     for (index, candidates) in generic.chunks(1000).enumerate() {
@@ -468,45 +680,43 @@ fn purge_groups(
     }
     let protected_set = protected
         .iter()
-        .map(|candidate| (candidate.object.clone(), candidate.version_id.clone()))
+        .map(|candidate| (candidate.object.as_str(), candidate.version_id.as_str()))
         .collect::<BTreeSet<_>>();
-    let mut report = PurgeReport::default();
-    for (index, (label, group)) in groups.iter().enumerate() {
-        let group_set = group.candidates.iter().cloned().collect::<BTreeSet<_>>();
-        let group_protected = group
-            .candidates
-            .iter()
-            .filter(|candidate| {
-                protected_set.contains(&(candidate.object.clone(), candidate.version_id.clone()))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let deleted = group
-            .candidates
-            .iter()
-            .filter(|candidate| {
-                !protected_set.contains(&(candidate.object.clone(), candidate.version_id.clone()))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let submitted = group
+    let total = groups.len();
+    let chains = independent_chains(&groups[..archives]);
+    if total > 1 {
+        eprintln!(
+            "workspace-mgr: S3 cleanup: {archives} archive prefixes and {} batches of other retired versions, up to {} unrelated archive prefixes at a time",
+            total - archives,
+            GROUP_WORKERS.min(chains.len().max(1)),
+        );
+    }
+    let progress = Mutex::new(Progress {
+        state,
+        report: PurgeReport::default(),
+        checkpoint,
+        finished: 0,
+        failed_in_a_row: 0,
+        halted: None,
+    });
+    // Ask the storage adapter and validate its answer. Nothing is changed.
+    let ask = |group: &PurgeGroup| -> Result<GroupAnswer> {
+        let (protected, submitted): (Vec<_>, Vec<_>) =
+            group.candidates.iter().cloned().partition(|candidate| {
+                protected_set.contains(&(candidate.object.as_str(), candidate.version_id.as_str()))
+            });
+        let sources = group
             .prefixes
             .iter()
             .map(receipt_prefix)
             .collect::<Result<BTreeSet<_>>>()?;
-        let requested = !deleted.is_empty() || !group.prefixes.is_empty();
+        let requested = !submitted.is_empty() || !group.prefixes.is_empty();
         let response = if !requested {
             serde_json::json!({
                 "retained_unmapped":[],"retained_mapped":[],"cleaned_prefixes":[]
             })
         } else {
-            eprintln!(
-                "workspace-mgr: S3 cleanup group {}/{}: {label} ({} queued records)",
-                index + 1,
-                groups.len(),
-                group.candidates.len()
-            );
-            adapter(&serde_json::json!({"candidates":deleted,"prefixes":group.prefixes}))?
+            adapter(&serde_json::json!({"candidates":submitted,"prefixes":group.prefixes}))?
         };
         if requested {
             if response["mode"] != "permanent-version-deletion" {
@@ -552,58 +762,210 @@ fn purge_groups(
         let retained_mapped = parse("retained_mapped")?;
         if requested {
             validate_purge_acknowledgements(
-                &deleted,
+                &submitted,
                 &response,
                 &retained_unmapped,
                 &retained_mapped,
             )?;
         }
-        let (next_group, group_report) = finish_purge_with_prefixes(
-            &group.candidates,
-            group_protected,
-            deleted,
+        Ok(GroupAnswer {
+            protected,
+            submitted,
+            sources,
+            requested,
+            deleted: acknowledged(&response, "deleted"),
             retained_unmapped,
             retained_mapped,
+            cleaned,
+        })
+    };
+    // Returns whether the group finished and its progress is durable.
+    let run_group = |index: usize| -> bool {
+        let (label, group) = &groups[index];
+        if lock(&progress).halted.is_some() {
+            return false;
+        }
+        let started = Instant::now();
+        let answer = ask(group);
+        let seconds = started.elapsed().as_secs_f64();
+        let mut progress = lock(&progress);
+        let progress = &mut *progress;
+        progress.finished += 1;
+        let position = format!("{}/{total}", progress.finished);
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                progress.fail(&position, label, seconds, &error);
+                return false;
+            }
+        };
+        let protected_by_reference = answer.protected.len();
+        let finished = finish_purge_with_prefixes(
+            &group.candidates,
+            answer.protected,
+            answer.submitted,
+            answer.retained_unmapped,
+            answer.retained_mapped,
             PrefixCompletion {
-                pending: state
+                pending: progress
+                    .state
                     .pending_prefixes
                     .iter()
-                    .filter(|(source, _)| submitted.contains(*source))
+                    .filter(|(source, _)| answer.sources.contains(*source))
                     .map(|(source, receipt)| (source.clone(), receipt.clone()))
                     .collect(),
-                submitted: submitted.clone(),
-                cleaned,
+                submitted: answer.sources.clone(),
+                cleaned: answer.cleaned,
             },
-        )?;
+        );
+        let (next_group, group_report) = match finished {
+            Ok(finished) => finished,
+            Err(error) => {
+                progress.fail(&position, label, seconds, &error);
+                return false;
+            }
+        };
         // Only after validated success can this group's obligations change.
         // Every unsubmitted version and prefix remains byte-for-byte queued.
-        state
+        let state = &mut progress.state;
+        let group_set = group.candidates.iter().collect::<BTreeSet<_>>();
+        let (removed, mut pending): (Vec<_>, Vec<_>) = std::mem::take(&mut state.pending)
+            .into_iter()
+            .partition(|candidate| group_set.contains(candidate));
+        let added = next_group
             .pending
-            .retain(|candidate| !group_set.contains(candidate));
-        state.pending.extend(next_group.pending);
-        state.pending.sort();
-        state.pending.dedup();
-        for source in &submitted {
-            state.pending_prefixes.remove(source);
+            .into_iter()
+            .filter(|item| pending.binary_search(item).is_err())
+            .collect::<Vec<_>>();
+        if !added.is_empty() {
+            pending.extend(added.iter().cloned());
+            pending.sort();
         }
+        state.pending = pending;
+        let mut removed_prefixes = Vec::new();
+        for source in &answer.sources {
+            if let Some(receipt) = state.pending_prefixes.remove(source) {
+                removed_prefixes.push((source.clone(), receipt));
+            }
+        }
+        // Clean is said of the very receipt the adapter was given.
+        let clean = removed_prefixes
+            .iter()
+            .filter(|(source, receipt)| {
+                !next_group.pending_prefixes.contains_key(source)
+                    && group.prefixes.contains(receipt)
+            })
+            .map(|(_, receipt)| receipt.clone())
+            .collect::<Vec<_>>();
         state.pending_prefixes.extend(next_group.pending_prefixes);
-        checkpoint(&state)?;
-        report.deleted.extend(group_report.deleted);
+        if let Err(error) = (progress.checkpoint)(state, &clean) {
+            // What is reported as queued is what the last checkpoint holds.
+            state
+                .pending
+                .retain(|item| added.binary_search(item).is_err());
+            state.pending.extend(removed);
+            state.pending.sort();
+            for source in &answer.sources {
+                state.pending_prefixes.remove(source);
+            }
+            state.pending_prefixes.extend(removed_prefixes);
+            progress.halted = Some("progress could not be saved");
+            progress.fail(&position, label, seconds, &error);
+            return false;
+        }
+        progress.failed_in_a_row = 0;
+        // `deleted` is what the provider deleted now. A queued version it no
+        // longer had is finished as well, but this run did not delete it.
+        let confirmed = answer
+            .deleted
+            .iter()
+            .map(|item| (item.object.as_str(), item.version_id.as_str()))
+            .collect::<BTreeSet<_>>();
+        let mut reported = BTreeSet::new();
+        let (mut deleted, absent): (Vec<_>, Vec<_>) =
+            group_report.deleted.into_iter().partition(|item| {
+                confirmed.contains(&(item.object.as_str(), item.version_id.as_str()))
+            });
+        for item in &deleted {
+            reported.insert((item.object.clone(), item.version_id.clone()));
+        }
+        // Retiring a whole object can delete a version no queued record named.
+        for item in &answer.deleted {
+            if reported.insert((item.object.clone(), item.version_id.clone())) {
+                deleted.push(item.clone());
+            }
+        }
+        if answer.requested {
+            eprintln!(
+                "workspace-mgr: S3 cleanup {position}: {label}: {} versions deleted, {} already absent, {} retained, {} protected by a live reference (of {} queued version records) in {seconds:.1} s",
+                reported.len(),
+                absent
+                    .iter()
+                    .map(|item| (&item.object, &item.version_id))
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                group_report.retained_unmapped.len() + group_report.retained_mapped.len(),
+                protected_by_reference,
+                group.candidates.len(),
+            );
+        }
+        let report = &mut progress.report;
+        report.deleted.extend(deleted);
+        report.already_absent.extend(absent);
         report.protected.extend(group_report.protected);
         report
             .retained_unmapped
             .extend(group_report.retained_unmapped);
         report.retained_mapped.extend(group_report.retained_mapped);
+        true
+    };
+    crate::native_versions::bounded_map_with_workers(&chains, GROUP_WORKERS, false, |chain| {
+        // A related group does not start after one before it failed.
+        let _ = chain.iter().all(|index| run_group(*index));
+        Ok(())
+    })?;
+    // Other retired versions follow the archive prefixes, one batch at a time.
+    for index in archives..total {
+        run_group(index);
     }
-    report.deleted.sort();
-    report.deleted.dedup();
-    report.protected.sort();
-    report.protected.dedup();
+    let Progress {
+        state,
+        mut report,
+        finished,
+        halted,
+        ..
+    } = progress
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(reason) = halted {
+        report.errors.push(format!(
+            "S3 cleanup stopped because {reason}; {} of {total} groups were not attempted and stay queued",
+            total - finished
+        ));
+    } else if finished < total {
+        report.errors.push(format!(
+            "{} groups related to a failed one were not attempted and stay queued",
+            total - finished
+        ));
+    }
+    for list in [
+        &mut report.deleted,
+        &mut report.already_absent,
+        &mut report.protected,
+        &mut report.retained_unmapped,
+        &mut report.retained_mapped,
+    ] {
+        list.sort();
+        list.dedup();
+    }
     report.pending = state.pending;
     report.pending_prefixes = state.pending_prefixes.into_keys().collect();
     report.status = if !report.retained_unmapped.is_empty() {
         "blocked_unmapped"
-    } else if report.pending.is_empty() && report.pending_prefixes.is_empty() {
+    } else if report.errors.is_empty()
+        && report.pending.is_empty()
+        && report.pending_prefixes.is_empty()
+    {
         "complete"
     } else {
         "cleanup_pending"
@@ -676,37 +1038,59 @@ fn promote_archive_prefixes(
     state: &mut PurgeState,
     published: &[serde_json::Value],
 ) -> Result<bool> {
-    let before_pending = state.pending.clone();
-    let before_prefixes = state.pending_prefixes.clone();
+    let mut receipts = Vec::new();
     for receipt in published {
         if receipt["bucket"].as_str().is_none_or(str::is_empty) {
             continue;
         }
-        let source = receipt_prefix(receipt)?;
-        if !state
-            .pending
-            .iter()
-            .any(|item| item.object.starts_with(&format!("{source}/")))
-        {
+        receipts.push((receipt_prefix(receipt)?, receipt));
+    }
+    let sources = receipts
+        .iter()
+        .map(|(source, _)| source.as_str())
+        .collect::<BTreeSet<_>>();
+    // Every published source with a queued version below it, found by
+    // walking up from each version instead of testing each against each.
+    let mut occupied = BTreeSet::new();
+    let occupy = |occupied: &mut BTreeSet<String>, object: &str| {
+        for (end, _) in object.match_indices('/') {
+            if sources.contains(&object[..end]) && !occupied.contains(&object[..end]) {
+                occupied.insert(object[..end].to_owned());
+            }
+        }
+    };
+    for item in &state.pending {
+        occupy(&mut occupied, &item.object);
+    }
+    let canonical = state.pending.windows(2).all(|pair| pair[0] < pair[1]);
+    let before = state.pending.len();
+    let mut changed = false;
+    for (source, receipt) in &receipts {
+        if !occupied.contains(source) {
             continue;
         }
-        if let Some(previous) = state.pending_prefixes.get(&source)
-            && previous != receipt
+        if let Some(previous) = state.pending_prefixes.get(source)
+            && previous != *receipt
         {
             return Err(Error::message(
                 "pending source retirement differs from its published archive receipt",
             ));
         }
-        state.pending_prefixes.insert(source, receipt.clone());
-        state
-            .pending
-            .extend(crate::archive_migration::purge_candidates(
-                std::slice::from_ref(receipt),
-            )?);
+        changed |= state
+            .pending_prefixes
+            .insert(source.clone(), (*receipt).clone())
+            .is_none();
+        let candidates =
+            crate::archive_migration::purge_candidates(std::slice::from_ref(*receipt))?;
+        // A receipt's versions can lie below a nested source published later.
+        for candidate in &candidates {
+            occupy(&mut occupied, &candidate.object);
+        }
+        state.pending.extend(candidates);
     }
     state.pending.sort();
     state.pending.dedup();
-    Ok(state.pending != before_pending || state.pending_prefixes != before_prefixes)
+    Ok(changed || !canonical || state.pending.len() != before)
 }
 
 /// Preserve every version that the adapter observed but did not retire. In
@@ -745,10 +1129,8 @@ fn finish_purge_with_prefixes(
     mut retained_mapped: Vec<ObjectVersion>,
     mut prefixes: PrefixCompletion,
 ) -> Result<(PurgeState, PurgeReport)> {
-    if retained_mapped
-        .iter()
-        .any(|item| !candidates.contains(item))
-    {
+    let known = candidates.iter().collect::<BTreeSet<_>>();
+    if retained_mapped.iter().any(|item| !known.contains(item)) {
         return Err(Error::message(
             "storage purge retained an unknown candidate",
         ));
@@ -782,14 +1164,14 @@ fn finish_purge_with_prefixes(
     // The same physical object version can have generic and archive pointer
     // records. Never claim it was deleted while either adapter report says it
     // is still present.
-    deleted.retain(|item| {
-        !retained_mapped
-            .iter()
-            .chain(&retained_unmapped)
-            .any(|retained| {
-                retained.object == item.object && retained.version_id == item.version_id
-            })
-    });
+    let still_present = retained_mapped
+        .iter()
+        .chain(&retained_unmapped)
+        .map(|retained| (retained.object.as_str(), retained.version_id.as_str()))
+        .collect::<BTreeSet<_>>();
+    deleted
+        .retain(|item| !still_present.contains(&(item.object.as_str(), item.version_id.as_str())));
+    drop(still_present);
     protected.extend(retained_mapped.iter().cloned());
     protected.sort();
     protected.dedup();
@@ -798,10 +1180,9 @@ fn finish_purge_with_prefixes(
     pending.sort();
     pending.dedup();
     for prefix in &prefixes.cleaned {
+        let below = format!("{prefix}/");
         if !prefixes.submitted.contains(prefix)
-            || pending
-                .iter()
-                .any(|item| item.object.starts_with(&format!("{prefix}/")))
+            || pending.iter().any(|item| item.object.starts_with(&below))
         {
             return Err(Error::message(
                 "storage purge reported an unverified empty archive prefix",
@@ -827,6 +1208,7 @@ fn finish_purge_with_prefixes(
             status: status.to_owned(),
             queued: Vec::new(),
             deleted,
+            already_absent: Vec::new(),
             protected,
             pending,
             retained_unmapped,
@@ -928,17 +1310,31 @@ pub(crate) fn archive_receipts_at(
     Ok(receipts)
 }
 
+#[cfg(test)]
 fn referenced_objects(
     repo: &GitRepo,
     config: &Config,
     remote: &str,
     candidates: &[ObjectVersion],
 ) -> Result<Vec<ObjectVersion>> {
-    let revisions = fetch_current_remote_tips(repo, remote)?;
     let base = repo.fetch_branch(remote, &config.git.branch)?;
-    let published_receipts = archive_receipts_at(repo, &base, &[])?;
+    let published = archive_receipts_at(repo, &base, &[])?;
+    referenced_objects_at(repo, remote, candidates, &published, None)
+}
+
+/// The queued versions a live branch or tag of the remote still needs.
+/// `published_receipts` are the copied receipts of the shared branch the
+/// caller fetched for this run; they are not fetched or read a second time.
+fn referenced_objects_at(
+    repo: &GitRepo,
+    remote: &str,
+    candidates: &[ObjectVersion],
+    published_receipts: &[serde_json::Value],
+    client: Option<&crate::native_s3::S3Client>,
+) -> Result<Vec<ObjectVersion>> {
+    let revisions = fetch_current_remote_tips(repo, remote)?;
     let published_archive_candidates =
-        crate::archive_migration::purge_candidates(&published_receipts)?;
+        crate::archive_migration::purge_candidates(published_receipts)?;
     let published_archive_sources = published_receipts
         .iter()
         .filter_map(|receipt| receipt["source"].as_str())
@@ -953,7 +1349,7 @@ fn referenced_objects(
         .map(|candidate| candidate.object.clone())
         .collect::<BTreeSet<_>>();
     let retained_destinations =
-        retained_archive_destinations(repo, &published_receipts, &candidate_objects)?;
+        retained_archive_destinations_with(repo, client, published_receipts, &candidate_objects)?;
     let candidate_sources = candidates
         .iter()
         .filter_map(|candidate| {
@@ -981,7 +1377,7 @@ fn referenced_objects(
             // manifest. Its tree is still a live reference to that logical
             // path; a same-named blob or coordination tag is not.
             if !published_archive_sources.contains(source.as_str()) {
-                archive_protected.insert(format!("{source}/"));
+                archive_protected.insert(source);
             }
         }
         pointers.sort();
@@ -1027,16 +1423,18 @@ fn referenced_objects(
                 true
             } else if published_archive_versions.contains(&identity) {
                 false
-            } else if published_archive_sources
-                .iter()
-                .any(|source| candidate.object.starts_with(&format!("{source}/")))
+            } else if enclosing(&candidate.object, |source| {
+                published_archive_sources.contains(source)
+            })
+            .is_some()
             {
                 referenced_exact.contains(&identity)
             } else {
                 referenced.contains(&candidate.object)
-                    || archive_protected
-                        .iter()
-                        .any(|prefix| candidate.object.starts_with(prefix))
+                    || enclosing(&candidate.object, |source| {
+                        archive_protected.contains(source)
+                    })
+                    .is_some()
             }
         })
         .cloned()
@@ -1046,6 +1444,7 @@ fn referenced_objects(
 /// A copied destination can remain the only physical copy after its live
 /// pointer disappears. Only the current outer receipt owns physical versions:
 /// nested earlier destinations may have been relocated again already.
+#[cfg(test)]
 pub(crate) fn retained_archive_destinations(
     repo: &GitRepo,
     published: &[serde_json::Value],
@@ -1291,6 +1690,69 @@ fn state_path(repo: &GitRepo) -> Result<PathBuf> {
     Ok(repo.local_state_dir()?.join(STATE_NAME))
 }
 
+fn ledger_path(repo: &GitRepo) -> Result<PathBuf> {
+    Ok(repo.local_state_dir()?.join(CLEAN_NAME))
+}
+
+fn receipt_digest(receipt: &serde_json::Value) -> Result<String> {
+    let body = serde_json::to_vec(receipt)
+        .map_err(|error| Error::message(format!("invalid archive receipt: {error}")))?;
+    Ok(encode_lower(Sha256::digest(&body)))
+}
+
+/// The receipts a cleanup run verified clean: the sha256 of each complete
+/// canonical receipt body, with the source it names.
+#[derive(Default, Serialize, Deserialize)]
+struct CleanLedger {
+    schema_version: u32,
+    receipts: BTreeMap<String, String>,
+}
+
+impl CleanLedger {
+    fn settles(&self, receipt: &serde_json::Value) -> bool {
+        receipt["bucket"]
+            .as_str()
+            .is_some_and(|bucket| !bucket.is_empty())
+            && receipt["source"].as_str().is_some_and(|source| {
+                receipt_digest(receipt).is_ok_and(|digest| {
+                    self.receipts.get(&digest).map(String::as_str) == Some(source)
+                })
+            })
+    }
+}
+
+/// A ledger that is missing, unreadable or of another schema settles
+/// nothing: every receipt is then queued and verified as before.
+fn read_ledger_at(path: &Path) -> CleanLedger {
+    let regular = fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+    let ledger = regular
+        .then(|| fs::read(path).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_slice::<CleanLedger>(&raw).ok())
+        .filter(|ledger| ledger.schema_version == CLEAN_SCHEMA);
+    ledger.unwrap_or_default()
+}
+
+/// Remember receipts whose source prefix was just listed empty. An earlier
+/// receipt of the same source is forgotten: its body is no longer the one
+/// the registry holds.
+fn record_clean(path: &Path, receipts: &[serde_json::Value]) -> Result<()> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let mut ledger = read_ledger_at(path);
+    ledger.schema_version = CLEAN_SCHEMA;
+    for receipt in receipts {
+        let source = receipt_prefix(receipt)?;
+        ledger.receipts.retain(|_, known| *known != source);
+        ledger.receipts.insert(receipt_digest(receipt)?, source);
+    }
+    let encoded = serde_json::to_vec_pretty(&ledger)
+        .map_err(|error| Error::message(format!("failed to encode clean receipts: {error}")))?;
+    persist(path, &encoded)
+}
+
 fn read_state(repo: &GitRepo) -> Result<PurgeState> {
     read_state_at(&state_path(repo)?)
 }
@@ -1339,28 +1801,45 @@ fn read_state_at(path: &Path) -> Result<PurgeState> {
 }
 
 fn write_state(repo: &GitRepo, state: &PurgeState) -> Result<()> {
-    let path = state_path(repo)?;
+    write_state_at(&state_path(repo)?, state)
+}
+
+fn write_state_at(path: &Path, state: &PurgeState) -> Result<()> {
     if state.pending.is_empty() && state.pending_prefixes.is_empty() {
         if path.is_file() {
-            fs::remove_file(&path).at(&path)?;
+            fs::remove_file(path).at(path)?;
         }
         return Ok(());
     }
+    // Borrowed: a checkpoint must not copy the whole queue to stamp it.
+    #[derive(Serialize)]
+    struct Stamped<'a> {
+        schema_version: u32,
+        pending: &'a [ObjectVersion],
+        pending_prefixes: &'a BTreeMap<String, serde_json::Value>,
+    }
+    let encoded = serde_json::to_vec_pretty(&Stamped {
+        schema_version: STATE_SCHEMA,
+        pending: &state.pending,
+        pending_prefixes: &state.pending_prefixes,
+    })
+    .map_err(|error| Error::message(format!("failed to encode S3 purge state: {error}")))?;
+    persist(path, &encoded)
+}
+
+/// Replace a private state file atomically and durably.
+fn persist(path: &Path, encoded: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::message("private S3 purge state has no parent"))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut upgraded = state.clone();
-    upgraded.schema_version = STATE_SCHEMA;
-    let encoded = serde_json::to_vec_pretty(&upgraded)
-        .map_err(|error| Error::message(format!("failed to encode S3 purge state: {error}")))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
-    temporary.write_all(&encoded).at(&path)?;
-    temporary.write_all(b"\n").at(&path)?;
-    temporary.flush().at(&path)?;
-    temporary.as_file().sync_all().at(&path)?;
-    temporary.persist(&path).map_err(|error| Error::Io {
-        path: path.clone(),
+    temporary.write_all(encoded).at(path)?;
+    temporary.write_all(b"\n").at(path)?;
+    temporary.flush().at(path)?;
+    temporary.as_file().sync_all().at(path)?;
+    temporary.persist(path).map_err(|error| Error::Io {
+        path: path.to_path_buf(),
         source: error.error,
     })?;
     fs::File::open(parent).at(parent)?.sync_all().at(parent)?;
@@ -1370,6 +1849,7 @@ fn write_state(repo: &GitRepo, state: &PurgeState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn archive_version(source: &str, object: &str, version: &str) -> ObjectVersion {
         ObjectVersion {
@@ -1414,14 +1894,14 @@ mod tests {
                 .collect(),
         };
         let mut checkpoints = Vec::new();
-        let mut calls = 0;
-        let error = purge_groups(
+        let calls = AtomicUsize::new(0);
+        let report = purge_groups(
             state,
             Vec::new(),
             &receipts,
             |payload| {
-                calls += 1;
-                if calls == 2 {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if payload["prefixes"][0]["source"] == "second" {
                     return Err(Error::message("S3 TransportError: timeout: connect"));
                 }
                 assert_eq!(payload["candidates"].as_array().unwrap().len(), 2);
@@ -1430,14 +1910,21 @@ mod tests {
                 response["deleted"] = payload["candidates"].clone();
                 Ok(response)
             },
-            |next| {
+            |next, _| {
                 checkpoints.push(next.clone());
                 Ok(())
             },
         )
-        .unwrap_err();
-        assert!(error.to_string().contains("timeout: connect"));
-        assert_eq!(calls, 2);
+        .unwrap();
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].starts_with("second: "));
+        assert!(report.errors[0].contains("timeout: connect"));
+        assert_eq!(report.status, "cleanup_pending");
+        // What the run did delete stays in the report of a failed run.
+        assert_eq!(report.deleted.len(), 2);
+        assert_eq!(report.pending, vec![second.clone()]);
+        assert_eq!(report.pending_prefixes, ["second"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(checkpoints.len(), 1);
         assert_eq!(checkpoints[0].pending, vec![second]);
         assert!(!checkpoints[0].pending_prefixes.contains_key("first"));
@@ -1455,27 +1942,30 @@ mod tests {
             pending_prefixes: BTreeMap::from([("first".to_owned(), receipt.clone())]),
         };
         let mut checkpoints = Vec::new();
-        let error = purge_groups(
-            state,
+        let report = purge_groups(
+            state.clone(),
             vec![first.clone()],
             &[receipt],
-            |_| {
+            |payload| {
+                // The unrelated version is retired in its own later request.
+                if payload["prefixes"].as_array().unwrap().is_empty() {
+                    return Err(Error::message("not reached by this fixture"));
+                }
                 let mut response = purge_response(&["first"]);
                 response["retained_mapped"] = serde_json::json!([first]);
                 Ok(response)
             },
-            |next| {
+            |next, _| {
                 checkpoints.push(next.clone());
                 Ok(())
             },
         )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unverified empty archive prefix")
-        );
+        .unwrap();
+        assert!(report.errors[0].starts_with("first: "));
+        assert!(report.errors[0].contains("unverified empty archive prefix"));
         assert!(checkpoints.is_empty());
+        assert_eq!(report.pending, state.pending);
+        assert_eq!(report.pending_prefixes, ["first"]);
     }
 
     #[test]
@@ -1502,7 +1992,7 @@ mod tests {
                 response["retained_unmapped"] = serde_json::json!([unexpected]);
                 Ok(response)
             },
-            |next| {
+            |next, _| {
                 checkpoints.push(next.clone());
                 Ok(())
             },
@@ -1531,7 +2021,7 @@ mod tests {
         };
         let mut persisted = None;
         let mut checkpoints = 0;
-        let error = purge_groups(
+        let report = purge_groups(
             state,
             Vec::new(),
             &[],
@@ -1540,7 +2030,7 @@ mod tests {
                 response["deleted"] = payload["candidates"].clone();
                 Ok(response)
             },
-            |next| {
+            |next, _| {
                 checkpoints += 1;
                 if checkpoints == 2 {
                     return Err(Error::message("checkpoint disk full"));
@@ -1549,9 +2039,13 @@ mod tests {
                 Ok(())
             },
         )
-        .unwrap_err();
-        assert!(error.to_string().contains("disk full"));
-        assert_eq!(persisted.unwrap().pending, candidates[1000..]);
+        .unwrap();
+        assert!(report.errors[0].contains("disk full"));
+        let persisted = persisted.unwrap();
+        assert_eq!(persisted.pending.len(), 1);
+        // The report says what the last durable checkpoint holds.
+        assert_eq!(report.pending, persisted.pending);
+        assert_eq!(report.status, "cleanup_pending");
     }
 
     #[test]
@@ -1576,19 +2070,19 @@ mod tests {
         }
         for response in responses {
             let mut checkpointed = false;
-            assert!(
-                purge_groups(
-                    state.clone(),
-                    Vec::new(),
-                    &[],
-                    |_| Ok(response.clone()),
-                    |_| {
-                        checkpointed = true;
-                        Ok(())
-                    }
-                )
-                .is_err()
-            );
+            let report = purge_groups(
+                state.clone(),
+                Vec::new(),
+                &[],
+                |_| Ok(response.clone()),
+                |_, _| {
+                    checkpointed = true;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(report.errors.len(), 1);
+            assert_eq!(report.pending, state.pending);
             assert!(!checkpointed);
         }
     }
@@ -1611,6 +2105,392 @@ mod tests {
         assert!(validate_purge_acknowledgements(&candidates, &response, &[], &[first]).is_err());
         response["already_absent"][0]["object"] = "neighbor/data".into();
         assert!(validate_purge_acknowledgements(&candidates, &response, &[], &[]).is_err());
+    }
+
+    fn receipt_with_version(source: &str, version: &str) -> serde_json::Value {
+        let mut receipt = empty_receipt(source);
+        receipt["versions"] = serde_json::json!([{
+            "source_object":format!("{source}/data"),"source_version_id":version,
+            "destination_object":format!("2026/07/{source}/data"),
+            "destination_version_id":format!("copy-{version}"),"delete_marker":false
+        }]);
+        receipt
+    }
+
+    fn prefix_state(receipts: &[serde_json::Value]) -> PurgeState {
+        PurgeState {
+            schema_version: STATE_SCHEMA,
+            pending: crate::archive_migration::purge_candidates(receipts).unwrap(),
+            pending_prefixes: receipts
+                .iter()
+                .map(|receipt| {
+                    (
+                        receipt["source"].as_str().unwrap().to_owned(),
+                        receipt.clone(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Answers every request as deleted, with its prefix listed empty.
+    fn clean_answer(payload: &serde_json::Value) -> serde_json::Value {
+        let sources = payload["prefixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|receipt| receipt["source"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let mut response = purge_response(&sources);
+        response["deleted"] = payload["candidates"].clone();
+        response
+    }
+
+    #[test]
+    fn a_receipt_verified_clean_is_not_queued_again_until_it_changes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = GitRepo {
+            root: fixture.path().canonicalize().unwrap(),
+        };
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        let clean = receipt_with_version("clean", "v1");
+        let busy = receipt_with_version("busy", "v2");
+        let receipts = vec![busy.clone(), clean.clone()];
+        let candidates = crate::archive_migration::purge_candidates(&receipts).unwrap();
+        // Nothing is settled before a cleanup run said so.
+        let (queued, open) = unsettled(&repo, candidates.clone(), receipts.clone()).unwrap();
+        assert_eq!((queued.len(), open.len()), (2, 2));
+        queue(&repo, &queued).unwrap();
+        queue_archive_prefixes(&repo, &open).unwrap();
+
+        let ledger = ledger_path(&repo).unwrap();
+        let calls = Mutex::new(Vec::new());
+        let run = |receipts: &[serde_json::Value]| {
+            purge_groups(
+                read_state(&repo).unwrap(),
+                Vec::new(),
+                receipts,
+                |payload| {
+                    let source = payload["prefixes"][0]["source"].as_str().unwrap();
+                    lock(&calls).push(source.to_owned());
+                    if source == "busy" {
+                        // A concurrent write keeps this prefix from being empty.
+                        let mut response = purge_response(&[]);
+                        response["deleted"] = payload["candidates"].clone();
+                        response["retained_unmapped"] =
+                            serde_json::json!([archive_version("busy", "late", "new")]);
+                        return Ok(response);
+                    }
+                    Ok(clean_answer(payload))
+                },
+                |next, proven| {
+                    write_state(&repo, next)?;
+                    record_clean(&ledger, proven)
+                },
+            )
+            .unwrap()
+        };
+        let report = run(&receipts);
+        assert_eq!(report.status, "blocked_unmapped");
+        assert_eq!(lock(&calls).len(), 2);
+        // Only the prefix that was listed empty is remembered, by its body.
+        let recorded = read_ledger_at(&ledger);
+        assert_eq!(
+            recorded.receipts,
+            BTreeMap::from([(receipt_digest(&clean).unwrap(), "clean".to_owned())])
+        );
+
+        // The next refresh offers both receipts again and queues only one.
+        lock(&calls).clear();
+        let (queued, open) = unsettled(&repo, candidates.clone(), receipts.clone()).unwrap();
+        assert_eq!(open, vec![busy.clone()]);
+        assert_eq!(
+            queued,
+            crate::archive_migration::purge_candidates(std::slice::from_ref(&busy)).unwrap()
+        );
+        queue(&repo, &queued).unwrap();
+        queue_archive_prefixes(&repo, &open).unwrap();
+        run(&open);
+        assert_eq!(*lock(&calls), ["busy"]);
+
+        // The same source under a changed receipt is verified in full, and a
+        // record of that body replaces the earlier one.
+        let mut changed = clean.clone();
+        changed["versions"][0]["source_version_id"] = "v3".into();
+        let (queued, open) = unsettled(
+            &repo,
+            crate::archive_migration::purge_candidates(std::slice::from_ref(&changed)).unwrap(),
+            vec![changed.clone()],
+        )
+        .unwrap();
+        assert_eq!(open, vec![changed.clone()]);
+        assert_eq!(queued.len(), 1);
+        record_clean(&ledger, std::slice::from_ref(&changed)).unwrap();
+        let recorded = read_ledger_at(&ledger);
+        assert!(recorded.settles(&changed));
+        assert!(!recorded.settles(&clean));
+
+        // The ledger is not queue state: an empty queue still has no file,
+        // and an unreadable or foreign ledger settles nothing.
+        fs::remove_file(state_path(&repo).unwrap()).unwrap();
+        assert!(!has_pending(&repo).unwrap());
+        assert!(!has_pending_read_only(&repo).unwrap());
+        assert_eq!(preview(&repo).unwrap().status, "no_changes");
+        for raw in [
+            "not json".to_owned(),
+            serde_json::json!({"schema_version":2,"receipts":{
+                receipt_digest(&changed).unwrap():"clean"}})
+            .to_string(),
+        ] {
+            fs::write(&ledger, raw).unwrap();
+            let (_, open) = unsettled(&repo, Vec::new(), vec![changed.clone()]).unwrap();
+            assert_eq!(open, vec![changed.clone()]);
+        }
+    }
+
+    #[test]
+    fn unrelated_groups_run_together_and_a_failure_keeps_the_others_checkpoints() {
+        let sources = ["a", "b", "c", "d"];
+        let receipts = sources
+            .iter()
+            .map(|source| receipt_with_version(source, "v1"))
+            .collect::<Vec<_>>();
+        let state = prefix_state(&receipts);
+        let waiting = Mutex::new(0);
+        let arrived = std::sync::Condvar::new();
+        let together = AtomicUsize::new(0);
+        let mut checkpoints = Vec::new();
+        let report = purge_groups(
+            state,
+            Vec::new(),
+            &receipts,
+            |payload| {
+                // No request is answered before all four are in flight.
+                let mut count = lock(&waiting);
+                *count += 1;
+                arrived.notify_all();
+                let (count, _) = arrived
+                    .wait_timeout_while(count, std::time::Duration::from_secs(10), |count| {
+                        *count < sources.len()
+                    })
+                    .unwrap();
+                together.fetch_max(*count, Ordering::SeqCst);
+                drop(count);
+                if payload["prefixes"][0]["source"] == "b" {
+                    return Err(Error::message("S3 SlowDown"));
+                }
+                Ok(clean_answer(payload))
+            },
+            |next, clean| {
+                checkpoints.push((next.clone(), clean.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(together.load(Ordering::SeqCst), sources.len());
+        assert_eq!(report.errors, ["b: S3 SlowDown"]);
+        assert_eq!(report.status, "cleanup_pending");
+        assert_eq!(report.pending_prefixes, ["b"]);
+        assert_eq!(report.pending, vec![archive_version("b", "data", "v1")]);
+        assert_eq!(report.deleted.len(), 3);
+        // One checkpoint per finished group, each naming the receipt it
+        // proved clean; the failed group's obligations are in every one.
+        assert_eq!(checkpoints.len(), 3);
+        for (next, clean) in &checkpoints {
+            assert_eq!(clean.len(), 1);
+            assert_eq!(next.pending_prefixes["b"], receipts[1]);
+            assert!(next.pending.contains(&archive_version("b", "data", "v1")));
+        }
+        assert!(checkpoints[2].0.pending_prefixes.keys().eq(["b"]));
+    }
+
+    #[test]
+    fn related_prefixes_are_never_in_flight_together() {
+        // `a/b` lies inside `a`; `x` was archived to the directory that the
+        // last group retires as a source; `a-x` and `z` are unrelated.
+        let mut onward = empty_receipt("2026/07/x");
+        onward["destination"] = "2026/08/x".into();
+        let groups = [
+            empty_receipt("2026/07/x"),
+            empty_receipt("a"),
+            empty_receipt("a-x"),
+            empty_receipt("a/b"),
+            empty_receipt("x"),
+            empty_receipt("z"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, receipt)| {
+            let receipt = if index == 0 { onward.clone() } else { receipt };
+            (
+                receipt["source"].as_str().unwrap().to_owned(),
+                PurgeGroup {
+                    candidates: Vec::new(),
+                    prefixes: vec![receipt],
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        assert_eq!(
+            independent_chains(&groups),
+            [vec![0, 4], vec![1, 3], vec![2], vec![5]]
+        );
+
+        let receipts = ["a", "a-x", "a/b", "z"].map(empty_receipt);
+        let active = Mutex::new(BTreeSet::<String>::new());
+        let order = Mutex::new(Vec::new());
+        let report = purge_groups(
+            prefix_state(&receipts),
+            Vec::new(),
+            &receipts,
+            |payload| {
+                let source = payload["prefixes"][0]["source"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                {
+                    let mut active = lock(&active);
+                    assert!(!active.iter().any(|other| {
+                        source.starts_with(&format!("{other}/"))
+                            || other.starts_with(&format!("{source}/"))
+                    }));
+                    active.insert(source.clone());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                lock(&active).remove(&source);
+                lock(&order).push(source);
+                Ok(clean_answer(payload))
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.status, "complete");
+        let order = lock(&order);
+        let position = |source: &str| order.iter().position(|done| done == source).unwrap();
+        assert!(position("a") < position("a/b"));
+
+        // A related group does not start after the one before it failed.
+        let calls = Mutex::new(Vec::new());
+        let report = purge_groups(
+            prefix_state(&receipts),
+            Vec::new(),
+            &receipts,
+            |payload| {
+                let source = payload["prefixes"][0]["source"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                lock(&calls).push(source.clone());
+                if source == "a" {
+                    return Err(Error::message("refused"));
+                }
+                Ok(clean_answer(payload))
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(!lock(&calls).contains(&"a/b".to_owned()));
+        assert_eq!(report.pending_prefixes, ["a", "a/b"]);
+        assert_eq!(report.errors.len(), 2);
+        assert!(report.errors[1].contains("1 groups related to a failed one"));
+    }
+
+    #[test]
+    fn cleanup_stops_asking_after_a_run_of_failures() {
+        let receipts = (0..40)
+            .map(|index| empty_receipt(&format!("task-{index:02}")))
+            .collect::<Vec<_>>();
+        let state = prefix_state(&receipts);
+        let calls = AtomicUsize::new(0);
+        let report = purge_groups(
+            state.clone(),
+            Vec::new(),
+            &receipts,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(Error::message("S3 TransportError: connect"))
+            },
+            |_, _| panic!("nothing finished"),
+        )
+        .unwrap();
+        let calls = calls.load(Ordering::SeqCst);
+        // Requests already in flight when the run stopped still finish.
+        assert!((GROUP_FAILURES..GROUP_FAILURES + GROUP_WORKERS).contains(&calls));
+        assert_eq!(report.errors.len(), calls + 1);
+        assert!(report.errors[0].starts_with("task-"));
+        assert!(report.errors[calls].contains(&format!(
+            "{} of 40 groups were not attempted and stay queued",
+            40 - calls
+        )));
+        assert_eq!(report.pending_prefixes.len(), 40);
+        assert_eq!(report.status, "cleanup_pending");
+    }
+
+    #[test]
+    fn report_separates_deleted_versions_from_those_already_absent() {
+        let gone = archive_version("task", "data", "v1");
+        let mut alias = gone.clone();
+        alias.pointer = "task/data.wm-storage.json".into();
+        let absent = archive_version("task", "data", "v2");
+        let unqueued = archive_version("task", "data", "v9");
+        let receipt = empty_receipt("task");
+        let state = PurgeState {
+            schema_version: STATE_SCHEMA,
+            pending: vec![gone.clone(), alias.clone(), absent.clone()],
+            pending_prefixes: BTreeMap::from([("task".to_owned(), receipt.clone())]),
+        };
+        let report = purge_groups(
+            state.clone(),
+            Vec::new(),
+            std::slice::from_ref(&receipt),
+            |_| {
+                let mut response = purge_response(&["task"]);
+                response["deleted"] = serde_json::json!([{
+                    "pointer":gone.pointer,"object":gone.object,"version_id":"v1",
+                    "deleted_version_ids":["v1","v9"]
+                }]);
+                response["already_absent"] = serde_json::json!([absent]);
+                Ok(response)
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.status, "complete");
+        // Every queued record of the deleted version, and the version the
+        // provider deleted along with it; never the one that was not there.
+        assert_eq!(report.deleted, vec![gone.clone(), unqueued, alias.clone()]);
+        assert_eq!(report.already_absent, vec![absent.clone()]);
+        let encoded = serde_json::to_value(&report).unwrap();
+        assert_eq!(encoded["already_absent"][0]["version_id"], "v2");
+        assert_eq!(encoded["deleted"].as_array().unwrap().len(), 3);
+
+        // A run that found everything gone deleted nothing.
+        let report = purge_groups(
+            state,
+            Vec::new(),
+            std::slice::from_ref(&receipt),
+            |payload| {
+                let mut response = purge_response(&["task"]);
+                response["already_absent"] = payload["candidates"].clone();
+                Ok(response)
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(report.status, "complete");
+        assert!(report.deleted.is_empty());
+        assert_eq!(report.already_absent, vec![gone, absent, alias]);
+    }
+
+    #[test]
+    fn enclosing_source_is_the_longest_directory_above_an_object() {
+        let sources = BTreeSet::from(["a", "a/b", "a-x"]);
+        let find = |object| enclosing(object, |source| sources.contains(source));
+        assert_eq!(find("a/b/c/data"), Some("a/b"));
+        assert_eq!(find("a/data"), Some("a"));
+        assert_eq!(find("a-x/data"), Some("a-x"));
+        assert_eq!(find("a-y/data"), None);
+        assert_eq!(find("a"), None);
     }
 
     #[test]
@@ -3004,6 +3884,7 @@ mod tests {
         assert!(
             deferred_archive_source_candidates(
                 &repo,
+                None,
                 &candidates,
                 &BTreeMap::from([(source.to_owned(), receipt.clone())]),
                 &[receipt]
@@ -3029,6 +3910,7 @@ mod tests {
             };
             let error = deferred_archive_source_candidates(
                 &repo,
+                None,
                 &[candidate],
                 &BTreeMap::from([(source.to_owned(), receipt)]),
                 &[],

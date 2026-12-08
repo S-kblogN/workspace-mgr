@@ -283,12 +283,49 @@ impl Storage for S3Client {
     }
 }
 
+/// HEAD requests in flight across every inventory of this process. A cleanup
+/// run verifies several destinations at once; together they stay within the
+/// connections the client keeps open instead of multiplying them.
+static HEADS_IN_FLIGHT: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct HeadSlot;
+
+impl HeadSlot {
+    fn take() -> Self {
+        let (count, freed) = &HEADS_IN_FLIGHT;
+        let mut count = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count >= HEAD_WORKERS {
+            count = freed
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *count += 1;
+        Self
+    }
+}
+
+impl Drop for HeadSlot {
+    fn drop(&mut self) {
+        let (count, freed) = &HEADS_IN_FLIGHT;
+        *count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        freed.notify_one();
+    }
+}
+
 fn parallel_heads(store: &(impl Storage + Sync), requests: &[Value]) -> Result<Vec<Value>> {
     crate::native_versions::bounded_map_with_workers(
         requests,
         HEAD_WORKERS,
         false,
-        |args: &Value| Ok(store.call("head_object", args, None)?.value),
+        |args: &Value| {
+            let _slot = HeadSlot::take();
+            Ok(store.call("head_object", args, None)?.value)
+        },
     )
 }
 

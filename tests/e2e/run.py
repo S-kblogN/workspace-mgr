@@ -2405,14 +2405,18 @@ class Harness:
                    "the final tag protects the exact queued untrack version",
                    queued=sorted(queued_retired_ids), physical_versions=sorted(retired_ids),
                    expected=[(s3_path, latest_version["version_id"])])
-        # Refresh rechecks every published receipt source, including exact
-        # generations already absent after the previous guarded retirement.
+        # A published receipt source whose prefix an earlier cleanup listed
+        # empty is not queued again. One that is rechecked reports generations
+        # the previous guarded retirement removed as already absent: `deleted`
+        # names only what this refresh deleted, including every other
+        # generation of a retired key.
         rename_source_ids = {(row["source_object"], row["source_version_id"])
                              for row in self.rename_retention["receipt"]["versions"]}
         self.git(self.shared, "push", "origin", f":refs/tags/{tag}")
         cleaned = self.wm(self.shared, "refresh")
         purge = cleaned["storage"]["purge"]
         deleted_ids = {(row["object"], row["version_id"]) for row in purge["deleted"]}
+        absent_ids = {(row["object"], row["version_id"]) for row in purge["already_absent"]}
         pending_ids = {(row["object"], row["version_id"]) for row in purge["pending"]}
         remaining = [row for row in self.s3_version_inventory() if row["key"] == s3_key]
         self.check(
@@ -2422,10 +2426,12 @@ class Harness:
             refresh_status=cleaned["status"], purge_status=purge["status"],
         )
         self.check(
-            deleted_ids == queued_retired_ids | rename_source_ids,
-            "refresh acknowledges every queued untrack version and rechecked canonical source",
-            expected_deleted=sorted(queued_retired_ids | rename_source_ids),
-            actual_deleted=sorted(deleted_ids), physical_versions_before=sorted(retired_ids),
+            queued_retired_ids <= deleted_ids <= retired_ids
+            and absent_ids <= rename_source_ids,
+            "refresh deletes every queued untrack version and reports a rechecked canonical source only as already absent",
+            expected_deleted=sorted(queued_retired_ids),
+            actual_deleted=sorted(deleted_ids), already_absent=sorted(absent_ids),
+            physical_versions_before=sorted(retired_ids),
         )
         self.check(
             pending_ids == self.rename_retention["copied_ids"]
