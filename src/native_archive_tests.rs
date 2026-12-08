@@ -3249,27 +3249,117 @@ fn failed_read_before_a_copy_does_not_wait_for_a_pending_write() {
 }
 
 #[test]
-fn a_claim_answer_stands_only_for_the_same_claim_and_a_short_time() {
+fn a_claim_answer_stands_only_for_the_same_claim_and_a_short_time_by_both_clocks() {
     let at = Instant::now();
-    let seen = ("claim".to_owned(), at);
+    let wall = SystemTime::now();
+    let seen = ("claim".to_owned(), at, wall);
     let window = Duration::from_secs(10);
-    assert!(claim_is_recent(Some(&seen), "claim", at, window));
+    let nine = Duration::from_secs(9);
+    let ten = Duration::from_secs(10);
+    assert!(claim_is_recent(Some(&seen), "claim", at, wall, window));
     assert!(claim_is_recent(
         Some(&seen),
         "claim",
-        at + Duration::from_secs(9),
+        at + nine,
+        wall + nine,
         window
     ));
     assert!(!claim_is_recent(
         Some(&seen),
         "claim",
-        at + Duration::from_secs(10),
+        at + ten,
+        wall + ten,
         window
     ));
-    assert!(!claim_is_recent(Some(&seen), "another", at, window));
-    assert!(!claim_is_recent(None, "claim", at, window));
-    // No window means every check asks the remote, as the first and the last
-    // check of a copy always do.
-    assert!(!claim_is_recent(Some(&seen), "claim", at, Duration::ZERO));
+    // A suspended machine: the monotonic clock stood still, the wall clock
+    // did not.
+    assert!(!claim_is_recent(
+        Some(&seen),
+        "claim",
+        at + Duration::from_secs(1),
+        wall + Duration::from_secs(3600),
+        window
+    ));
+    // A wall clock set backwards proves nothing about the age.
+    assert!(!claim_is_recent(
+        Some(&seen),
+        "claim",
+        at,
+        wall - Duration::from_secs(1),
+        window
+    ));
+    assert!(!claim_is_recent(Some(&seen), "another", at, wall, window));
+    assert!(!claim_is_recent(None, "claim", at, wall, window));
+    // No window means every check asks the remote, as tests do by default.
+    assert!(!claim_is_recent(
+        Some(&seen),
+        "claim",
+        at,
+        wall,
+        Duration::ZERO
+    ));
     assert_eq!(claim_freshness(), Duration::ZERO);
+}
+
+fn claim_removed_after_first_copy(fixture: &Fixture) {
+    fixture.store.state.borrow_mut().remove_claim_after = Some((
+        "copy_object".to_owned(),
+        fixture.remote.clone(),
+        fixture.payload["reservation"]["ref"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ));
+}
+
+#[test]
+fn a_recent_claim_answer_covers_payload_copies_but_never_completion() {
+    TEST_CLAIM_FRESHNESS.set(Duration::from_secs(600));
+    let mut fixture = Fixture::new();
+    fixture.store.source("a", "one", b"payload", false);
+    fixture.store.source("b", "two", b"payload", false);
+    fixture.reserve();
+    claim_removed_after_first_copy(&fixture);
+    let error = fixture.run("copy").unwrap_err().to_string();
+    // The second copy went out on the answer given before the first; the
+    // final check asked the remote and refused to finish.
+    assert!(error.contains("removed or replaced"), "{error}");
+    assert_eq!(fixture.store.count("copy_object"), 2);
+    assert_eq!(fixture.journal()["status"], "copying");
+    // The refusal dropped the answer: nothing further is written.
+    assert!(
+        fixture
+            .run("copy")
+            .unwrap_err()
+            .to_string()
+            .contains("removed or replaced")
+    );
+    assert_eq!(fixture.store.count("copy_object"), 2);
+    TEST_CLAIM_FRESHNESS.set(Duration::ZERO);
+}
+
+#[test]
+fn a_delete_marker_is_never_written_on_a_recent_claim_answer() {
+    TEST_CLAIM_FRESHNESS.set(Duration::from_secs(600));
+    let mut fixture = Fixture::new();
+    fixture.store.source("a", "one", b"payload", false);
+    fixture.store.source("a", "two", b"", true);
+    fixture.reserve();
+    claim_removed_after_first_copy(&fixture);
+    let error = fixture.run("copy").unwrap_err().to_string();
+    assert!(error.contains("removed or replaced"), "{error}");
+    assert_eq!(fixture.store.count("copy_object"), 1);
+    assert_eq!(fixture.store.count("delete_object"), 0);
+    TEST_CLAIM_FRESHNESS.set(Duration::ZERO);
+}
+
+#[test]
+fn without_a_window_the_copy_after_a_lost_claim_is_not_sent() {
+    let mut fixture = Fixture::new();
+    fixture.store.source("a", "one", b"payload", false);
+    fixture.store.source("b", "two", b"payload", false);
+    fixture.reserve();
+    claim_removed_after_first_copy(&fixture);
+    assert!(fixture.run("copy").is_err());
+    assert_eq!(fixture.store.count("copy_object"), 1);
 }

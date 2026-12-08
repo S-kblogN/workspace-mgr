@@ -24,8 +24,8 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   checks the destination again right after the repeat. A delete marker whose
   outcome is unknown is adopted when present and never written again in the
   same invocation.
-- The Git claim read that precedes every archive write is repeated when Git
-  cannot reach the remote; an answer that differs from the claim stays final.
+- A Git claim read made for an archive write is repeated when Git cannot reach
+  the remote; an answer that differs from the claim stays final.
 - Buffered S3 reads (HEAD, GET and listings) repeat a transient failure up to
   four times with backoff and jitter, and managed-storage downloads back off
   between their repeats. This covers `refresh` prefetch and archive
@@ -35,12 +35,15 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ### Changed
 
-- While versions are being copied, an archive write reuses the remote's answer
-  about its Git copy claim for up to 10 seconds instead of asking Git before
-  every version. The first and the final check of a copy always ask the
-  remote, and every local check still runs before each write. One Git round
-  trip per version made up most of the time of a copy of thousands of small
-  versions.
+- While versions are being copied, a payload copy reuses the remote's answer
+  about its Git copy claim for up to 10 seconds, by both the monotonic and the
+  wall clock, instead of asking Git before every version; one Git round trip
+  per version made up most of the time of a copy of thousands of small
+  versions. Should the claim be removed or replaced out of band, payload
+  copies started within those 10 seconds are still sent, each carrying the
+  transaction token that `archive cancel` cleans up by. The first and final
+  check of a copy, a delete marker and a multipart completion always ask the
+  remote, and every local check still runs before each write.
 - Errors from buffered S3 calls and from failed connections name the request:
   operation, method, object path, version or upload identifiers and, when it
   was repeated, how many times it was sent. They include the provider request

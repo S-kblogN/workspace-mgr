@@ -7,13 +7,13 @@
 //! reconciled against the private journal, exactly as a later invocation
 //! would recover it; when the outcome of the failed write is unknown, only
 //! after a wait that outlasts the copy and a second reconciliation.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufReader, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use md5::Md5;
@@ -37,28 +37,52 @@ const COPY_RETRIES: usize = 5;
 /// Repeats of the read-only Git claim check when Git cannot answer.
 const CLAIM_READ_RETRIES: usize = 3;
 /// How long the remote's answer about a copy claim stands in for asking again
-/// while versions are being copied. A request sent right after the claim was
-/// read may itself run far longer than this, so the window adds no exposure the
-/// check did not already have, and it spares one Git round trip per version.
+/// while versions are being copied. Asking before every version cost one Git
+/// round trip each, most of the time of a copy of thousands of small versions.
+/// The price is bounded: should the claim be removed or replaced out of band,
+/// payload copies started within this window of the last answer are still
+/// sent, where before only the request already in flight was. Each of those
+/// carries this transaction's token and is found by `cancel`. The writes that
+/// cannot be attributed or that finish a large object, a delete marker and a
+/// multipart completion, and the first and final checks of a copy, always ask.
 const CLAIM_FRESHNESS: Duration = Duration::from_secs(10);
-/// The claim the remote last confirmed, and when.
-static CLAIM_SEEN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
-fn claim_freshness() -> Duration {
-    if cfg!(test) {
-        Duration::ZERO
-    } else {
-        CLAIM_FRESHNESS
-    }
+/// The claim the remote last confirmed and when, by the monotonic clock and by
+/// the wall clock: the monotonic clock stops while the machine is suspended.
+type ClaimSeen = (String, Instant, SystemTime);
+
+thread_local! {
+    static CLAIM_SEEN: RefCell<Option<ClaimSeen>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static TEST_CLAIM_FRESHNESS: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
 }
 
+/// Tests ask the remote every time unless one sets a window for its thread.
+fn claim_freshness() -> Duration {
+    if cfg!(test) {
+        #[cfg(test)]
+        return TEST_CLAIM_FRESHNESS.get();
+    }
+    CLAIM_FRESHNESS
+}
+
+/// Whether `seen` answers for `claim` within `window` by both clocks. A wall
+/// clock that went backwards makes the answer stale.
 fn claim_is_recent(
-    seen: Option<&(String, Instant)>,
+    seen: Option<&ClaimSeen>,
     claim: &str,
     now: Instant,
+    wall: SystemTime,
     window: Duration,
 ) -> bool {
-    seen.is_some_and(|(known, at)| known == claim && now.saturating_duration_since(*at) < window)
+    seen.is_some_and(|(known, at, at_wall)| {
+        known == claim
+            && now.saturating_duration_since(*at) < window
+            && wall
+                .duration_since(*at_wall)
+                .is_ok_and(|elapsed| elapsed < window)
+    })
 }
 
 /// How long the provider may take to answer a server-side copy of `size`
@@ -825,9 +849,9 @@ fn verify_reservation(
     verify_reservation_within(repo, context, payload, journal, Duration::ZERO)
 }
 
-/// The check made before each write of a copy in progress. Everything local is
-/// verified every time; the remote is asked again only when its last answer
-/// about this same claim is older than [`CLAIM_FRESHNESS`].
+/// The check made before a payload copy of a copy in progress. Everything
+/// local is verified every time; the remote is asked again only when its last
+/// answer about this same claim is older than [`CLAIM_FRESHNESS`].
 fn verify_recent_reservation(
     repo: &GitRepo,
     context: &Value,
@@ -936,21 +960,26 @@ fn verify_reservation_within(
             "archive copy reservation requires one identical Git fetch and push destination",
         ));
     }
-    let seen = format!("{root}\0{remote}\0{reference}\0{oid}\0{}", digest(&body));
-    if claim_is_recent(
-        CLAIM_SEEN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref(),
-        &seen,
-        Instant::now(),
-        window,
-    ) {
+    let seen = format!(
+        "{root}\0{remote}\0{}\0{reference}\0{oid}\0{}",
+        String::from_utf8_lossy(&fetch),
+        digest(&body)
+    );
+    if CLAIM_SEEN.with_borrow(|known| {
+        claim_is_recent(
+            known.as_ref(),
+            &seen,
+            Instant::now(),
+            SystemTime::now(),
+            window,
+        )
+    }) {
         return Ok(());
     }
     // Failing to reach the remote says nothing about the claim, so the read is
     // repeated; an answer that differs from the claim is final.
-    let asked = Instant::now();
+    let asked = (Instant::now(), SystemTime::now());
+    CLAIM_SEEN.set(None);
     let mut unanswered = 0;
     let claim = loop {
         match git(repo, &["ls-remote", "--refs", "--", remote, &reference]) {
@@ -966,10 +995,6 @@ fn verify_reservation_within(
             Err(error) => return Err(error),
         }
     };
-    let mut known = CLAIM_SEEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *known = None;
     if claim != format!("{oid}\t{reference}\n").as_bytes() {
         return Err(message(
             "archive copy reservation Git claim was removed or replaced",
@@ -980,7 +1005,7 @@ fn verify_reservation_within(
             "archive copy reservation Git control body differs from its descriptor",
         ));
     }
-    *known = Some((seen, asked));
+    CLAIM_SEEN.set(Some((seen, asked.0, asked.1)));
     Ok(())
 }
 
@@ -1391,7 +1416,7 @@ fn copy_payload_steps(
                 json!({"PartNumber":index+1,"ETag":text(&response["CopyPartResult"],"ETag")?}),
             );
         }
-        verify_recent_reservation(repo, context, payload, Some(journal))?;
+        verify_reservation(repo, context, payload, Some(journal))?;
         creating.set(true);
         let completed = store.call("complete_multipart_upload",&json!({"Bucket":store.bucket(),"Key":destination,"UploadId":upload,"MultipartUpload":{"Parts":parts}}),None)?.value;
         record_destination(
@@ -2030,7 +2055,8 @@ fn execute_with(
             journal["versions"][index]["started"] = true.into();
             save_journal(state, &journal)?;
             if journal["versions"][index]["delete_marker"] == true {
-                verify_recent_reservation(repo, &context, payload, Some(&journal))?;
+                // A marker carries nothing that names its writer: always ask.
+                verify_reservation(repo, &context, payload, Some(&journal))?;
                 let response = store
                     .call(
                         "delete_object",
