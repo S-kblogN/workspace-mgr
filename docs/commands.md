@@ -488,8 +488,12 @@ private manifest below the primary checkout's `.workspace-mgr/local/`, with no
 repository task directory or separate worktree. Both kinds work in the shared
 checkout on the configured main branch. Infrastructure creation reports `path` as the repository root and
 `manifest` as an absolute path; pass that path using `--manifest` to subsequent
-task-scoped commands. The shared HEAD must equal the fetched base revision;
-run `refresh` before creation if it is behind. Infrastructure planning and
+task-scoped commands. Creating either kind requires a synchronized shared
+checkout: the local shared branch must equal the fetched base revision, so a
+new task never starts from a stale view of the task namespace. Run `refresh`
+first when it is behind; `--dry-run` applies the same check. Changing an
+existing task with `plan`, `publish`, storage commands or `task upgrade` does
+not add this requirement. Infrastructure planning and
 publication also require shared HEAD to match the fetched base, so an upstream
 change cannot be overwritten from stale local files; refresh before retrying.
 Every infrastructure scope is
@@ -555,7 +559,9 @@ Rename fetches the shared and task refs to reject merged tasks, changed remote
 identity, published destination collisions, local destination collisions, and
 staged source/destination changes. Before it moves or rewrites anything, also
 with `--dry-run`, it refuses when the installed CLI does not meet the
-`minimum_cli_version` of the fetched shared branch or task branch. It writes no
+`minimum_cli_version` of the fetched shared branch or task branch. Rename also
+requires a synchronized shared checkout: it refuses unless the local shared
+branch equals the fetched base revision; run `refresh` first. It writes no
 Git or S3 remote. On a published
 deliverable, the next normal `plan` includes the published old path as an
 identity-derived cleanup scope, preserves published Git/S3 placement at the new
@@ -639,6 +645,11 @@ workspace-mgr archive [<task-path> ...]
 workspace-mgr archive [<source-or-destination> ...]
   --cancel --manifest <owning-infrastructure-manifest> [--dry-run]
 ```
+
+Archive requires a synchronized shared checkout: after fetching the configured
+base branch, it refuses, including with `--dry-run`, unless the local shared
+branch equals the fetched revision. Run `refresh` first. `archive --cancel`
+restores a local attempt and has no such requirement.
 
 With no paths, inspect top-level deliverable directories and skip pending tasks.
 An explicitly named task with an OPEN PR is refused. Archive reads the current
@@ -831,7 +842,9 @@ Without it, adoption writes current task metadata without querying old PRs or
 creating a review record. If supplied, the known merged PR is verified in the
 configured same repository and base branch, and its branch hint is saved.
 Adoption preserves ordinary contents and does not compare them to historical
-trees or parse old task configuration. Its infrastructure PR need not merge
+trees or parse old task configuration. Like task creation, it fetches the
+shared branch and requires a synchronized shared checkout, also with
+`--dry-run`; run `refresh` first when the checkout is behind. Its infrastructure PR need not merge
 before archive. Existing managed tasks do not need adoption or an invented
 review association merely because their current branch has no matching PR.
 

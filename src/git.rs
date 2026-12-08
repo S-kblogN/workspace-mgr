@@ -776,6 +776,28 @@ impl GitRepo {
             .ok_or_else(|| Error::message(format!("fetch did not create {remote_ref}")))
     }
 
+    /// Refuses an operation that changes the task namespace (creation,
+    /// adoption, rename, archive) while the local shared branch differs from
+    /// the revision just fetched from the remote. Such an operation decided
+    /// from a stale checkout can collide with tasks that already exist
+    /// upstream; changing an existing task's content needs no such check.
+    pub fn require_synchronized(
+        &self,
+        remote: &str,
+        branch: &str,
+        fetched_oid: &str,
+        operation: &str,
+    ) -> Result<()> {
+        let local = self.optional_oid(&format!("refs/heads/{branch}"))?;
+        if local.as_deref() == Some(fetched_oid) {
+            return Ok(());
+        }
+        Err(Error::message(format!(
+            "{operation} requires a synchronized shared checkout: local {branch} is at {} but {remote}/{branch} is at {fetched_oid}; run `workspace-mgr refresh` in the shared checkout on {branch} first",
+            local.as_deref().unwrap_or("no revision")
+        )))
+    }
+
     /// Makes the commit `oid` that `remote`'s `branch` pointed to available
     /// locally without updating any ref, fetching the branch only when the
     /// object is missing.

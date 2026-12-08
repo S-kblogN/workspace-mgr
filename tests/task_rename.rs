@@ -423,6 +423,27 @@ fn rename_rejects_invalid_colliding_staged_and_merged_deliverables() {
     git(&fixture.seed, ["fetch", "origin", &branch]);
     git(&fixture.seed, ["merge", "--ff-only", "FETCH_HEAD"]);
     git(&fixture.seed, ["push", "origin", "main"]);
+    // The shared branch moved, so rename first demands synchronization.
+    let manifest_before = std::fs::read(task.join(".workspace-mgr-task.toml")).unwrap();
+    for arguments in [
+        &["task", "rename", "after-merge", "--dry-run"][..],
+        &["task", "rename", "after-merge"][..],
+    ] {
+        let stale = workspace_unchecked(&task, arguments.to_vec());
+        assert_eq!(stale.status.code(), Some(2));
+        let stale_error = String::from_utf8_lossy(&stale.stderr);
+        assert!(
+            stale_error.contains("task rename requires a synchronized shared checkout")
+                && stale_error.contains("workspace-mgr refresh"),
+            "{stale_error}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(task.join(".workspace-mgr-task.toml")).unwrap(),
+        manifest_before
+    );
+    assert!(!fixture.shared.join("20260830-120300-after-merge").exists());
+    workspace(&fixture.shared, ["refresh"]);
     let merged = workspace_unchecked(&task, ["task", "rename", "after-merge"]);
     assert_eq!(merged.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&merged.stderr).contains("merged tasks cannot"));

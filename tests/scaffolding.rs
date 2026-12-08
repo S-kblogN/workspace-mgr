@@ -319,6 +319,87 @@ fn infrastructure_task_publishes_from_main_with_private_state_and_index() {
 }
 
 #[test]
+fn task_creation_requires_a_synchronized_shared_checkout() {
+    let fixture = GitFixture::new();
+    workspace(&fixture.seed, ["manage"]);
+    fixture.commit_seed("Initialize managed workspace");
+    fixture.clone_shared();
+    let existing = [
+        "task",
+        "create",
+        "existing-work",
+        "--title",
+        "Existing work",
+        "--purpose",
+        "Existing tasks stay usable while the shared branch moves",
+        "--timestamp",
+        "20260901-110000",
+    ];
+    workspace(&fixture.shared, existing);
+    let existing = fixture.shared.join("20260901-110000-existing-work");
+    std::fs::write(fixture.seed.join("upstream.md"), "newer upstream\n").unwrap();
+    fixture.commit_seed("Advance the shared branch");
+
+    let deliverable = [
+        "task",
+        "create",
+        "stale-start",
+        "--title",
+        "Stale start",
+        "--purpose",
+        "Creation must begin from the current shared branch",
+        "--timestamp",
+        "20260901-120000",
+    ];
+    let infrastructure = [
+        "task",
+        "create",
+        "stale-policy",
+        "--kind",
+        "infrastructure",
+        "--title",
+        "Stale policy",
+        "--purpose",
+        "Creation must begin from the current shared branch",
+        "--scope",
+        "upstream.md",
+        "--scope-note",
+        "The user requested this shared change",
+    ];
+    for args in [&deliverable[..], &infrastructure[..]] {
+        for dry_run in [true, false] {
+            let mut args = args.to_vec();
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let refused = workspace_unchecked(&fixture.shared, args);
+            assert_eq!(refused.status.code(), Some(2));
+            let error = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                error.contains("task creation requires a synchronized shared checkout")
+                    && error.contains("workspace-mgr refresh"),
+                "{error}"
+            );
+        }
+    }
+    assert!(!fixture.shared.join("20260901-120000-stale-start").exists());
+    let branches = git(&fixture.shared, ["branch", "--list", "codex/*stale*"]);
+    assert!(branches.stdout.is_empty());
+    // Changing an existing task needs no synchronization.
+    workspace(&existing, ["task", "status"]);
+    workspace(&existing, ["plan"]);
+    workspace(
+        &existing,
+        ["publish", "-m", "Publish the existing scaffold"],
+    );
+
+    workspace(&fixture.shared, ["refresh"]);
+    workspace(&fixture.shared, deliverable);
+    assert!(fixture.shared.join("20260901-120000-stale-start").is_dir());
+    workspace(&fixture.shared, infrastructure);
+}
+
+#[test]
 fn infrastructure_plan_and_publish_require_main_refresh_before_replacing_upstream_scopes() {
     let fixture = GitFixture::new();
     workspace(&fixture.seed, ["manage"]);

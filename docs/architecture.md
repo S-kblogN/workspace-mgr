@@ -27,8 +27,9 @@ An infrastructure manifest is stored at
 Creation returns the shared repository root as `path` and the absolute manifest
 path as `manifest`. It creates no worktree or checkout transition. Existing
 legacy infrastructure worktrees are not migrated automatically.
-Creation requires the shared HEAD to equal the fetched base revision; a behind
-checkout must refresh first.
+Creating, adopting, renaming or archiving a task requires the local shared
+branch to equal the fetched base revision; a behind checkout must refresh
+first.
 
 The generated root `.gitignore` includes `/.workspace-mgr/local/`; it does not
 ignore all of `.workspace-mgr/`, because repository-owned configuration and

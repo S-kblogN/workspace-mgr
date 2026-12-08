@@ -5,6 +5,18 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.12] - 2026-12-07
+
+### Changed
+
+- `task create`, `task adopt`, `task rename` and `archive` now require a
+  synchronized shared checkout. After fetching the configured base branch they
+  refuse, including with `--dry-run`, unless the local shared branch equals the
+  fetched revision, and direct the agent to `workspace-mgr refresh`. Previously
+  only infrastructure task creation made this check. Commands that change an
+  existing task, such as `plan`, `publish` and storage commands, and
+  `archive --cancel` are unaffected.
+
 ### Security
 
 - Update rustls, rustls-webpki, webpki-roots, serde_json and url to releases
