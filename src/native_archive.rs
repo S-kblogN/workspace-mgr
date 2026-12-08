@@ -2,7 +2,11 @@
 //!
 //! Receipts and private journals remain compatible with the 0.6.1 adapter.
 //! Every mutation is authorized by the existing Git claims; S3 never supplies
-//! an implicit retry for a write whose response may have been lost.
+//! an implicit retry for a write whose response may have been lost. A copy
+//! that fails transiently is repeated only after the destination has been
+//! reconciled against the private journal, exactly as a later invocation
+//! would recover it; when the outcome of the failed write is unknown, only
+//! after a wait that outlasts the copy and a second reconciliation.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufReader, Write};
@@ -26,6 +30,29 @@ const MAX_PAGES: usize = 100_000;
 const COPY_LIMIT: u64 = 5 * (1 << 30);
 const COPY_PART_SIZE: u64 = 512 * (1 << 20);
 const READ_WORKERS: usize = 16;
+/// Repeats of one version's copy after transient failures, each preceded by a
+/// delay and a reconciliation of the destination with the journal.
+const COPY_RETRIES: usize = 5;
+/// Repeats of the read-only Git claim check when Git cannot answer.
+const CLAIM_READ_RETRIES: usize = 3;
+
+/// How long the provider may take to answer a server-side copy of `size`
+/// bytes: two minutes plus a second per MiB, within the whole-request limit.
+/// Giving up earlier would leave the outcome of a healthy copy unknown.
+fn copy_response_bound(size: u64) -> Duration {
+    Duration::from_secs((120 + size / (1 << 20)).min(1800))
+}
+
+/// How long to wait for a write whose answer never arrived before concluding
+/// that the provider did not apply it: as long as a copy of that size may take
+/// to answer, counted from the failure because the request may have been lost
+/// the moment it was sent.
+fn settle_delay(size: u64) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(1);
+    }
+    copy_response_bound(size)
+}
 const SOURCE_FIELDS: [&str; 9] = [
     "source_object",
     "destination_object",
@@ -68,9 +95,24 @@ trait Storage {
         args: &Value,
         body: Option<&[u8]>,
     ) -> std::result::Result<S3Response, S3Error>;
+    /// A call whose answer the provider can take up to `response` to begin,
+    /// such as a server-side copy of a known size.
+    fn call_within(
+        &self,
+        operation: &str,
+        args: &Value,
+        body: Option<&[u8]>,
+        _response: Duration,
+    ) -> std::result::Result<S3Response, S3Error> {
+        self.call(operation, args, body)
+    }
     fn bucket(&self) -> &str;
     fn prefix(&self) -> &str;
     fn b2(&self) -> bool;
+    /// How often one version's copy is repeated after a transient failure.
+    fn copy_retries(&self) -> usize {
+        COPY_RETRIES
+    }
     fn read_heads(&self, requests: &[Value]) -> Result<Vec<Value>> {
         requests
             .iter()
@@ -99,6 +141,15 @@ impl Storage for S3Client {
         body: Option<&[u8]>,
     ) -> std::result::Result<S3Response, S3Error> {
         self.call_s3(operation, args, body)
+    }
+    fn call_within(
+        &self,
+        operation: &str,
+        args: &Value,
+        body: Option<&[u8]>,
+        response: Duration,
+    ) -> std::result::Result<S3Response, S3Error> {
+        S3Client::call_within(self, operation, args, body, Some(response))
     }
     fn bucket(&self) -> &str {
         &self.bucket
@@ -838,9 +889,25 @@ fn verify_reservation(
             "archive copy reservation requires one identical Git fetch and push destination",
         ));
     }
-    if git(repo, &["ls-remote", "--refs", "--", remote, &reference])?
-        != format!("{oid}\t{reference}\n").as_bytes()
-    {
+    // Git answers this once for every copied version. Failing to reach the
+    // remote says nothing about the claim, so the read is repeated; an answer
+    // that differs from the claim is final.
+    let mut unanswered = 0;
+    let claim = loop {
+        match git(repo, &["ls-remote", "--refs", "--", remote, &reference]) {
+            Ok(claim) => break claim,
+            Err(Error::Command { .. }) if unanswered < CLAIM_READ_RETRIES => {
+                unanswered += 1;
+                thread::sleep(crate::native_s3::retry_delay(
+                    unanswered,
+                    Duration::from_secs(2),
+                    Duration::from_secs(30),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if claim != format!("{oid}\t{reference}\n").as_bytes() {
         return Err(message(
             "archive copy reservation Git claim was removed or replaced",
         ));
@@ -1130,6 +1197,9 @@ fn abort_upload(
     }
     Ok(())
 }
+/// Copies one payload version. Only the request that creates the destination
+/// version, a single copy or a multipart completion, can leave a write
+/// pending; a transient failure of any other step is reported as settled.
 fn copy_payload(
     store: &impl Storage,
     repo: &GitRepo,
@@ -1138,6 +1208,30 @@ fn copy_payload(
     journal: &mut Value,
     index: usize,
     state: &Path,
+) -> Result<()> {
+    let creating = std::cell::Cell::new(false);
+    copy_payload_steps(
+        store, repo, context, payload, journal, index, state, &creating,
+    )
+    .map_err(|error| {
+        if creating.get() {
+            error
+        } else {
+            error.settled()
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_payload_steps(
+    store: &impl Storage,
+    repo: &GitRepo,
+    context: &Value,
+    payload: &Value,
+    journal: &mut Value,
+    index: usize,
+    state: &Path,
+    creating: &std::cell::Cell<bool>,
 ) -> Result<()> {
     let row = journal["versions"][index].clone();
     let info = head_payload(
@@ -1180,7 +1274,11 @@ fn copy_payload(
         request["MetadataDirective"] = "REPLACE".into();
         request["TaggingDirective"] = "COPY".into();
         verify_reservation(repo, context, payload, Some(journal))?;
-        let response = store.call("copy_object", &request, None)?.value;
+        let bound = copy_response_bound(row["size"].as_u64().unwrap_or(COPY_LIMIT));
+        creating.set(true);
+        let response = store
+            .call_within("copy_object", &request, None, bound)?
+            .value;
         return record_destination(
             &mut journal["versions"][index],
             &response["VersionId"],
@@ -1230,6 +1328,7 @@ fn copy_payload(
             );
         }
         verify_reservation(repo, context, payload, Some(journal))?;
+        creating.set(true);
         let completed = store.call("complete_multipart_upload",&json!({"Bucket":store.bucket(),"Key":destination,"UploadId":upload,"MultipartUpload":{"Parts":parts}}),None)?.value;
         record_destination(
             &mut journal["versions"][index],
@@ -1240,11 +1339,29 @@ fn copy_payload(
     })();
     if let Err(error) = copying {
         let mut row = journal["versions"][index].clone();
-        abort_upload(store, &mut row, || {
+        match abort_upload(store, &mut row, || {
             verify_reservation(repo, context, payload, Some(journal))
-        })?;
-        journal["versions"][index] = row;
-        save_journal(state, journal)?;
+        }) {
+            Ok(()) => {
+                journal["versions"][index] = row;
+                save_journal(state, journal)?;
+            }
+            // The abort did not go through either. Its failure must not hide
+            // what the copy's own failure says about a pending completion,
+            // and the journaled upload is aborted by the next attempt.
+            Err(abort) if abort.is_transient() => {
+                return Err(match error {
+                    Error::Transient { detail, unanswered } => Error::Transient {
+                        detail: format!(
+                            "{detail}; aborting its multipart upload also failed: {abort}"
+                        ),
+                        unanswered,
+                    },
+                    other => other,
+                });
+            }
+            Err(abort) => return Err(abort),
+        }
         return Err(error);
     }
     Ok(())
@@ -1599,6 +1716,37 @@ fn cancel_copy(
     )
 }
 
+/// Reconciles the destination with the journal between copy attempts. The
+/// reads are many and the provider is already failing, so a transient failure
+/// here spends the same retry budget instead of ending the run. No copy is
+/// attempted until one reconciliation has succeeded.
+fn reconcile(
+    store: &impl Storage,
+    context: &Value,
+    journal: &mut Value,
+    state: &Path,
+    failures: &mut usize,
+) -> Result<()> {
+    loop {
+        match validate_destination(store, context, journal, true, false) {
+            Ok(_) => return save_journal(state, journal),
+            Err(error) if error.is_transient() && *failures < store.copy_retries() => {
+                *failures += 1;
+                eprintln!(
+                    "workspace-mgr: archive copy reconciliation failed ({error}); retry {failures} of {}",
+                    store.copy_retries()
+                );
+                thread::sleep(crate::native_s3::retry_delay(
+                    *failures,
+                    Duration::from_secs(2),
+                    Duration::from_secs(60),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(crate) fn execute(repo: &GitRepo, operation: &str, payload: &Value) -> Result<Value> {
     require_archive_protocol()?;
     let client = S3Client::from_repo(repo)?;
@@ -1786,46 +1934,116 @@ fn execute_with(
         .filter(|row| row["destination_version_id"].is_string())
         .map(|row| text(row, "destination_object").map(str::to_owned))
         .collect::<Result<BTreeSet<_>>>()?;
-    for index in 0..rows(&journal)?.len() {
+    let total = rows(&journal)?.len();
+    let mut progress = crate::progress::Progress::new(
+        format!("archive copy {}", text(&context, "destination")?),
+        total,
+    );
+    let mut index = 0;
+    let mut failures = 0;
+    let mut resent_unanswered = false;
+    while index < total {
+        let destination = text(&journal["versions"][index], "destination_object")?.to_owned();
         if journal["versions"][index]["destination_version_id"].is_string() {
+            // Also a version that reconciliation adopted after a lost response.
+            written.insert(destination);
+            failures = 0;
+            index += 1;
+            progress.tick(index);
             continue;
         }
-        let destination = text(&journal["versions"][index], "destination_object")?.to_owned();
         if store.b2() && written.contains(&destination) {
             thread::sleep(Duration::from_millis(1050));
         }
-        let mut row = journal["versions"][index].clone();
-        abort_upload(store, &mut row, || {
-            verify_reservation(repo, &context, payload, Some(&journal))
-        })?;
-        journal["versions"][index] = row;
-        journal["versions"][index]["started"] = true.into();
-        save_journal(state, &journal)?;
-        if journal["versions"][index]["delete_marker"] == true {
-            verify_reservation(repo, &context, payload, Some(&journal))?;
-            let response = store
-                .call(
-                    "delete_object",
-                    &json!({"Bucket":store.bucket(),"Key":key(store,&destination)}),
-                    None,
-                )?
-                .value;
-            if response["DeleteMarker"] != true {
-                return Err(message(
-                    "archive delete-marker copy did not return a delete marker",
-                ));
+        let copied = (|| -> Result<()> {
+            let mut row = journal["versions"][index].clone();
+            // Aborting an upload cannot create a version.
+            abort_upload(store, &mut row, || {
+                verify_reservation(repo, &context, payload, Some(&journal))
+            })
+            .map_err(Error::settled)?;
+            journal["versions"][index] = row;
+            journal["versions"][index]["started"] = true.into();
+            save_journal(state, &journal)?;
+            if journal["versions"][index]["delete_marker"] == true {
+                verify_reservation(repo, &context, payload, Some(&journal))?;
+                let response = store
+                    .call(
+                        "delete_object",
+                        &json!({"Bucket":store.bucket(),"Key":key(store,&destination)}),
+                        None,
+                    )?
+                    .value;
+                if response["DeleteMarker"] != true {
+                    return Err(message(
+                        "archive delete-marker copy did not return a delete marker",
+                    ));
+                }
+                record_destination(
+                    &mut journal["versions"][index],
+                    &response["VersionId"],
+                    &Value::Null,
+                    &Value::Null,
+                )?;
+            } else {
+                copy_payload(store, repo, &context, payload, &mut journal, index, state)?;
             }
-            record_destination(
-                &mut journal["versions"][index],
-                &response["VersionId"],
-                &Value::Null,
-                &Value::Null,
-            )?;
-        } else {
-            copy_payload(store, repo, &context, payload, &mut journal, index, state)?;
+            save_journal(state, &journal)
+        })();
+        match copied {
+            // A write repeated after an unanswered one may be the second to
+            // land. Look now, while the duplicate is the only fault, rather
+            // than after every remaining version has been copied.
+            Ok(()) if resent_unanswered => {
+                reconcile(store, &context, &mut journal, state, &mut failures)?;
+                resent_unanswered = false;
+            }
+            Ok(()) => (),
+            Err(error) if error.is_transient() && failures < store.copy_retries() => {
+                failures += 1;
+                let unanswered = error.is_unanswered();
+                eprintln!(
+                    "workspace-mgr: archive copy {destination}: version {} of {total} failed ({error}); reconciling before retry {failures} of {}",
+                    index + 1,
+                    store.copy_retries()
+                );
+                thread::sleep(crate::native_s3::retry_delay(
+                    failures,
+                    Duration::from_secs(2),
+                    Duration::from_secs(60),
+                ));
+                // Reconcile the destination with the journal as a later
+                // invocation would: a version this transaction wrote is
+                // adopted and anything else unknown is refused.
+                reconcile(store, &context, &mut journal, state, &mut failures)?;
+                let adopted = |journal: &Value| {
+                    journal["versions"][index]["destination_version_id"].is_string()
+                };
+                if unanswered && !adopted(&journal) {
+                    // A duplicate delete marker carries nothing that proves
+                    // who wrote it, so a marker whose outcome is unknown is
+                    // adopted when it is there and never written again here.
+                    if journal["versions"][index]["delete_marker"] == true {
+                        return Err(error);
+                    }
+                    // The provider may still be applying the write. Absence
+                    // now proves nothing, so wait as long as a copy this size
+                    // can take and look again before writing a second time.
+                    let size = journal["versions"][index]["size"]
+                        .as_u64()
+                        .unwrap_or(COPY_LIMIT);
+                    let wait = settle_delay(size);
+                    eprintln!(
+                        "workspace-mgr: archive copy {destination}: the failed write may still land; waiting {}s before looking again",
+                        wait.as_secs()
+                    );
+                    thread::sleep(wait);
+                    reconcile(store, &context, &mut journal, state, &mut failures)?;
+                    resent_unanswered = !adopted(&journal);
+                }
+            }
+            Err(error) => return Err(error),
         }
-        written.insert(destination);
-        save_journal(state, &journal)?;
     }
     if source_signature(&source_inventory(store, &context)?) != source_signature(rows(&journal)?) {
         return Err(message("archive source history changed before completion"));

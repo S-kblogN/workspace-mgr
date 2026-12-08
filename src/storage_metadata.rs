@@ -1438,6 +1438,13 @@ pub fn link_private_worktree_state(source: &GitRepo, checkout: &GitRepo) -> Resu
 }
 
 fn prefetch_error(oid: &str, source: Error) -> Error {
+    // Credentials and provider caps answer with a refusal, not with an
+    // overloaded or dropped connection; name only the cause the failure fits.
+    let hint = if source.is_transient() {
+        "the provider or the connection failed after bounded retries; this is usually temporary, so run the command again"
+    } else {
+        "check object-read credentials and provider download or read-transaction caps"
+    };
     let detail = match source {
         Error::Command { detail, .. } => detail
             .lines()
@@ -1448,7 +1455,7 @@ fn prefetch_error(oid: &str, source: Error) -> Error {
         other => other.to_string(),
     };
     Error::message(format!(
-        "managed-storage prefetch for repository revision {oid} failed; check object-read credentials and provider download or read-transaction caps. Provider detail: {detail}"
+        "managed-storage prefetch for repository revision {oid} failed; {hint}. Provider detail: {detail}"
     ))
 }
 
@@ -1609,6 +1616,22 @@ mod tests {
         .to_string();
         assert!(error.contains("download or read-transaction caps"));
         assert!(error.contains("S3 HeadObject returned 403 AccessDenied"));
+    }
+
+    #[test]
+    fn transient_prefetch_errors_do_not_blame_credentials_or_caps() {
+        let error = prefetch_error(
+            "deadbeef",
+            Error::Transient {
+                detail: "S3 HttpError (HTTP 503): S3 request was rejected".to_owned(),
+                unanswered: false,
+            },
+        )
+        .to_string();
+        assert!(!error.contains("credentials"));
+        assert!(!error.contains("caps"));
+        assert!(error.contains("usually temporary"));
+        assert!(error.contains("S3 HttpError (HTTP 503)"));
     }
 
     #[test]

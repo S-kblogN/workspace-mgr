@@ -5,6 +5,48 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.13] - 2026-12-08
+
+### Fixed
+
+- A stalled S3 request is ended much sooner than the 30-minute whole-request
+  limit. Request headers must be sent within 60 seconds. Response headers must
+  arrive within 2 minutes for a read, 5 minutes for a small write, and two
+  minutes plus one second per MiB for a server-side copy of a known size.
+- Archive and task-rename publication repeats a version copy that failed
+  transiently, up to five times per version with increasing delays, instead of
+  failing the whole publication on one dropped connection or HTTP 503 among
+  thousands of sequential copies. Before each repeat it reconciles the
+  destination with the private journal exactly as a later invocation would,
+  so a copy whose response was lost is adopted rather than written twice.
+  When the outcome of the failed write is unknown, it waits as long as a copy
+  of that size can take and reconciles a second time before repeating, and
+  checks the destination again right after the repeat. A delete marker whose
+  outcome is unknown is adopted when present and never written again in the
+  same invocation.
+- The Git claim read that precedes every archive write is repeated when Git
+  cannot reach the remote; an answer that differs from the claim stays final.
+- Buffered S3 reads (HEAD, GET and listings) repeat a transient failure up to
+  four times with backoff and jitter, and managed-storage downloads back off
+  between their repeats. This covers `refresh` prefetch and archive
+  eligibility checks over many tasks.
+- An unsuccessful S3 response whose body is not XML keeps its HTTP status
+  instead of being reported as an invalid XML response.
+
+### Changed
+
+- Errors from buffered S3 calls and from failed connections name the request:
+  operation, method, object path, version or upload identifiers and, when it
+  was repeated, how many times it was sent. They include the provider request
+  ID from the response headers when the body carries none.
+- A failed managed-storage prefetch suggests checking credentials and provider
+  caps only for a refusal. A transient provider or connection failure says so.
+- Long archive publication reports progress on stderr every 30 seconds, by
+  task and by copied version, and reports each copy retry. Operations that
+  finish sooner print nothing.
+- A connection that the local system refuses (permission denied) is reported
+  as `TransportRefused` and is not repeated.
+
 ## [0.8.12] - 2026-12-07
 
 ### Changed

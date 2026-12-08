@@ -16,6 +16,17 @@ struct State {
     fail: BTreeMap<String, usize>,
     lose: BTreeMap<String, usize>,
     reject: BTreeMap<String, String>,
+    /// In-invocation copy retries. Zero, the default here, leaves a failed
+    /// copy interrupted so a test can cancel it or resume it in a later call.
+    copy_retries: usize,
+    /// Every call of this operation fails before it is applied.
+    fail_always: Option<String>,
+    /// The nth call of the operation is answered 503 and not applied.
+    busy: BTreeMap<String, usize>,
+    /// The nth call of the operation gets no answer, and the provider applies
+    /// it only when the given number of later version listings has begun.
+    late: BTreeMap<String, (usize, usize)>,
+    landing: Option<(usize, String, Value)>,
     page: usize,
     conditional_error: Option<String>,
     rejected_header: Option<String>,
@@ -34,6 +45,8 @@ fn provider(code: &str) -> S3Error {
         message: "isolated fixture".to_owned(),
         header: None,
         details: Value::Null,
+        request: None,
+        undelivered: false,
     }
 }
 impl Memory {
@@ -288,7 +301,7 @@ impl Memory {
                     let state = self.state.borrow();
                     if let Some(code) = &state.conditional_error {
                         let mut error = provider(code);
-                        error.header = state.rejected_header.clone();
+                        error.header = state.rejected_header.as_deref().map(Box::from);
                         return Err(error);
                     }
                     if state.versions.iter().any(|row| {
@@ -423,7 +436,37 @@ impl Storage for Memory {
             let count = state.counts.entry(method.to_owned()).or_default();
             *count += 1;
         }
-        if self.state.borrow().fail.get(method) == Some(&self.count(method)) {
+        if method == "list_object_versions" {
+            let due = {
+                let mut state = self.state.borrow_mut();
+                match &mut state.landing {
+                    Some((listings, _, _)) if *listings > 1 => {
+                        *listings -= 1;
+                        None
+                    }
+                    Some(_) => state.landing.take(),
+                    None => None,
+                }
+            };
+            if let Some((_, operation, arguments)) = due {
+                self.response(&operation, &arguments, None)?;
+            }
+        }
+        if self.state.borrow().fail.get(method) == Some(&self.count(method))
+            || self.state.borrow().fail_always.as_deref() == Some(method)
+        {
+            return Err(provider("TransportError"));
+        }
+        if self.state.borrow().busy.get(method) == Some(&self.count(method)) {
+            let mut error = provider("ServiceUnavailable");
+            error.status = Some(503);
+            return Err(error);
+        }
+        let late = self.state.borrow().late.get(method).copied();
+        if let Some((call, listings)) = late
+            && call == self.count(method)
+        {
+            self.state.borrow_mut().landing = Some((listings, method.to_owned(), args.clone()));
             return Err(provider("TransportError"));
         }
         if let Some(code) = self.state.borrow().reject.get(method) {
@@ -460,6 +503,9 @@ impl Storage for Memory {
     }
     fn b2(&self) -> bool {
         self.b2
+    }
+    fn copy_retries(&self) -> usize {
+        self.state.borrow().copy_retries
     }
 }
 
@@ -2862,4 +2908,342 @@ fn registry_get_requires_exact_payload_version_and_complete_body_count() {
     ] {
         assert!(validate_registry_get(&invalid, &request, 3).is_err());
     }
+}
+
+fn retrying_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.store.state.borrow_mut().copy_retries = 5;
+    fixture
+}
+
+#[test]
+fn lost_copy_response_is_adopted_in_the_same_invocation_without_another_copy() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "one", b"first", false);
+    fixture.store.source("data", "two", b"second", false);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .lose
+        .insert("copy_object".to_owned(), 1);
+    let receipt = fixture.run("copy").unwrap();
+    assert_eq!(receipt["status"], "copied");
+    // The first copy landed although its response was lost; reconciliation
+    // adopted that version, so each source version was copied exactly once.
+    assert_eq!(fixture.store.count("copy_object"), 2);
+    let versions = receipt["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_ne!(
+        versions[0]["destination_version_id"],
+        versions[1]["destination_version_id"]
+    );
+    fixture.run("verify").unwrap();
+}
+
+fn positions(fixture: &Fixture, method: &str) -> Vec<usize> {
+    fixture
+        .store
+        .state
+        .borrow()
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.0 == method)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn destination_versions(fixture: &Fixture) -> usize {
+    fixture.store.versions("storage/2026/07/task/").len()
+}
+
+#[test]
+fn busy_copy_is_sent_again_after_one_reconciliation() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "source", b"payload", false);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .busy
+        .insert("copy_object".to_owned(), 1);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    let copies = positions(&fixture, "copy_object");
+    assert_eq!(copies.len(), 2);
+    // The provider refused before starting, so one look is enough.
+    let between = positions(&fixture, "list_object_versions")
+        .into_iter()
+        .filter(|list| copies[0] < *list && *list < copies[1])
+        .count();
+    assert_eq!(between, 1);
+    assert_eq!(destination_versions(&fixture), 1);
+    fixture.run("verify").unwrap();
+}
+
+#[test]
+fn unanswered_copy_is_sent_again_only_after_a_second_look_finds_it_absent() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "source", b"payload", false);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .fail
+        .insert("copy_object".to_owned(), 1);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    let copies = positions(&fixture, "copy_object");
+    assert_eq!(copies.len(), 2);
+    let between = positions(&fixture, "list_object_versions")
+        .into_iter()
+        .filter(|list| copies[0] < *list && *list < copies[1])
+        .count();
+    assert_eq!(between, 2);
+    assert_eq!(destination_versions(&fixture), 1);
+    fixture.run("verify").unwrap();
+}
+
+#[test]
+fn copy_that_lands_while_settling_is_adopted_and_not_sent_again() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "one", b"first", false);
+    fixture.store.source("data", "two", b"second", false);
+    fixture.reserve();
+    // Invisible to the first look after the failure, present at the second.
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .late
+        .insert("copy_object".to_owned(), (1, 2));
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(positions(&fixture, "copy_object").len(), 2);
+    assert_eq!(destination_versions(&fixture), 2);
+    fixture.run("verify").unwrap();
+}
+
+#[test]
+fn copy_that_lands_after_its_repeat_is_refused_before_any_further_version() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "one", b"first", false);
+    fixture.store.source("data", "two", b"second", false);
+    fixture.reserve();
+    // Still absent at both looks; it lands only once the repeat has been sent.
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .late
+        .insert("copy_object".to_owned(), (1, 3));
+    let error = fixture.run("copy").unwrap_err();
+    assert!(!error.is_transient(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("unrelated or ambiguous object history"),
+        "{error}"
+    );
+    // The unanswered copy and its repeat; the second source version was not
+    // touched, and the duplicate is there for cancellation to remove.
+    assert_eq!(positions(&fixture, "copy_object").len(), 2);
+    assert_eq!(destination_versions(&fixture), 2);
+    assert!(fixture.journal()["versions"][1]["destination_version_id"].is_null());
+    fixture.run("cancel").unwrap();
+    assert_eq!(destination_versions(&fixture), 0);
+}
+
+#[test]
+fn retry_budget_is_per_version() {
+    let mut fixture = Fixture::new();
+    fixture.store.state.borrow_mut().copy_retries = 1;
+    fixture.store.source("data", "one", b"first", false);
+    fixture.store.source("data", "two", b"second", false);
+    fixture.reserve();
+    {
+        let mut state = fixture.store.state.borrow_mut();
+        state.busy.insert("copy_object".to_owned(), 1);
+        state.fail.insert("copy_object".to_owned(), 3);
+    }
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(positions(&fixture, "copy_object").len(), 4);
+    assert_eq!(destination_versions(&fixture), 2);
+}
+
+#[test]
+fn lost_multipart_completion_is_adopted_in_the_same_invocation() {
+    let mut fixture = retrying_fixture();
+    fixture.store.add(
+        "storage/task/large",
+        "source",
+        b"large",
+        false,
+        Some(COPY_LIMIT + 1),
+        json!({"Metadata":{"original":"kept"},"ContentType":"application/test","TagSet":[]}),
+    );
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .lose
+        .insert("complete_multipart_upload".to_owned(), 1);
+    let receipt = fixture.run("copy").unwrap();
+    assert_eq!(receipt["status"], "copied");
+    assert_eq!(fixture.store.count("complete_multipart_upload"), 1);
+    assert_eq!(fixture.store.count("create_multipart_upload"), 1);
+    assert_eq!(destination_versions(&fixture), 1);
+    assert!(fixture.journal()["versions"][0]["multipart_upload_id"].is_null());
+    fixture.run("verify").unwrap();
+}
+
+#[test]
+fn failed_part_copy_restarts_the_multipart_copy_once() {
+    let mut fixture = retrying_fixture();
+    fixture.store.add(
+        "storage/task/large",
+        "source",
+        b"large",
+        false,
+        Some(COPY_LIMIT + 1),
+        json!({"Metadata":{},"TagSet":[]}),
+    );
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .fail
+        .insert("upload_part_copy".to_owned(), 1);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("create_multipart_upload"), 2);
+    assert_eq!(fixture.store.count("complete_multipart_upload"), 1);
+    assert_eq!(destination_versions(&fixture), 1);
+    fixture.run("verify").unwrap();
+}
+
+#[test]
+fn unanswered_delete_marker_is_never_written_twice_in_one_invocation() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "payload", b"payload", false);
+    fixture.store.source("data", "marker", b"", true);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .fail
+        .insert("delete_object".to_owned(), 1);
+    let error = fixture.run("copy").unwrap_err();
+    assert!(error.is_unanswered(), "{error}");
+    assert_eq!(fixture.store.count("delete_object"), 1);
+    // A later invocation, as before this retry existed, writes it.
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("delete_object"), 2);
+}
+
+#[test]
+fn lost_delete_marker_response_is_adopted_in_the_same_invocation() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "payload", b"payload", false);
+    fixture.store.source("data", "marker", b"", true);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .lose
+        .insert("delete_object".to_owned(), 1);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("delete_object"), 1);
+    fixture.run("verify").unwrap();
+}
+
+#[test]
+fn persistent_copy_failure_stops_after_bounded_retries_and_stays_resumable() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "source", b"payload", false);
+    fixture.reserve();
+    fixture.store.state.borrow_mut().fail_always = Some("copy_object".to_owned());
+    let error = fixture.run("copy").unwrap_err();
+    assert!(error.is_transient(), "{error}");
+    assert_eq!(fixture.store.count("copy_object"), 6);
+    let journal = fixture.journal();
+    assert_eq!(journal["status"], "copying");
+    assert_eq!(journal["versions"][0]["started"], true);
+    assert!(journal["versions"][0]["destination_version_id"].is_null());
+    fixture.store.state.borrow_mut().fail_always = None;
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("copy_object"), 7);
+}
+
+#[test]
+fn a_refusal_is_never_retried() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "source", b"payload", false);
+    fixture.reserve();
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .reject
+        .insert("copy_object".to_owned(), "AccessDenied".to_owned());
+    let error = fixture.run("copy").unwrap_err();
+    assert!(!error.is_transient(), "{error}");
+    assert_eq!(fixture.store.count("copy_object"), 1);
+}
+
+#[test]
+fn failed_abort_does_not_hide_a_pending_multipart_completion() {
+    let mut fixture = retrying_fixture();
+    fixture.store.add(
+        "storage/task/large",
+        "source",
+        b"large",
+        false,
+        Some(COPY_LIMIT + 1),
+        json!({"Metadata":{},"TagSet":[]}),
+    );
+    fixture.reserve();
+    {
+        // The completion gets no answer and lands while the copy settles; the
+        // abort that follows the failure is turned away by a busy provider.
+        let mut state = fixture.store.state.borrow_mut();
+        state
+            .late
+            .insert("complete_multipart_upload".to_owned(), (1, 2));
+        state.busy.insert("abort_multipart_upload".to_owned(), 1);
+    }
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    assert_eq!(fixture.store.count("create_multipart_upload"), 1);
+    assert_eq!(fixture.store.count("complete_multipart_upload"), 1);
+    assert_eq!(destination_versions(&fixture), 1);
+    fixture.run("verify").unwrap();
+}
+
+#[test]
+fn failed_read_before_a_copy_does_not_wait_for_a_pending_write() {
+    let mut fixture = retrying_fixture();
+    fixture.store.source("data", "source", b"payload", false);
+    fixture.reserve();
+    // The source HEAD that precedes the copy loses its connection.
+    let heads = fixture.store.count("head_object");
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .fail
+        .insert("head_object".to_owned(), heads + 1);
+    assert_eq!(fixture.run("copy").unwrap()["status"], "copied");
+    let copies = positions(&fixture, "copy_object");
+    assert_eq!(copies.len(), 1);
+    // One reconciliation between the failed attempt and the copy, not two.
+    let first_head = positions(&fixture, "head_object")[heads];
+    let between = positions(&fixture, "list_object_versions")
+        .into_iter()
+        .filter(|list| first_head < *list && *list < copies[0])
+        .count();
+    assert_eq!(between, 1);
 }

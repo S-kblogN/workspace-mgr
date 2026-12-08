@@ -2,7 +2,9 @@
 //! mutation: archive callers recover lost responses using their durable token
 //! and exact version journal before deciding whether another write is safe.
 //! The explicit exact-version delete helper alone can replay an idempotent
-//! request; it cannot create a delete marker or target a replacement version.
+//! mutation; it cannot create a delete marker or target a replacement version.
+//! Buffered GET and HEAD requests change nothing, so a transient failure of
+//! one is repeated a bounded number of times after an increasing delay.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -29,6 +31,38 @@ const MAX_LIST_PAGES: usize = 100_000;
 const XML_LIMIT: u64 = 64 * 1024 * 1024;
 const MEMORY_GET_LIMIT: u64 = 64 * 1024 * 1024;
 const INTERRUPTED_READ_RETRIES: usize = 2;
+/// Repeats of one buffered GET or HEAD after a transient failure.
+const TRANSIENT_READ_RETRIES: usize = 4;
+/// A request that makes no progress within these bounds is stalled. Without
+/// them only the 30-minute whole-request limit ends it. The wait for response
+/// headers depends on the request: a read answers at once, while a server-side
+/// copy or a multipart completion answers only after the provider has done the
+/// work, and giving up on one early leaves its outcome unknown.
+const SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const READ_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+const BUFFERED_BODY_TIMEOUT: Duration = Duration::from_secs(600);
+const WRITE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Delay before repeat `attempt` (1-based) of a transiently failed request:
+/// doubling from `base`, capped, with up to a quarter of deterministic-free
+/// jitter so parallel workers do not repeat in step.
+pub(crate) fn retry_delay(attempt: usize, base: Duration, cap: Duration) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(1);
+    }
+    // The standard library seeds each `RandomState` differently, which is
+    // enough to keep workers apart; the clock alone repeats on coarse timers.
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_usize(attempt);
+    jittered_delay(attempt, base, cap, hasher.finish())
+}
+
+fn jittered_delay(attempt: usize, base: Duration, cap: Duration, entropy: u64) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(16) as u32;
+    let delay = base.saturating_mul(1 << exponent).min(cap);
+    delay + delay.mul_f64((entropy % 1000) as f64 / 4000.0)
+}
 
 pub(crate) const CREDENTIALS_NAME: &str = ".workspace-mgr/local/credentials.toml";
 
@@ -147,8 +181,13 @@ pub(crate) struct S3Error {
     pub status: Option<u16>,
     pub code: String,
     pub message: String,
-    pub header: Option<String>,
+    pub header: Option<Box<str>>,
     pub details: Value,
+    /// The failed request, for the reader of the message: operation, object
+    /// key and how many times it was sent. Never part of error matching.
+    pub request: Option<Box<str>>,
+    /// The connection failed before the request could reach the provider.
+    pub undelivered: bool,
 }
 
 impl S3Error {
@@ -159,6 +198,8 @@ impl S3Error {
             message: message.into(),
             header: None,
             details: Value::Null,
+            request: None,
+            undelivered: false,
         }
     }
 
@@ -169,6 +210,8 @@ impl S3Error {
             message: message.into(),
             header: None,
             details: Value::Null,
+            request: None,
+            undelivered: false,
         }
     }
 
@@ -185,6 +228,22 @@ impl S3Error {
             || matches!(
                 self.code.as_str(),
                 "SlowDown" | "RequestTimeout" | "InternalError" | "ServiceUnavailable"
+            )
+    }
+
+    /// Whether a failed write may still take effect. It cannot when the
+    /// request never reached the provider, when the provider itself answered
+    /// with an S3 code saying it did not start, or when a rate limiter turned
+    /// the request away. Any other transient failure leaves the outcome
+    /// unknown: a lost connection, a response that never came, or a bare
+    /// gateway status, which a proxy also sends after forwarding the request.
+    pub fn outcome_unknown(&self) -> bool {
+        self.is_retryable()
+            && !self.undelivered
+            && self.status != Some(429)
+            && !matches!(
+                self.code.as_str(),
+                "SlowDown" | "RequestTimeout" | "ServiceUnavailable"
             )
     }
 
@@ -223,6 +282,9 @@ impl fmt::Display for S3Error {
         if let Some(request) = self.details["RequestId"].as_str() {
             write!(formatter, " (request {request})")?;
         }
+        if let Some(request) = &self.request {
+            write!(formatter, " [{request}]")?;
+        }
         Ok(())
     }
 }
@@ -231,7 +293,14 @@ impl std::error::Error for S3Error {}
 
 impl From<S3Error> for Error {
     fn from(value: S3Error) -> Self {
-        Self::message(value.to_string())
+        if value.is_retryable() {
+            Self::Transient {
+                detail: value.to_string(),
+                unanswered: value.outcome_unknown(),
+            }
+        } else {
+            Self::message(value.to_string())
+        }
     }
 }
 
@@ -262,6 +331,49 @@ struct RequestPlan {
     query: Vec<(String, String)>,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+    /// A caller's bound on the wait for response headers.
+    response: Option<Duration>,
+}
+
+impl RequestPlan {
+    /// How long to wait for response headers once the request is sent. `None`
+    /// leaves only the whole-request limit.
+    fn response_timeout(&self) -> Option<Duration> {
+        if self.response.is_some() {
+            return self.response;
+        }
+        if self.provider_works() {
+            None
+        } else if matches!(self.method, "GET" | "HEAD") {
+            Some(READ_RESPONSE_TIMEOUT)
+        } else {
+            Some(WRITE_RESPONSE_TIMEOUT)
+        }
+    }
+
+    /// The provider answers these only after copying or assembling data whose
+    /// size this plan does not know.
+    fn provider_works(&self) -> bool {
+        matches!(
+            self.operation.as_str(),
+            "copy_object" | "upload_part_copy" | "complete_multipart_upload"
+        )
+    }
+
+    /// Names the request in an error: the operation, the bucket-relative
+    /// target without credentials or signature, and how often it was sent.
+    fn describe(&self, sent: usize) -> String {
+        let mut text = format!("{} {} {}", self.operation, self.method, self.path);
+        for name in ["versionId", "uploadId", "partNumber", "prefix"] {
+            if let Some((_, value)) = self.query.iter().find(|(key, _)| key == name) {
+                text.push_str(&format!(" {name}={value}"));
+            }
+        }
+        if sent > 1 {
+            text.push_str(&format!("; sent {sent} times"));
+        }
+        text
+    }
 }
 
 type S3Result<T> = std::result::Result<T, S3Error>;
@@ -448,6 +560,7 @@ impl S3Client {
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_send_request(Some(SEND_REQUEST_TIMEOUT))
             .timeout_global(Some(Duration::from_secs(1800)));
         // A local mock or explicitly local storage endpoint must never send
         // its requests through a user's global HTTP proxy.
@@ -490,9 +603,48 @@ impl S3Client {
         args: &Value,
         body: Option<&[u8]>,
     ) -> S3Result<S3Response> {
-        let plan = self.plan(operation, args, body)?;
-        let response = self.run_buffered_request(&plan, &plan.body)?;
-        self.read_response(operation, response)
+        self.call_within(operation, args, body, None)
+    }
+
+    /// `call_s3` with the wait for response headers set by a caller that
+    /// knows how long the provider needs, such as a copy of a known size.
+    pub(crate) fn call_within(
+        &self,
+        operation: &str,
+        args: &Value,
+        body: Option<&[u8]>,
+        response: Option<Duration>,
+    ) -> S3Result<S3Response> {
+        let mut plan = self.plan(operation, args, body)?;
+        plan.response = response;
+        // A buffered GET or HEAD changes nothing, so it alone is repeated here
+        // after a transient failure, including one found while reading the
+        // response. Mutations are sent once: their callers decide from durable
+        // state whether another write is safe.
+        let repeatable = matches!(plan.method, "GET" | "HEAD");
+        let mut sent = 0;
+        loop {
+            sent += 1;
+            let result = self
+                .run_request(&plan, &plan.body, true)
+                .and_then(|response| self.read_response(operation, response));
+            match result {
+                Err(error)
+                    if repeatable && sent <= TRANSIENT_READ_RETRIES && error.is_retryable() =>
+                {
+                    std::thread::sleep(retry_delay(
+                        sent,
+                        Duration::from_millis(500),
+                        Duration::from_secs(8),
+                    ));
+                }
+                Err(mut error) => {
+                    error.request = Some(plan.describe(sent).into_boxed_str());
+                    return Err(error);
+                }
+                Ok(response) => return Ok(response),
+            }
+        }
     }
 
     /// Request provider checksums, retrying ordinary metadata only when the
@@ -847,6 +999,7 @@ impl S3Client {
             query: Vec::new(),
             headers: BTreeMap::new(),
             body: body.unwrap_or_default().to_vec(),
+            response: None,
         };
         let object_operation = !matches!(
             operation,
@@ -1093,13 +1246,39 @@ impl S3Client {
         plan: &RequestPlan,
         body: &[u8],
     ) -> S3Result<ureq::http::Response<ureq::Body>> {
+        self.run_request(plan, body, false)
+    }
+
+    /// `buffered` says the caller reads the whole response into memory, which
+    /// is bounded in size and therefore in time; a streamed body is not.
+    fn run_request(
+        &self,
+        plan: &RequestPlan,
+        body: &[u8],
+        buffered: bool,
+    ) -> S3Result<ureq::http::Response<ureq::Body>> {
+        use ureq::RequestExt;
         let mut retries = 0;
         loop {
             // Rebuild and sign each attempt. Only interrupted GET/HEAD I/O
             // before a response is available can be replayed; response-body
             // validation remains outside this loop, and writes are never retried.
             let request = self.request(plan, body, None)?;
-            match self.agent.run(request) {
+            let mut bounded = request
+                .with_agent(&self.agent)
+                .configure()
+                .timeout_recv_response(plan.response_timeout());
+            // A provider may send the headers of a copy or a completion at
+            // once and the result only when the work is done, so the body of
+            // those is bounded like their headers.
+            if buffered {
+                bounded = bounded.timeout_recv_body(if plan.provider_works() {
+                    plan.response
+                } else {
+                    Some(BUFFERED_BODY_TIMEOUT)
+                });
+            }
+            match bounded.build().run() {
                 Ok(response) => return Ok(response),
                 Err(error)
                     if matches!(plan.method, "GET" | "HEAD")
@@ -1108,7 +1287,29 @@ impl S3Client {
                 {
                     retries += 1;
                 }
-                Err(error) => return Err(S3Error::transport(error.to_string())),
+                Err(error) => {
+                    let mut failure = S3Error::transport(error.to_string());
+                    // These fail before any byte of the request is accepted.
+                    failure.undelivered = matches!(
+                        &error,
+                        ureq::Error::HostNotFound
+                            | ureq::Error::ConnectionFailed
+                            | ureq::Error::Timeout(
+                                ureq::Timeout::Resolve
+                                    | ureq::Timeout::Connect
+                                    | ureq::Timeout::SendRequest
+                            )
+                    );
+                    // The local system refusing the connection is a
+                    // configuration fault that repeating cannot change.
+                    if matches!(&error, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
+                    {
+                        failure.code = "TransportRefused".to_owned();
+                        failure.undelivered = true;
+                    }
+                    failure.request = Some(plan.describe(1).into_boxed_str());
+                    return Err(failure);
+                }
             }
         }
     }
@@ -1179,6 +1380,12 @@ impl S3Client {
             .get("x-amz-error-message")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let header_request = response
+            .headers()
+            .get("x-amz-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let mut metadata = response_metadata(response.headers())?;
         let bytes = response
             .body_mut()
@@ -1190,20 +1397,29 @@ impl S3Client {
             })
             .read_to_vec()
             .map_err(|error| S3Error::transport(format!("incomplete S3 response body: {error}")))?;
-        let xml = if operation != "get_object" && !bytes.is_empty() {
-            Some(parse_xml(&bytes)?)
-        } else if !response.status().is_success() && !bytes.is_empty() {
+        // A gateway can answer an overloaded or failed request with a body
+        // that is not S3 XML. Its HTTP status still says what happened, so an
+        // unsuccessful response is parsed leniently and keeps that status.
+        let xml = if !response.status().is_success() && !bytes.is_empty() {
             parse_xml(&bytes).ok()
+        } else if operation != "get_object" && !bytes.is_empty() {
+            Some(parse_xml(&bytes)?)
         } else {
             None
         };
         // CopyObject and multipart completion can carry <Error> with HTTP 200.
         if !response.status().is_success() || xml.as_ref().is_some_and(|node| node.name == "Error")
         {
-            let details = xml
+            let mut details = xml
                 .as_ref()
                 .map(XmlNode::object)
                 .unwrap_or_else(|| json!({}));
+            if !details["RequestId"].is_string()
+                && let Some(request) = header_request.as_deref()
+                && let Some(details) = details.as_object_mut()
+            {
+                details.insert("RequestId".to_owned(), request.into());
+            }
             let code = details["Code"]
                 .as_str()
                 .or(header_code.as_deref())
@@ -1224,13 +1440,15 @@ impl S3Client {
             let header = details["Header"]
                 .as_str()
                 .or_else(|| details["HeaderName"].as_str())
-                .map(str::to_owned);
+                .map(Box::from);
             return Err(S3Error {
                 status: Some(status),
                 code,
                 message,
                 header,
                 details,
+                request: None,
+                undelivered: false,
             });
         }
         if let Some(node) = xml {
@@ -1877,6 +2095,8 @@ fn validate_delete_result(value: &Value, versions: &[(String, String)]) -> S3Res
             ),
             header: None,
             details: json!({"Errors":failures,"Deleted":value["Deleted"]}),
+            request: None,
+            undelivered: false,
         });
     }
     Ok(())
@@ -3905,7 +4125,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn interrupted_read_connections_are_bounded_to_three_attempts() {
+    fn interrupted_read_connections_stay_bounded() {
         for (operation, streamed) in [
             ("head_object", false),
             ("get_object", false),
@@ -3927,16 +4147,23 @@ pub(crate) mod tests {
             };
             assert_eq!(error.code, "TransportError");
             assert!(error.message.contains("injected connection failure"));
-            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            // A streamed read replays an interrupted connection three times.
+            // A buffered read does so on each of its transient repeats.
+            let bound = (INTERRUPTED_READ_RETRIES + 1)
+                * if streamed {
+                    1
+                } else {
+                    TRANSIENT_READ_RETRIES + 1
+                };
+            assert_eq!(attempts.load(Ordering::SeqCst), bound);
             assert!(!destination.exists());
             assert!(worker.finish_requests().is_empty());
         }
     }
 
     #[test]
-    fn read_connections_do_not_retry_other_io_errors_or_timeouts() {
+    fn buffered_reads_repeat_failed_connections_a_bounded_number_of_times() {
         for failure in [
-            InjectedFailure::Io(std::io::ErrorKind::PermissionDenied),
             InjectedFailure::Io(std::io::ErrorKind::TimedOut),
             InjectedFailure::Io(std::io::ErrorKind::ConnectionReset),
             InjectedFailure::Timeout,
@@ -3951,9 +4178,211 @@ pub(crate) mod tests {
                 )
                 .unwrap_err();
             assert_eq!(error.code, "TransportError");
-            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(attempts.load(Ordering::SeqCst), TRANSIENT_READ_RETRIES + 1);
+            let text = error.to_string();
+            assert!(
+                text.contains("[get_object GET /fixture-bucket/root/a versionId=v1; sent 5 times]"),
+                "{text}"
+            );
             assert!(worker.finish_requests().is_empty());
         }
+    }
+
+    #[test]
+    fn a_connection_the_local_system_refuses_is_not_repeated() {
+        let (client, worker) = empty_fixture();
+        let (client, attempts) = inject_connector_failure(
+            client,
+            usize::MAX,
+            InjectedFailure::Io(std::io::ErrorKind::PermissionDenied),
+        );
+        let error = client
+            .call_s3(
+                "get_object",
+                &json!({"Key":"root/a","VersionId":"v1"}),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "TransportRefused");
+        assert!(!error.is_retryable());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(worker.finish_requests().is_empty());
+    }
+
+    #[test]
+    fn only_failures_before_delivery_or_busy_answers_have_a_known_outcome() {
+        // A connect timeout never delivers the request.
+        let (client, worker) = empty_fixture();
+        let (client, _) = inject_connector_failure(client, usize::MAX, InjectedFailure::Timeout);
+        let copy = json!({
+            "Bucket":"fixture-bucket","Key":"root/b",
+            "CopySource":{"Bucket":"fixture-bucket","Key":"root/a","VersionId":"v1"}
+        });
+        let error = client.call_s3("copy_object", &copy, None).unwrap_err();
+        assert!(error.is_retryable() && !error.outcome_unknown());
+        assert!(worker.finish_requests().is_empty());
+        // A gateway error or a broken connection may hide an applied write.
+        // A bare 503 is also what a proxy sends after forwarding the request;
+        // only the provider's own code says the write was not started.
+        for (status, body, unknown) in [
+            (429, "", false),
+            (503, "<Error><Code>ServiceUnavailable</Code></Error>", false),
+            (503, "<Error><Code>SlowDown</Code></Error>", false),
+            (503, "", true),
+            (503, "<html>upstream reset</html>", true),
+            (500, "<Error><Code>InternalError</Code></Error>", true),
+            (502, "", true),
+            (504, "", true),
+        ] {
+            let (client, worker) = routed_fixture(move |_| Reply {
+                status,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            });
+            let error = client.call_s3("copy_object", &copy, None).unwrap_err();
+            assert!(error.is_retryable(), "{status} {body}");
+            assert_eq!(error.outcome_unknown(), unknown, "{status} {body}");
+            assert_eq!(worker.finish_requests().len(), 1);
+        }
+        let mut lost = S3Error::transport("io: Peer disconnected");
+        assert!(lost.outcome_unknown());
+        lost.undelivered = true;
+        assert!(!lost.outcome_unknown());
+    }
+
+    #[test]
+    fn retry_delay_doubles_to_its_cap_with_bounded_jitter() {
+        let base = Duration::from_secs(2);
+        let cap = Duration::from_secs(60);
+        assert_eq!(jittered_delay(1, base, cap, 0), Duration::from_secs(2));
+        assert_eq!(jittered_delay(3, base, cap, 0), Duration::from_secs(8));
+        assert_eq!(jittered_delay(40, base, cap, 0), cap);
+        let most = jittered_delay(1, base, cap, 999);
+        assert!(Duration::from_secs(2) < most && most < Duration::from_millis(2500));
+        assert_ne!(
+            jittered_delay(1, base, cap, 1),
+            jittered_delay(1, base, cap, 2)
+        );
+    }
+
+    #[test]
+    fn response_wait_fits_the_request() {
+        let (client, _worker) = empty_fixture();
+        let wait = |operation: &str, args: Value| {
+            client
+                .plan(operation, &args, None)
+                .unwrap()
+                .response_timeout()
+        };
+        let object = json!({"Bucket":"fixture-bucket","Key":"root/a","VersionId":"v1"});
+        assert_eq!(
+            wait("head_object", object.clone()),
+            Some(READ_RESPONSE_TIMEOUT)
+        );
+        assert_eq!(wait("delete_object", object), Some(WRITE_RESPONSE_TIMEOUT));
+        // Only the whole-request limit bounds a copy of unknown size.
+        assert_eq!(
+            wait(
+                "copy_object",
+                json!({
+                    "Bucket":"fixture-bucket","Key":"root/b",
+                    "CopySource":{"Bucket":"fixture-bucket","Key":"root/a","VersionId":"v1"}
+                })
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mutations_are_sent_once_whatever_the_connection_failure() {
+        for failure in [
+            InjectedFailure::Io(std::io::ErrorKind::ConnectionReset),
+            InjectedFailure::Timeout,
+        ] {
+            let (client, worker) = empty_fixture();
+            let (client, attempts) = inject_connector_failure(client, usize::MAX, failure);
+            let error = client
+                .call_s3(
+                    "copy_object",
+                    &json!({
+                        "Bucket":"fixture-bucket","Key":"root/b",
+                        "CopySource":{"Bucket":"fixture-bucket","Key":"root/a","VersionId":"v1"}
+                    }),
+                    None,
+                )
+                .unwrap_err();
+            assert!(error.is_retryable());
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            let text = error.to_string();
+            assert!(
+                text.contains("[copy_object PUT /fixture-bucket/root/b]"),
+                "{text}"
+            );
+            assert!(worker.finish_requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rejected_read_is_repeated_until_the_provider_answers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let (client, worker) = routed_fixture(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+                // An overloaded gateway answers without S3 XML.
+                Reply {
+                    status: 503,
+                    headers: vec![("x-amz-request-id", "REQ-503".to_owned())],
+                    body: b"<html>Service Unavailable</html>".to_vec(),
+                }
+            } else {
+                Reply {
+                    status: 200,
+                    headers: vec![
+                        ("etag", "\"abc\"".to_owned()),
+                        ("x-amz-version-id", "v1".to_owned()),
+                    ],
+                    body: Vec::new(),
+                }
+            }
+        });
+        let response = client
+            .call_s3(
+                "head_object",
+                &json!({"Bucket":"fixture-bucket","Key":"root/a","VersionId":"v1"}),
+                None,
+            )
+            .unwrap();
+        assert_eq!(response.value["VersionId"], "v1");
+        assert_eq!(worker.finish_requests().len(), 3);
+    }
+
+    #[test]
+    fn an_exhausted_read_reports_status_request_and_target() {
+        let (client, worker) = routed_fixture(|_| Reply {
+            status: 503,
+            headers: vec![("x-amz-request-id", "REQ-503".to_owned())],
+            body: b"<html>Service Unavailable</html>".to_vec(),
+        });
+        let error = client
+            .call_s3(
+                "list_object_versions",
+                &json!({"Bucket":"fixture-bucket","Prefix":"root/task/"}),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.status, Some(503));
+        assert!(error.is_retryable());
+        let text = error.to_string();
+        assert!(text.starts_with("S3 HttpError (HTTP 503): "), "{text}");
+        assert!(text.contains("(request REQ-503)"), "{text}");
+        assert!(
+            text.contains("list_object_versions GET /fixture-bucket"),
+            "{text}"
+        );
+        assert!(text.contains("prefix=root/task/"), "{text}");
+        assert!(text.ends_with("; sent 5 times]"), "{text}");
+        assert!(Error::from(error).is_transient());
+        assert_eq!(worker.finish_requests().len(), TRANSIENT_READ_RETRIES + 1);
     }
 
     #[test]
