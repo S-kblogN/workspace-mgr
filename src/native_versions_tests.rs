@@ -2796,6 +2796,9 @@ fn publish_from_another_checkout(home: &std::path::Path, later: LaterPublication
         [
             "clone",
             "-q",
+            // The remote's HEAD may name another default branch.
+            "--branch",
+            "main",
             home.join("remote.git").to_str().unwrap(),
             other.root.to_str().unwrap(),
         ],

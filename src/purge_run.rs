@@ -985,6 +985,9 @@ pub(crate) mod tests {
         repo.run([
             "clone",
             "-q",
+            // The remote's HEAD may name another default branch.
+            "--branch",
+            "main",
             temp.path().join("remote.git").to_str().unwrap(),
             other.root.to_str().unwrap(),
         ])
