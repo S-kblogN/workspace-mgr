@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufReader, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use md5::Md5;
@@ -35,6 +36,30 @@ const READ_WORKERS: usize = 16;
 const COPY_RETRIES: usize = 5;
 /// Repeats of the read-only Git claim check when Git cannot answer.
 const CLAIM_READ_RETRIES: usize = 3;
+/// How long the remote's answer about a copy claim stands in for asking again
+/// while versions are being copied. A request sent right after the claim was
+/// read may itself run far longer than this, so the window adds no exposure the
+/// check did not already have, and it spares one Git round trip per version.
+const CLAIM_FRESHNESS: Duration = Duration::from_secs(10);
+/// The claim the remote last confirmed, and when.
+static CLAIM_SEEN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+fn claim_freshness() -> Duration {
+    if cfg!(test) {
+        Duration::ZERO
+    } else {
+        CLAIM_FRESHNESS
+    }
+}
+
+fn claim_is_recent(
+    seen: Option<&(String, Instant)>,
+    claim: &str,
+    now: Instant,
+    window: Duration,
+) -> bool {
+    seen.is_some_and(|(known, at)| known == claim && now.saturating_duration_since(*at) < window)
+}
 
 /// How long the provider may take to answer a server-side copy of `size`
 /// bytes: two minutes plus a second per MiB, within the whole-request limit.
@@ -797,6 +822,28 @@ fn verify_reservation(
     payload: &Value,
     journal: Option<&Value>,
 ) -> Result<()> {
+    verify_reservation_within(repo, context, payload, journal, Duration::ZERO)
+}
+
+/// The check made before each write of a copy in progress. Everything local is
+/// verified every time; the remote is asked again only when its last answer
+/// about this same claim is older than [`CLAIM_FRESHNESS`].
+fn verify_recent_reservation(
+    repo: &GitRepo,
+    context: &Value,
+    payload: &Value,
+    journal: Option<&Value>,
+) -> Result<()> {
+    verify_reservation_within(repo, context, payload, journal, claim_freshness())
+}
+
+fn verify_reservation_within(
+    repo: &GitRepo,
+    context: &Value,
+    payload: &Value,
+    journal: Option<&Value>,
+    window: Duration,
+) -> Result<()> {
     let proof = payload
         .get("reservation")
         .ok_or_else(|| message("archive copy requires a valid Git copy reservation"))?;
@@ -889,9 +936,21 @@ fn verify_reservation(
             "archive copy reservation requires one identical Git fetch and push destination",
         ));
     }
-    // Git answers this once for every copied version. Failing to reach the
-    // remote says nothing about the claim, so the read is repeated; an answer
-    // that differs from the claim is final.
+    let seen = format!("{root}\0{remote}\0{reference}\0{oid}\0{}", digest(&body));
+    if claim_is_recent(
+        CLAIM_SEEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref(),
+        &seen,
+        Instant::now(),
+        window,
+    ) {
+        return Ok(());
+    }
+    // Failing to reach the remote says nothing about the claim, so the read is
+    // repeated; an answer that differs from the claim is final.
+    let asked = Instant::now();
     let mut unanswered = 0;
     let claim = loop {
         match git(repo, &["ls-remote", "--refs", "--", remote, &reference]) {
@@ -907,6 +966,10 @@ fn verify_reservation(
             Err(error) => return Err(error),
         }
     };
+    let mut known = CLAIM_SEEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *known = None;
     if claim != format!("{oid}\t{reference}\n").as_bytes() {
         return Err(message(
             "archive copy reservation Git claim was removed or replaced",
@@ -917,6 +980,7 @@ fn verify_reservation(
             "archive copy reservation Git control body differs from its descriptor",
         ));
     }
+    *known = Some((seen, asked));
     Ok(())
 }
 
@@ -1273,7 +1337,7 @@ fn copy_payload_steps(
         request["CopySourceIfMatch"] = info["ETag"].clone();
         request["MetadataDirective"] = "REPLACE".into();
         request["TaggingDirective"] = "COPY".into();
-        verify_reservation(repo, context, payload, Some(journal))?;
+        verify_recent_reservation(repo, context, payload, Some(journal))?;
         let bound = copy_response_bound(row["size"].as_u64().unwrap_or(COPY_LIMIT));
         creating.set(true);
         let response = store
@@ -1302,7 +1366,7 @@ fn copy_payload_steps(
     let mut request = Value::Object(headers);
     request["Bucket"] = store.bucket().into();
     request["Key"] = destination.clone().into();
-    verify_reservation(repo, context, payload, Some(journal))?;
+    verify_recent_reservation(repo, context, payload, Some(journal))?;
     let created = store.call("create_multipart_upload", &request, None)?.value;
     let upload = text(&created, "UploadId")?.to_owned();
     journal["versions"][index]["multipart_upload_id"] = upload.clone().into();
@@ -1320,14 +1384,14 @@ fn copy_payload_steps(
         let mut parts = Vec::new();
         for (index, start) in (0..size).step_by(part_size as usize).enumerate() {
             let last = (start + part_size).min(size) - 1;
-            verify_reservation(repo, context, payload, Some(journal))?;
+            verify_recent_reservation(repo, context, payload, Some(journal))?;
             let response = store.call("upload_part_copy",&json!({"Bucket":store.bucket(),"Key":destination,"UploadId":upload,
                 "PartNumber":index+1,"CopySource":source,"CopySourceIfMatch":info["ETag"],"CopySourceRange":format!("bytes={start}-{last}")}),None)?.value;
             parts.push(
                 json!({"PartNumber":index+1,"ETag":text(&response["CopyPartResult"],"ETag")?}),
             );
         }
-        verify_reservation(repo, context, payload, Some(journal))?;
+        verify_recent_reservation(repo, context, payload, Some(journal))?;
         creating.set(true);
         let completed = store.call("complete_multipart_upload",&json!({"Bucket":store.bucket(),"Key":destination,"UploadId":upload,"MultipartUpload":{"Parts":parts}}),None)?.value;
         record_destination(
@@ -1340,7 +1404,7 @@ fn copy_payload_steps(
     if let Err(error) = copying {
         let mut row = journal["versions"][index].clone();
         match abort_upload(store, &mut row, || {
-            verify_reservation(repo, context, payload, Some(journal))
+            verify_recent_reservation(repo, context, payload, Some(journal))
         }) {
             Ok(()) => {
                 journal["versions"][index] = row;
@@ -1959,14 +2023,14 @@ fn execute_with(
             let mut row = journal["versions"][index].clone();
             // Aborting an upload cannot create a version.
             abort_upload(store, &mut row, || {
-                verify_reservation(repo, &context, payload, Some(&journal))
+                verify_recent_reservation(repo, &context, payload, Some(&journal))
             })
             .map_err(Error::settled)?;
             journal["versions"][index] = row;
             journal["versions"][index]["started"] = true.into();
             save_journal(state, &journal)?;
             if journal["versions"][index]["delete_marker"] == true {
-                verify_reservation(repo, &context, payload, Some(&journal))?;
+                verify_recent_reservation(repo, &context, payload, Some(&journal))?;
                 let response = store
                     .call(
                         "delete_object",

@@ -3247,3 +3247,29 @@ fn failed_read_before_a_copy_does_not_wait_for_a_pending_write() {
         .count();
     assert_eq!(between, 1);
 }
+
+#[test]
+fn a_claim_answer_stands_only_for_the_same_claim_and_a_short_time() {
+    let at = Instant::now();
+    let seen = ("claim".to_owned(), at);
+    let window = Duration::from_secs(10);
+    assert!(claim_is_recent(Some(&seen), "claim", at, window));
+    assert!(claim_is_recent(
+        Some(&seen),
+        "claim",
+        at + Duration::from_secs(9),
+        window
+    ));
+    assert!(!claim_is_recent(
+        Some(&seen),
+        "claim",
+        at + Duration::from_secs(10),
+        window
+    ));
+    assert!(!claim_is_recent(Some(&seen), "another", at, window));
+    assert!(!claim_is_recent(None, "claim", at, window));
+    // No window means every check asks the remote, as the first and the last
+    // check of a copy always do.
+    assert!(!claim_is_recent(Some(&seen), "claim", at, Duration::ZERO));
+    assert_eq!(claim_freshness(), Duration::ZERO);
+}

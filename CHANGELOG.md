@@ -35,6 +35,12 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ### Changed
 
+- While versions are being copied, an archive write reuses the remote's answer
+  about its Git copy claim for up to 10 seconds instead of asking Git before
+  every version. The first and the final check of a copy always ask the
+  remote, and every local check still runs before each write. One Git round
+  trip per version made up most of the time of a copy of thousands of small
+  versions.
 - Errors from buffered S3 calls and from failed connections name the request:
   operation, method, object path, version or upload identifiers and, when it
   was repeated, how many times it was sent. They include the provider request
