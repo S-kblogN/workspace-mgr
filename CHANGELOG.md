@@ -26,6 +26,12 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   same invocation.
 - A Git claim read made for an archive write is repeated when Git cannot reach
   the remote; an answer that differs from the claim stays final.
+- Archive registry publication repeats the write of a registry receipt, up
+  to four times with increasing delays, when the provider is known not to
+  have applied it: it answered as busy, or the connection broke while the
+  request was still being sent. A broken pipe is now recognised as such a
+  failure. A write whose outcome is unknown is still left to the next
+  publication, which first reads what is there.
 - Buffered S3 reads (HEAD, GET and listings) repeat a transient failure up to
   four times with backoff and jitter, and managed-storage downloads back off
   between their repeats. This covers `refresh` prefetch and archive

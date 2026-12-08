@@ -1307,6 +1307,13 @@ impl S3Client {
                                     | ureq::Timeout::SendRequest
                             )
                     );
+                    // A broken pipe is the failure of a write, and only the
+                    // request is ever written: the provider cannot have been
+                    // given all of it, so it has not applied it.
+                    if matches!(&error, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::BrokenPipe)
+                    {
+                        failure.undelivered = true;
+                    }
                     // The local system refusing the connection is a
                     // configuration fault that repeating cannot change.
                     if matches!(&error, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
@@ -4250,6 +4257,20 @@ pub(crate) mod tests {
             assert!(error.is_retryable(), "{status} {body}");
             assert_eq!(error.outcome_unknown(), unknown, "{status} {body}");
             assert_eq!(worker.finish_requests().len(), 1);
+        }
+        // A broken pipe is a failed write of the request itself; a reset can
+        // also come while the answer to a delivered request is awaited.
+        for (kind, unknown) in [
+            (std::io::ErrorKind::BrokenPipe, false),
+            (std::io::ErrorKind::ConnectionReset, true),
+        ] {
+            let (client, worker) = empty_fixture();
+            let (client, _) =
+                inject_connector_failure(client, usize::MAX, InjectedFailure::Io(kind));
+            let error = client.call_s3("copy_object", &copy, None).unwrap_err();
+            assert!(error.is_retryable(), "{kind:?}");
+            assert_eq!(error.outcome_unknown(), unknown, "{kind:?}");
+            assert!(worker.finish_requests().is_empty());
         }
         let mut lost = S3Error::transport("io: Peer disconnected");
         assert!(lost.outcome_unknown());

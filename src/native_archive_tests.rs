@@ -3825,3 +3825,48 @@ fn a_version_too_large_to_share_a_batch_is_copied_alone() {
     assert_eq!(copy_batch_rows(&journal, 0, 16).unwrap(), [0, 1]);
     assert!(copy_batch_rows(&journal, 2, 16).unwrap().is_empty());
 }
+
+fn copied_receipt(fixture: &mut Fixture) -> (Value, Value) {
+    fixture.store.source("data", "source", b"payload", false);
+    fixture.reserve();
+    let receipt = fixture.run("copy").unwrap();
+    let proof = fixture.claim_registry(&receipt);
+    (receipt, proof)
+}
+
+#[test]
+fn a_registry_write_the_provider_did_not_apply_is_repeated() {
+    let mut fixture = Fixture::new();
+    let (receipt, proof) = copied_receipt(&mut fixture);
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .busy
+        .insert("put_object".to_owned(), 1);
+    assert_eq!(
+        fixture.registry("publish", &receipt, &proof).unwrap()["status"],
+        "published"
+    );
+    assert_eq!(fixture.store.count("put_object"), 2);
+}
+
+#[test]
+fn a_registry_write_with_an_unknown_outcome_is_not_repeated() {
+    let mut fixture = Fixture::new();
+    let (receipt, proof) = copied_receipt(&mut fixture);
+    fixture
+        .store
+        .state
+        .borrow_mut()
+        .fail
+        .insert("put_object".to_owned(), 1);
+    assert!(fixture.registry("publish", &receipt, &proof).is_err());
+    assert_eq!(fixture.store.count("put_object"), 1);
+    // A later publication finds nothing there and writes it once.
+    assert_eq!(
+        fixture.registry("publish", &receipt, &proof).unwrap()["status"],
+        "published"
+    );
+    assert_eq!(fixture.store.count("put_object"), 2);
+}

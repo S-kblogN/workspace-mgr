@@ -36,6 +36,8 @@ const READ_WORKERS: usize = 16;
 const COPY_RETRIES: usize = 5;
 /// Repeats of the read-only Git claim check when Git cannot answer.
 const CLAIM_READ_RETRIES: usize = 3;
+/// Repeats of a registry receipt write the provider did not apply.
+const REGISTRY_WRITE_RETRIES: usize = 4;
 /// Versions of different objects whose copy requests are in flight at once.
 const COPY_WORKERS: usize = 16;
 /// The largest version copied together with others. A larger one is copied
@@ -2845,6 +2847,38 @@ fn registry_matches(store: &impl Storage, receipt: &Value) -> Result<bool> {
     }
     Ok(true)
 }
+/// Writes the registry receipt, repeating a write the provider is known not
+/// to have applied: one it never fully received, or one it answered as busy.
+/// A write whose outcome is unknown is not repeated here.
+fn put_registry(
+    store: &impl Storage,
+    request: &Value,
+    body: &[u8],
+) -> std::result::Result<(), S3Error> {
+    let mut failures = 0;
+    loop {
+        match store.call("put_object", request, Some(body)) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if error.is_retryable()
+                    && !error.outcome_unknown()
+                    && failures < REGISTRY_WRITE_RETRIES =>
+            {
+                failures += 1;
+                eprintln!(
+                    "workspace-mgr: archive registry write was not applied ({error}); retry {failures} of {REGISTRY_WRITE_RETRIES}"
+                );
+                thread::sleep(crate::native_s3::retry_delay(
+                    failures,
+                    Duration::from_secs(2),
+                    Duration::from_secs(60),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn registry_publish(
     store: &impl Storage,
     repo: &GitRepo,
@@ -2863,7 +2897,7 @@ fn registry_publish(
     let mut request = json!({"Bucket":store.bucket(),"Key":object,"ContentType":"application/json",
         "ContentMD5":base64::engine::general_purpose::STANDARD.encode(Md5::digest(&body)),"IfNoneMatch":"*"});
     authorize_publish(store, repo, receipt, proof)?;
-    let first = store.call("put_object", &request, Some(&body));
+    let first = put_registry(store, &request, &body);
     if let Err(error) = first {
         if registry_matches(store, receipt)? {
             authorize_publish(store, repo, receipt, proof)?;
@@ -2885,7 +2919,7 @@ fn registry_publish(
                 // It replaces unsupported provider CAS, never receipt identity.
                 authorize_publish(store, repo, receipt, proof)?;
                 object_mut(&mut request)?.remove("IfNoneMatch");
-                if let Err(error) = store.call("put_object", &request, Some(&body)) {
+                if let Err(error) = put_registry(store, &request, &body) {
                     if registry_matches(store, receipt)? {
                         authorize_publish(store, repo, receipt, proof)?;
                         return Ok(json!({"status":"unchanged","registry_key":object}));
