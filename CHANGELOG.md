@@ -49,6 +49,11 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   bindings that protect archive destinations; the final error is Git's own
   message. Groups that run together no longer fetch those bindings at the same
   time, which Git fails when two fetches lock the same local ref.
+- A fetch or ref listing of cleanup that has not finished after 60 seconds is
+  stopped and counts as a failed attempt, so a connection to the Git remote
+  that hangs no longer holds every waiting group for minutes; the final error
+  says that `git fetch` or `git ls-remote` was stopped, and a line on stderr
+  says that cleanup is waiting once a question is unanswered for 10 seconds.
 - The error for a receipt that is not published on the shared branch includes
   Git's answer instead of only "requires ... its exact published Git receipt".
 - The cleanup report's `deleted` lists only versions the provider deleted in

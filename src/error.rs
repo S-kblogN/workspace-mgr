@@ -52,6 +52,15 @@ pub enum Error {
         status: String,
         detail: String,
     },
+
+    /// A child that had not finished when its time limit ran out and was
+    /// stopped. Whatever it had written answers nothing.
+    #[error("{command} was stopped after {seconds} s without finishing: {detail}")]
+    Stopped {
+        command: String,
+        seconds: u64,
+        detail: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -83,7 +92,7 @@ impl Error {
     /// as Git reported it.
     pub fn remote_unreachable(self) -> Self {
         match self {
-            Self::Command { .. } => Self::Transient {
+            Self::Command { .. } | Self::Stopped { .. } => Self::Transient {
                 detail: self.to_string(),
                 unanswered: false,
             },

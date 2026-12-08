@@ -823,18 +823,16 @@ fn bound_destination_receipts(
         crate::hex::encode_lower(Sha256::digest(fetch.stdout.as_bytes()))
     );
     let refspec = format!("+refs/tags/workspace-mgr/archive-registry/*:{namespace}/*");
-    let fetch_claims = || {
-        repo.run([
-            "fetch",
-            "--quiet",
-            "--prune",
-            "--no-tags",
-            "--no-write-fetch-head",
-            remote,
-            &refspec,
-        ])
-        .map(drop)
-    };
+    let claims = [
+        "fetch",
+        "--quiet",
+        "--prune",
+        "--no-tags",
+        "--no-write-fetch-head",
+        remote,
+        &refspec,
+    ];
+    let fetch_claims = || repo.run(claims).map(drop);
     let list_claims = || {
         repo.run([
             "for-each-ref",
@@ -846,7 +844,14 @@ fn bound_destination_receipts(
     // write the same local refs, and Git fails a fetch that finds a ref
     // locked by another instead of waiting for it.
     let listing = match run {
-        Some(run) => run.protection_refs(fetch_claims, list_claims)?,
+        // A cleanup run stops a fetch that hangs and repeats it.
+        Some(run) => run.protection_refs(
+            || {
+                repo.run_within(crate::purge_run::network_limit(), claims)
+                    .map(drop)
+            },
+            list_claims,
+        )?,
         None => {
             fetch_claims()?;
             list_claims()?

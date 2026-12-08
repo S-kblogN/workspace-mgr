@@ -1612,7 +1612,10 @@ and before the prefix is reported clean, it lists the destination again and
 requires every row to equal the verified ones, reads the registry again, has
 the Git remote confirm the binding and the shared branch, and finally lists
 the source prefix. A fetch or ref listing that cannot reach the Git remote is
-repeated up to three times with backoff. When the Git binding of a published
+repeated up to three times with backoff. One that has not finished after 60
+seconds is stopped and counts as such a failure; once an answer takes more
+than 10 seconds, a line on stderr says that cleanup is waiting for the Git
+remote. When the Git binding of a published
 archive is missing on the remote, cleanup of that prefix is refused; the
 binding is never recreated in order to delete.
 

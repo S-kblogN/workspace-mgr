@@ -1558,7 +1558,10 @@ pub(crate) fn verify_retained_destination_binding(
     let expected = crate::archive_git_control::object_ids(&repo.root, &body, false)?;
     let reference = crate::archive_registry::binding_ref(receipt)?;
     let observed = repo
-        .run(["ls-remote", "--refs", "--", remote, &reference])
+        .run_within(
+            crate::purge_run::network_limit(),
+            ["ls-remote", "--refs", "--", remote, &reference],
+        )
         .map_err(Error::remote_unreachable)?;
     if observed.stdout != format!("{}\t{reference}\n", expected.commit)
         && observed.stdout != format!("{}\t{reference}\n", expected.legacy_blob)

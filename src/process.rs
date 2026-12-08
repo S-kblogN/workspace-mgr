@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -216,6 +218,127 @@ where
         return Err(failure(program, code, stderr.trim()));
     }
     Ok(StreamOutput { code, stderr })
+}
+
+/// How long a stopped or finished child's output is still waited for.
+const OUTPUT_GRACE: Duration = Duration::from_millis(200);
+
+/// Reads a pipe to its end on a thread of its own. The thread outlives the
+/// caller when another process still holds the pipe's other end.
+fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        let _ = send.send(buffer);
+    });
+    receive
+}
+
+/// Runs a command that must exit with success within `limit`. `name` is what
+/// the failure calls it.
+///
+/// A child still running when the limit ends is killed and reaped, and the
+/// call fails with [`Error::Stopped`]. Both outputs are read on detached
+/// threads, so neither pipe can fill up, and a process the child started that
+/// survives it and keeps a pipe open (Git's `ssh`) cannot hold this call: the
+/// outputs are waited for only briefly once the child is gone.
+pub fn run_within<I, S>(
+    program: &str,
+    args: I,
+    cwd: &Path,
+    limit: Duration,
+    name: &str,
+) -> Result<CommandOutput>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_owned())
+        .collect();
+    let mut child = Command::new(program)
+        .args(&args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound => Error::MissingCommand(program.to_owned()),
+            _ => Error::Io {
+                path: cwd.to_path_buf(),
+                source,
+            },
+        })?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::message("child output was not available"));
+    };
+    let (stdout, stderr) = (drain(stdout), drain(stderr));
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
+            Ok(None) => break None,
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Io {
+                    path: cwd.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    };
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    let stopped = |stderr: Option<Vec<u8>>| Error::Stopped {
+        command: name.to_owned(),
+        seconds: limit.as_secs(),
+        detail: diagnostic(
+            &stderr.map(text).unwrap_or_default(),
+            "no diagnostic output",
+        ),
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(stopped(stderr.recv_timeout(OUTPUT_GRACE).ok()));
+    };
+    // The child is gone. Output that does not end now is held open by a
+    // process it left behind, and is no complete answer.
+    let wait = limit.saturating_sub(started.elapsed()).max(OUTPUT_GRACE);
+    let (Ok(stdout), Ok(stderr)) = (stdout.recv_timeout(wait), stderr.recv_timeout(wait)) else {
+        return Err(stopped(None));
+    };
+    let stderr = text(stderr);
+    let Some(code) = status.code() else {
+        return Err(Error::Terminated {
+            command: name.to_owned(),
+            status: status.to_string(),
+            detail: diagnostic(&stderr, "no diagnostic output"),
+        });
+    };
+    let stdout = text(stdout);
+    if code != 0 {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(failure(program, code, detail));
+    }
+    Ok(CommandOutput {
+        code,
+        stdout,
+        stderr,
+    })
 }
 
 fn diagnostic(stderr: &str, fallback: &str) -> String {

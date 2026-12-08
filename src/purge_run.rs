@@ -8,6 +8,7 @@
 //! need it. Everything is behind a `Mutex`: groups may run on several threads.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -27,6 +28,38 @@ pub(crate) const BINDING_NAMESPACE: &str = "refs/tags/workspace-mgr/archive-regi
 /// Repeats of a Git network call (fetch, ls-remote) that Git could not
 /// complete. Failing to reach the remote says nothing about its refs.
 const GIT_NETWORK_RETRIES: usize = 3;
+/// How long one Git network call may take before it is stopped. A fetch or
+/// ref listing of a cleanup run takes a few seconds; a connection that hangs
+/// otherwise returns only when the operating system gives up on it, minutes
+/// later, while every group that needs the same answer waits.
+const GIT_NETWORK_LIMIT: Duration = Duration::from_secs(60);
+/// How long a question to the remote may go unanswered before the run says
+/// that it is waiting.
+const GIT_NETWORK_NOTICE: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+thread_local! {
+    /// (limit, notice) for the network calls this thread makes.
+    static TEST_NETWORK_TIMES: std::cell::Cell<(Duration, Duration)> =
+        const { std::cell::Cell::new((GIT_NETWORK_LIMIT, GIT_NETWORK_NOTICE)) };
+}
+
+/// The time limit of one Git network call of a cleanup run.
+pub(crate) fn network_limit() -> Duration {
+    if cfg!(test) {
+        #[cfg(test)]
+        return TEST_NETWORK_TIMES.get().0;
+    }
+    GIT_NETWORK_LIMIT
+}
+
+fn network_notice() -> Duration {
+    if cfg!(test) {
+        #[cfg(test)]
+        return TEST_NETWORK_TIMES.get().1;
+    }
+    GIT_NETWORK_NOTICE
+}
 
 /// The shared branch and every registry binding, by exact ref name.
 pub(crate) type RemoteRefs = BTreeMap<String, String>;
@@ -56,6 +89,7 @@ pub(crate) struct PurgeRun {
     protection: Mutex<()>,
     listings: AtomicUsize,
     fetches: AtomicUsize,
+    notices: AtomicUsize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -88,6 +122,7 @@ impl PurgeRun {
             protection: Mutex::new(()),
             listings: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
+            notices: AtomicUsize::new(0),
         })
     }
 
@@ -138,23 +173,48 @@ impl PurgeRun {
         Ok(())
     }
 
-    fn network<T>(&self, mut call: impl FnMut() -> Result<T>) -> Result<T> {
-        let mut failed = 0;
-        loop {
-            match call() {
-                Err(Error::Command { .. }) if failed < GIT_NETWORK_RETRIES => {
-                    failed += 1;
-                    thread::sleep(crate::native_s3::retry_delay(
-                        failed,
-                        Duration::from_secs(1),
-                        Duration::from_secs(8),
-                    ));
+    /// One question to the remote, `question` being what the run is waiting
+    /// for. A call that Git could not complete, or that was stopped at its
+    /// time limit, is repeated. The question is asked under a lock of the
+    /// run, so the groups that wait for the lock wait for this answer too:
+    /// one line, once per question, says so when it takes long.
+    fn network<T>(&self, question: &str, mut call: impl FnMut() -> Result<T>) -> Result<T> {
+        let notice = network_notice();
+        let limit = network_limit();
+        thread::scope(|scope| {
+            let (answered, waiting) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                if waiting.recv_timeout(notice) == Err(RecvTimeoutError::Timeout) {
+                    self.notices.fetch_add(1, Ordering::SeqCst);
+                    eprintln!(
+                        "workspace-mgr: S3 cleanup: still waiting for Git remote {:?} to answer {question} after {} s; an attempt is stopped after {} s and repeated up to {GIT_NETWORK_RETRIES} times",
+                        self.remote,
+                        notice.as_secs(),
+                        limit.as_secs(),
+                    );
                 }
-                // The last failure is returned in Git's words, and as what it
-                // is: a remote that could not be reached, not a refusal.
-                other => return other.map_err(Error::remote_unreachable),
+            });
+            // Dropped when the question is settled, which ends the wait above.
+            let _answered = answered;
+            let mut failed = 0;
+            loop {
+                match call() {
+                    Err(Error::Command { .. } | Error::Stopped { .. })
+                        if failed < GIT_NETWORK_RETRIES =>
+                    {
+                        failed += 1;
+                        thread::sleep(crate::native_s3::retry_delay(
+                            failed,
+                            Duration::from_secs(1),
+                            Duration::from_secs(8),
+                        ));
+                    }
+                    // The last failure is returned in Git's words, and as what
+                    // it is: a remote that could not be reached, not a refusal.
+                    other => return other.map_err(Error::remote_unreachable),
+                }
             }
-        }
+        })
     }
 
     /// Fetches the registry claims into their local namespace and lists
@@ -162,14 +222,14 @@ impl PurgeRun {
     /// listing; only two fetches that write the same local refs never run
     /// together, because Git fails the one that finds a ref locked. A fetch
     /// that cannot reach the remote is repeated like every other network
-    /// call of the run.
+    /// call of the run, so `fetch` must not outlast [`network_limit`].
     pub(crate) fn protection_refs<T>(
         &self,
         fetch: impl FnMut() -> Result<()>,
         list: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let _one_at_a_time = lock(&self.protection);
-        self.network(fetch)?;
+        self.network("a fetch of the archive registry bindings", fetch)?;
         list()
     }
 
@@ -192,15 +252,18 @@ impl PurgeRun {
         let branch = self.branch_ref();
         let bindings = format!("{BINDING_NAMESPACE}*");
         self.listings.fetch_add(1, Ordering::SeqCst);
-        let listing = self.network(|| {
-            repo.run([
-                "ls-remote",
-                "--refs",
-                "--",
-                &self.remote,
-                &branch,
-                &bindings,
-            ])
+        let listing = self.network("a listing of its refs", || {
+            repo.run_within(
+                network_limit(),
+                [
+                    "ls-remote",
+                    "--refs",
+                    "--",
+                    &self.remote,
+                    &branch,
+                    &bindings,
+                ],
+            )
         })?;
         let mut refs = RemoteRefs::new();
         for line in listing.stdout.lines() {
@@ -276,9 +339,15 @@ impl PurgeRun {
         }
         self.validate_remote(repo)?;
         self.fetches.fetch_add(1, Ordering::SeqCst);
-        let fetched = self.network(|| repo.fetch_branch(&self.remote, &self.branch))?;
+        let fetched = self.fetch_base(repo)?;
         *base = Some(fetched.clone());
         Ok(fetched)
+    }
+
+    fn fetch_base(&self, repo: &GitRepo) -> Result<String> {
+        self.network("a fetch of the shared branch", || {
+            repo.fetch_branch_within(Some(network_limit()), &self.remote, &self.branch)
+        })
     }
 
     /// The remote answered that the shared branch is at `tip`. Fetch again
@@ -297,7 +366,7 @@ impl PurgeRun {
         };
         if !held(repo)? {
             self.fetches.fetch_add(1, Ordering::SeqCst);
-            self.network(|| repo.fetch_branch(&self.remote, &self.branch))?;
+            self.fetch_base(repo)?;
             if !held(repo)? {
                 return Err(Error::message(format!(
                     "{}/{} changed while it was being inspected; retry",
@@ -367,6 +436,12 @@ impl PurgeRun {
 
     pub(crate) fn mark_unmapped(&self, source: &str) {
         lock(&self.unmapped).insert(source.to_owned());
+    }
+
+    /// Lines this run printed about waiting for the remote.
+    #[cfg(test)]
+    fn notices(&self) -> usize {
+        self.notices.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -528,6 +603,102 @@ pub(crate) mod tests {
         // The failed question left no answer behind for a later reader.
         run.known_refs(&repo).unwrap();
         assert_eq!(round_trips(&log), 4 + GIT_NETWORK_RETRIES + 2);
+    }
+
+    /// Like [`count_round_trips`], but a call never answers: once recorded
+    /// it waits for as long as the fixture directory exists. Git starts it
+    /// through a shell, so it survives Git and keeps Git's error output open,
+    /// as `ssh` does on a connection that hangs.
+    fn hang_round_trips(repo: &GitRepo, directory: &Path) -> PathBuf {
+        let log = directory.join("hung-upload-pack.log");
+        let script = directory.join("hung-upload-pack");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho call >> '{log}'\nwhile [ -e '{log}' ]; do sleep 0.05; done\n",
+                log = log.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        repo.run([
+            "config",
+            "remote.origin.uploadpack",
+            script.to_str().unwrap(),
+        ])
+        .unwrap();
+        log
+    }
+
+    #[test]
+    fn remote_that_never_answers_is_stopped_at_the_limit_and_fails_as_unreachable() {
+        let (temp, repo, log) = fixture();
+        let hung = hang_round_trips(&repo, temp.path());
+        TEST_NETWORK_TIMES.set((Duration::from_secs(1), Duration::from_millis(300)));
+        let run = PurgeRun::new(&repo).unwrap();
+        let attempts = GIT_NETWORK_RETRIES + 1;
+        // Far below the time an unlimited call would take: it never returns.
+        let bound = Duration::from_secs(30);
+        for (asked, (subcommand, question)) in [
+            (
+                "ls-remote",
+                Box::new(|| run.fresh_refs(&repo).map(drop)) as Box<dyn Fn() -> Result<()>>,
+            ),
+            ("fetch", Box::new(|| run.base(&repo).map(drop))),
+            (
+                "fetch",
+                Box::new(|| {
+                    run.protection_refs(
+                        || {
+                            repo.run_within(
+                                network_limit(),
+                                [
+                                    "fetch",
+                                    "--quiet",
+                                    "--no-write-fetch-head",
+                                    "origin",
+                                    "main",
+                                ],
+                            )
+                            .map(drop)
+                        },
+                        || -> Result<()> { panic!("nothing was fetched") },
+                    )
+                }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let started = std::time::Instant::now();
+            let error = question().unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(elapsed < bound, "{subcommand} took {elapsed:?}");
+            assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+            assert!(error.is_transient(), "{error}");
+            let error = error.to_string();
+            assert!(
+                error.starts_with(&format!("git {subcommand} was stopped after 1 s")),
+                "{error}"
+            );
+            // Every attempt reached the remote, and the run said once per
+            // question that it was waiting.
+            assert_eq!(round_trips(&hung), (asked + 1) * attempts);
+            assert_eq!(run.notices(), asked + 1);
+        }
+        // The remote answers again: nothing is left locked or remembered as
+        // unreachable, and a prompt answer is not announced.
+        repo.run([
+            "config",
+            "remote.origin.uploadpack",
+            temp.path().join("counting-upload-pack").to_str().unwrap(),
+        ])
+        .unwrap();
+        let answered = run.fresh_refs(&repo).unwrap();
+        assert_eq!(answered.get("refs/heads/main"), Some(&head(&repo)));
+        assert_eq!(run.base(&repo).unwrap(), head(&repo));
+        assert_eq!(round_trips(&log), 2);
+        assert_eq!(run.notices(), 3);
     }
 
     /// Like [`count_round_trips`], and every call waits, after it was
