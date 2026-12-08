@@ -27,6 +27,8 @@ use crate::git::GitRepo;
 use crate::hex::encode_lower;
 use crate::s3_transport::{ReadResumingConnector, ReadResumingReader};
 
+/// Idle connections kept for reuse, per host and in all.
+const IDLE_CONNECTIONS: usize = 32;
 const MAX_LIST_PAGES: usize = 100_000;
 const XML_LIMIT: u64 = 64 * 1024 * 1024;
 const MEMORY_GET_LIMIT: u64 = 64 * 1024 * 1024;
@@ -561,7 +563,12 @@ impl S3Client {
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_send_request(Some(SEND_REQUEST_TIMEOUT))
-            .timeout_global(Some(Duration::from_secs(1800)));
+            .timeout_global(Some(Duration::from_secs(1800)))
+            // Reads and copies run up to 16 requests at once against one
+            // host; keep that many connections instead of the default 3, so
+            // that each round does not open most of its connections anew.
+            .max_idle_connections(IDLE_CONNECTIONS)
+            .max_idle_connections_per_host(IDLE_CONNECTIONS);
         // A local mock or explicitly local storage endpoint must never send
         // its requests through a user's global HTTP proxy.
         if hostname == "localhost"

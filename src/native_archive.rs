@@ -38,6 +38,9 @@ const COPY_RETRIES: usize = 5;
 const CLAIM_READ_RETRIES: usize = 3;
 /// Versions of different objects whose copy requests are in flight at once.
 const COPY_WORKERS: usize = 16;
+/// The largest version copied together with others. A larger one is copied
+/// alone, so that a slow copy does not hold back the answers of fast ones.
+const BATCH_COPY_LIMIT: u64 = 256 * (1 << 20);
 /// How long the remote's answer about a copy claim stands in for asking again
 /// while versions are being copied. Asking before every version cost one Git
 /// round trip each, most of the time of a copy of thousands of small versions.
@@ -98,6 +101,14 @@ fn copy_response_bound(size: u64) -> Duration {
 /// that the provider did not apply it: as long as a copy of that size may take
 /// to answer, counted from the failure because the request may have been lost
 /// the moment it was sent.
+/// How much longer a write may still land that was sent no later than `sent`,
+/// the last time the journal was saved, when it can take `bound` to land. An
+/// unknown or future time of sending leaves the whole bound to wait.
+fn settle_remaining(sent: Option<SystemTime>, now: SystemTime, bound: Duration) -> Duration {
+    sent.and_then(|sent| now.duration_since(sent).ok())
+        .map_or(bound, |elapsed| bound.saturating_sub(elapsed))
+}
+
 fn settle_delay(size: u64) -> Duration {
     if cfg!(test) {
         return Duration::from_millis(1);
@@ -1403,7 +1414,9 @@ fn copy_batch_rows(journal: &Value, start: usize, limit: usize) -> Result<Vec<us
         if !fresh
             || row["delete_marker"] == true
             || !row["multipart_upload_id"].is_null()
-            || row["size"].as_u64().is_none_or(|size| size > COPY_LIMIT)
+            || row["size"]
+                .as_u64()
+                .is_none_or(|size| size > BATCH_COPY_LIMIT)
         {
             break;
         }
@@ -1484,6 +1497,9 @@ fn copy_batch(
         if let Err(error) = recorded {
             if error.is_unanswered() {
                 unanswered.push(index);
+            } else if error.is_transient() {
+                // The provider answered that it did not copy this version.
+                object_mut(&mut journal["versions"][index])?.remove("started");
             }
             if failure
                 .as_ref()
@@ -2025,8 +2041,9 @@ fn reconcile(
     }
 }
 
-/// Writes the one version `index` alone: a delete marker, a multipart copy
-/// or a payload version that follows another version of its object.
+/// Writes the one version `index` alone: a delete marker, a multipart or
+/// large copy, a payload version that follows another version of its object,
+/// or the only version a batch would hold.
 fn copy_one(
     store: &impl Storage,
     repo: &GitRepo,
@@ -2253,8 +2270,30 @@ fn execute_with(
     if source_signature(rows(&journal)?) != source_signature(&current) {
         return Err(message("archive source history changed during copying"));
     }
+    // An earlier attempt may have ended, or been killed, while writes it had
+    // sent were unanswered. Until they have had the time to land, not finding
+    // them proves nothing, and sending them again could write them twice.
+    let last_saved = fs::metadata(state).and_then(|file| file.modified()).ok();
     validate_destination(store, &context, &mut journal, true, false)?;
     save_journal(state, &journal)?;
+    let interrupted = rows(&journal)?
+        .iter()
+        .filter(|row| row["started"] == true && !row["destination_version_id"].is_string())
+        .map(|row| row["size"].as_u64().unwrap_or(COPY_LIMIT))
+        .max();
+    if let Some(size) = interrupted {
+        let wait = settle_remaining(last_saved, SystemTime::now(), settle_delay(size));
+        if !wait.is_zero() {
+            eprintln!(
+                "workspace-mgr: archive copy {}: writes of an interrupted attempt may still land; waiting {}s before continuing",
+                text(&context, "destination")?,
+                wait.as_secs()
+            );
+            thread::sleep(wait);
+        }
+        validate_destination(store, &context, &mut journal, true, false)?;
+        save_journal(state, &journal)?;
+    }
     let mut written = rows(&journal)?
         .iter()
         .filter(|row| row["destination_version_id"].is_string())
@@ -2267,7 +2306,8 @@ fn execute_with(
     );
     let mut index = 0;
     let mut failures = 0;
-    let mut resent_unanswered = false;
+    // The versions sent again after a write of theirs got no answer.
+    let mut resent = BTreeSet::new();
     while index < total {
         let destination = text(&journal["versions"][index], "destination_object")?.to_owned();
         if journal["versions"][index]["destination_version_id"].is_string() {
@@ -2316,9 +2356,9 @@ fn execute_with(
             // A write repeated after an unanswered one may be the second to
             // land. Look now, while the duplicate is the only fault, rather
             // than after every remaining version has been copied.
-            Ok(()) if resent_unanswered => {
+            Ok(()) if !resent.is_empty() => {
                 reconcile(store, &context, &mut journal, state, &mut failures)?;
-                resent_unanswered = false;
+                resent.clear();
             }
             Ok(()) => (),
             Err(error) if error.is_transient() && failures < store.copy_retries() => {
@@ -2357,7 +2397,10 @@ fn execute_with(
                         .collect::<Vec<_>>()
                 };
                 let unsettled = waiting(&journal);
-                if !unsettled.is_empty() {
+                // A version found now whose write was sent twice may be the
+                // first of two to land.
+                let doubtful = pending.iter().any(|row| resent.contains(row));
+                if !unsettled.is_empty() || doubtful {
                     // A duplicate delete marker carries nothing that proves
                     // who wrote it, so a marker whose outcome is unknown is
                     // adopted when it is there and never written again here.
@@ -2371,7 +2414,7 @@ fn execute_with(
                     // now proves nothing, so wait as long as the largest of
                     // these copies can take and look again before writing a
                     // second time.
-                    let size = unsettled
+                    let size = pending
                         .iter()
                         .map(|row| {
                             journal["versions"][*row]["size"]
@@ -2382,13 +2425,14 @@ fn execute_with(
                         .unwrap_or(COPY_LIMIT);
                     let wait = settle_delay(size);
                     eprintln!(
-                        "workspace-mgr: archive copy {destination}: {} failed write(s) may still land; waiting {}s before looking again",
-                        unsettled.len(),
+                        "workspace-mgr: archive copy {}: {} unanswered write(s) may still land; waiting {}s before looking again",
+                        text(&context, "destination")?,
+                        pending.len(),
                         wait.as_secs()
                     );
                     thread::sleep(wait);
                     reconcile(store, &context, &mut journal, state, &mut failures)?;
-                    resent_unanswered = !waiting(&journal).is_empty();
+                    resent.extend(waiting(&journal));
                 }
             }
             Err(error) => return Err(error),

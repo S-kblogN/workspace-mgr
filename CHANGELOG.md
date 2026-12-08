@@ -16,7 +16,7 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 - Archive and task-rename publication repeats a version copy that failed
   transiently, up to five times per version with increasing delays, instead of
   failing the whole publication on one dropped connection or HTTP 503 among
-  thousands of sequential copies. Before each repeat it reconciles the
+  thousands of copies. Before each repeat it reconciles the
   destination with the private journal exactly as a later invocation would,
   so a copy whose response was lost is adopted rather than written twice.
   When the outcome of the failed write is unknown, it waits as long as a copy
@@ -35,6 +35,21 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ### Changed
 
+- Archive and task-rename publication copies up to 16 versions of different
+  objects at once, each with one standard S3 `CopyObject` request, instead of
+  one version at a time; the copy of a history of thousands of small objects
+  was bound by one network round trip after another. The versions of one
+  object, delete markers and versions over 256 MiB are still written one at a
+  time in their order. Every answer of a batch is journaled before a failure
+  is reported, and a version whose answer was lost is adopted by the
+  ownership token its copy carries, also when several are pending. An
+  interrupted copy that left several versions pending must be continued with
+  this version or later; an earlier version refuses it without writing.
+- A continued archive copy that finds writes of an earlier attempt unanswered
+  waits until they have had the time to land, counted from the journal's last
+  save, and looks again before it sends anything a second time.
+- The S3 client keeps up to 32 idle connections for reuse instead of 3, so
+  that 16 concurrent requests do not open most of their connections anew.
 - While versions are being copied, a payload copy reuses the remote's answer
   about its Git copy claim for up to 10 seconds, by both the monotonic and the
   wall clock, instead of asking Git before every version; one Git round trip
