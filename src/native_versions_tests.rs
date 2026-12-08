@@ -2033,15 +2033,22 @@ fn generic_destination_retirement_fails_closed_when_canonical_copies_are_missing
 
 #[test]
 fn published_archive_purge_deletes_only_mapped_versions_and_retains_new_writes() {
-    published_archive_purge(false);
+    published_archive_purge(false, false);
+}
+
+/// The same versions queued through an ordinary pointer of the archived
+/// task: the worker finds the registry of the ancestor prefix itself.
+#[test]
+fn generic_candidate_of_a_published_archive_reads_its_destination_heads_once() {
+    published_archive_purge(false, true);
 }
 
 #[test]
 fn published_archive_purge_replays_interrupted_reads_without_repeating_deletes() {
-    published_archive_purge(true);
+    published_archive_purge(true, false);
 }
 
-fn published_archive_purge(interrupt: bool) {
+fn published_archive_purge(interrupt: bool, generic: bool) {
     use crate::native_s3::tests::{interrupt_response_once, routed_fixture};
     use std::sync::{
         Arc,
@@ -2110,8 +2117,11 @@ fn published_archive_purge(interrupt: bool) {
             if !marker_flag.load(Ordering::SeqCst) {
                 rows.push_str(&marker_row("root/task/a", "d1"));
             }
-            rows.push_str(&version_row("root/task/b", "independent-new-version"));
-            rows.push_str(&marker_row("root/task/b", "independent-new-marker"));
+            // An ordinary object's worker lists that one object.
+            if !generic {
+                rows.push_str(&version_row("root/task/b", "independent-new-version"));
+                rows.push_str(&marker_row("root/task/b", "independent-new-marker"));
+            }
             return history(&rows);
         }
         assert_eq!(request.method, "GET");
@@ -2126,11 +2136,24 @@ fn published_archive_purge(interrupt: bool) {
     } else {
         (client, Arc::new(AtomicUsize::new(0)))
     };
-    let payload = json!({"candidates":[{"pointer":"task/.workspace-mgr-archive.json","object":"task/a","version_id":"v1"},{"pointer":"task/.workspace-mgr-archive.json","object":"task/a","version_id":"d1"}],"prefixes":[receipt],"coordination":[{"receipt":receipt,"coordination":proof}]});
+    let pointer = if generic {
+        "task/a.wm-storage.json"
+    } else {
+        "task/.workspace-mgr-archive.json"
+    };
+    let mut payload = json!({"candidates":[{"pointer":pointer,"object":"task/a","version_id":"v1"},{"pointer":pointer,"object":"task/a","version_id":"d1"}],"coordination":[{"receipt":receipt,"coordination":proof}]});
+    if !generic {
+        payload["prefixes"] = json!([receipt]);
+    }
     let result = delete_candidates(&client, &repo, &payload).unwrap();
     assert!(deleted_payload.load(Ordering::SeqCst));
     assert!(deleted_marker.load(Ordering::SeqCst));
-    assert_eq!(result["retained_unmapped"].as_array().unwrap().len(), 2);
+    // The prefix listing also shows another object's unmapped versions; the
+    // worker of one ordinary object sees that object alone.
+    assert_eq!(
+        result["retained_unmapped"].as_array().unwrap().len(),
+        if generic { 0 } else { 2 }
+    );
     assert_eq!(result["cleaned_prefixes"], json!([]));
     let attempts = worker.finish();
     let deletions = attempts
@@ -2139,8 +2162,14 @@ fn published_archive_purge(interrupt: bool) {
         .collect::<Vec<_>>();
     assert_eq!(deletions.len(), 1);
     assert!(deletions[0].response_sent);
+    // The archive path asks in sorted order, an ordinary object in listing
+    // order: the same two exact versions either way.
+    let mut asked = batch_delete_items(&deletions[0].request);
+    if generic {
+        asked.sort();
+    }
     assert_eq!(
-        batch_delete_items(&deletions[0].request),
+        asked,
         [
             ("root/task/a".into(), "d1".into()),
             ("root/task/a".into(), "v1".into())
@@ -2151,14 +2180,18 @@ fn published_archive_purge(interrupt: bool) {
         .iter()
         .filter(|attempt| attempt.request.target == registry_target)
         .count();
-    assert_eq!(registry_reads, 2 + usize::from(interrupt));
+    // An ordinary object first looks for a registry of its ancestor prefix.
+    assert_eq!(
+        registry_reads,
+        2 + usize::from(interrupt) + usize::from(generic)
+    );
     assert_eq!(
         attempts
             .iter()
             .filter(|attempt| attempt.request.method == "HEAD")
             .count(),
-        2,
-        "one destination HEAD per full verification pass"
+        1,
+        "one destination HEAD in all: later passes compare a listing"
     );
 }
 
@@ -2171,7 +2204,11 @@ enum ArchiveBatchFault {
     LostBatchResponse,
     ProtectedSibling,
     NullSource,
-    SourceWriteDuringFinalHead,
+    SourceWriteDuringFinalCheck,
+    /// A destination version disappears and another takes its place.
+    DestinationReplacedAfterBatch,
+    /// Every queued version is already gone from the source prefix.
+    SourceAlreadyEmpty,
 }
 
 fn archive_batch_fixture(
@@ -2268,11 +2305,6 @@ fn archive_batch_fixture(
                 url.path(),
                 format!("/fixture-bucket/root/archive/task/a{index:04}")
             );
-            if matches!(fault, ArchiveBatchFault::SourceWriteDuringFinalHead)
-                && !completed_worker.lock().unwrap().is_empty()
-            {
-                new_source_worker.store(true, Ordering::SeqCst);
-            }
             return (head(version, "copied", 3), FixtureResponsePolicy::Standard);
         }
         let completed = completed_worker.lock().unwrap();
@@ -2282,15 +2314,28 @@ fn archive_batch_fixture(
                 return (registry_listing(), FixtureResponsePolicy::Standard);
             }
             if prefix == "root/archive/task/" {
+                // The final destination check follows the deletion. A source
+                // write during it must show in the source listing after it.
+                if matches!(fault, ArchiveBatchFault::SourceWriteDuringFinalCheck)
+                    && !completed.is_empty()
+                {
+                    new_source_worker.store(true, Ordering::SeqCst);
+                }
                 let skip = usize::from(
                     matches!(fault, ArchiveBatchFault::DestinationAfterBatch)
                         && !completed.is_empty(),
                 );
+                let replaced = matches!(fault, ArchiveBatchFault::DestinationReplacedAfterBatch)
+                    && !completed.is_empty();
                 let rows = (skip..count)
                     .map(|index| {
                         version_row(
                             &format!("root/archive/task/a{index:04}"),
-                            &format!("dst{index}"),
+                            &if replaced && index == 0 {
+                                "replacement".to_owned()
+                            } else {
+                                format!("dst{index}")
+                            },
                         )
                         .replace("&quot;abc&quot;", "&quot;copied&quot;")
                         .replace("<IsLatest>false</IsLatest>", "<IsLatest>true</IsLatest>")
@@ -2308,7 +2353,9 @@ fn archive_batch_fixture(
             };
             let mut rows = (0..count)
                 .filter(|index| {
-                    !completed.contains(&(format!("root/task/a{index:04}"), version_for(*index)))
+                    !matches!(fault, ArchiveBatchFault::SourceAlreadyEmpty)
+                        && !completed
+                            .contains(&(format!("root/task/a{index:04}"), version_for(*index)))
                 })
                 .map(|index| version_row(&format!("root/task/a{index:04}"), &version_for(index)))
                 .collect::<String>();
@@ -2378,8 +2425,114 @@ fn published_archive_batches_large_prefix_with_linear_destination_verification()
             .iter()
             .filter(|request| request.method == "HEAD")
             .count(),
-        count * 2
+        count,
+        "every destination version is read once, not once per verification"
     );
+}
+
+fn count_requests(requests: &[WireRequest], matches: impl Fn(&WireRequest) -> bool) -> usize {
+    requests.iter().filter(|request| matches(request)).count()
+}
+
+fn is_destination_listing(request: &WireRequest) -> bool {
+    request.target.contains("versions=")
+        && request.target.contains("prefix=root%2Farchive%2Ftask%2F")
+}
+
+#[test]
+fn published_archive_reads_each_destination_version_once_across_delete_batches() {
+    let count = 2001;
+    let (result, requests, deleted) = archive_batch_fixture(count, ArchiveBatchFault::None);
+    assert_eq!(deleted, count);
+    assert_eq!(result.unwrap()["cleaned_prefixes"], json!(["task"]));
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "POST"),
+        2
+    );
+    // The last of 2001 versions is a batch of its own, sent as one DELETE.
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "DELETE"),
+        1
+    );
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "HEAD"),
+        count,
+        "N versions in three batches cost N HEADs, not N for each of four verifications"
+    );
+    // One destination listing for the complete verification and one for each
+    // confirmation: before batches two and three and at the end.
+    assert_eq!(count_requests(&requests, is_destination_listing), 4);
+}
+
+#[test]
+fn published_archive_stops_further_batches_when_the_destination_changes_between_batches() {
+    for fault in [
+        ArchiveBatchFault::DestinationAfterBatch,
+        ArchiveBatchFault::DestinationReplacedAfterBatch,
+    ] {
+        let (result, requests, deleted) = archive_batch_fixture(1001, fault);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("archive destination history changed after it was verified")
+        );
+        assert_eq!(deleted, 1000, "the second batch is never sent");
+        assert_eq!(
+            count_requests(&requests, |request| matches!(
+                request.method.as_str(),
+                "POST" | "DELETE"
+            )),
+            1
+        );
+        assert_eq!(
+            count_requests(&requests, |request| request.method == "HEAD"),
+            1001
+        );
+    }
+}
+
+#[test]
+fn published_archive_without_anything_to_delete_is_verified_once_and_reported_clean() {
+    let count = 4;
+    let (result, requests, deleted) =
+        archive_batch_fixture(count, ArchiveBatchFault::SourceAlreadyEmpty);
+    assert_eq!(deleted, 0);
+    let result = result.unwrap();
+    assert_eq!(result["cleaned_prefixes"], json!(["task"]));
+    assert!(result["deleted"].as_array().unwrap().is_empty());
+    assert_eq!(
+        result["already_absent"].as_array().unwrap().len(),
+        count + 1
+    );
+    assert_eq!(
+        count_requests(&requests, |request| !matches!(
+            request.method.as_str(),
+            "GET" | "HEAD"
+        )),
+        0
+    );
+    assert_eq!(
+        count_requests(&requests, |request| request.method == "HEAD"),
+        count
+    );
+    assert_eq!(count_requests(&requests, is_destination_listing), 1);
+    // The source prefix is listed before the verification and again last.
+    assert_eq!(
+        count_requests(&requests, |request| request.target.contains("versions=")
+            && request.target.contains("prefix=root%2Ftask%2F")),
+        2
+    );
+    // One registry read: its version listing before and after, and the body.
+    let registry = requests
+        .iter()
+        .filter(|request| {
+            request.target.contains(".workspace-mgr%2Farchive%2F")
+                || request.target.contains(".workspace-mgr/archive/")
+        })
+        .count();
+    assert_eq!(registry, 3, "{requests:#?}");
+    assert_eq!(requests.len(), count + 1 + 2 + registry);
 }
 
 #[test]
@@ -2404,14 +2557,19 @@ fn published_archive_rechecks_changed_registry_before_next_batch() {
 
 #[test]
 fn published_archive_does_not_report_clean_prefix_after_destination_loss() {
-    let (result, _, deleted) = archive_batch_fixture(4, ArchiveBatchFault::DestinationAfterBatch);
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("lost a previously copied")
-    );
-    assert_eq!(deleted, 4);
+    for fault in [
+        ArchiveBatchFault::DestinationAfterBatch,
+        ArchiveBatchFault::DestinationReplacedAfterBatch,
+    ] {
+        let (result, _, deleted) = archive_batch_fixture(4, fault);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("archive destination history changed after it was verified")
+        );
+        assert_eq!(deleted, 4);
+    }
 }
 
 #[test]
@@ -2497,14 +2655,16 @@ fn published_archive_retires_pre_versioning_null_source_with_explicit_guarded_de
             .iter()
             .filter(|request| request.method == "HEAD")
             .count(),
-        12
+        // The null generation is a source version: the destination's four
+        // immutable versions are still read once.
+        4
     );
 }
 
 #[test]
-fn published_archive_final_inventory_retains_write_during_final_destination_heads() {
+fn published_archive_final_inventory_retains_write_during_final_destination_check() {
     let (result, _, deleted) =
-        archive_batch_fixture(4, ArchiveBatchFault::SourceWriteDuringFinalHead);
+        archive_batch_fixture(4, ArchiveBatchFault::SourceWriteDuringFinalCheck);
     let result = result.unwrap();
     assert_eq!(deleted, 4);
     assert_eq!(result["cleaned_prefixes"], json!([]));

@@ -38,6 +38,8 @@ const MEMORY_GET_LIMIT: u64 = 64 * 1024 * 1024;
 const INTERRUPTED_READ_RETRIES: usize = 2;
 /// Repeats of one buffered GET or HEAD after a transient failure.
 const TRANSIENT_READ_RETRIES: usize = 4;
+/// Repeats of one exact-version deletion after a transient failure.
+const DELETE_RETRIES: usize = 4;
 /// A request that makes no progress within these bounds is stalled. Without
 /// them only the 30-minute whole-request limit ends it. The wait for response
 /// headers depends on the request: a read answers at once, while a server-side
@@ -723,8 +725,12 @@ impl S3Client {
 
     /// Permanently deletes explicitly named immutable versions in batches of
     /// at most 1000, prevalidating the entire inventory before the first write.
-    /// A verbose batch must acknowledge every exact pair once; HTTP 200 item
-    /// errors remain errors. Replaying the same version IDs is idempotent.
+    /// A verbose batch must acknowledge every exact pair once. Deleting an
+    /// exact immutable version is idempotent, so a request that failed
+    /// transiently is sent again after a delay, a bounded number of times, and
+    /// versions the provider refused transiently inside an HTTP 200 answer are
+    /// asked again without the ones it acknowledged. Any other item error
+    /// remains an error.
     pub(crate) fn delete_versions(&self, versions: &[(String, String)]) -> S3Result<()> {
         validate_exact_versions(versions)?;
         for batch in versions.chunks(1000) {
@@ -735,6 +741,66 @@ impl S3Client {
 
     fn delete_version_batch(&self, versions: &[(String, String)]) -> S3Result<()> {
         exact_delete_xml(versions)?;
+        let mut pending = versions.to_vec();
+        // Whether an earlier request of this batch may have been applied
+        // although its answer was lost or reported an internal error. Only
+        // then does the provider's "no such version" for a version of the
+        // batch mean that the earlier request deleted it.
+        let mut replayed = false;
+        let mut sent = 0;
+        loop {
+            sent += 1;
+            let (description, result) = self.delete_exact_once(&pending, replayed);
+            let mut error = match result {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            let again = if error.status == Some(200) {
+                transient_delete_items(&error, &pending)
+            } else if error.is_retryable() {
+                Some(pending.clone())
+            } else {
+                None
+            };
+            match again {
+                Some(again) if sent <= DELETE_RETRIES => {
+                    replayed |= if error.status == Some(200) {
+                        error.details["Errors"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| item["Code"] == "InternalError")
+                        })
+                    } else {
+                        error.outcome_unknown()
+                    };
+                    pending = again;
+                    std::thread::sleep(retry_delay(
+                        sent,
+                        Duration::from_millis(500),
+                        Duration::from_secs(8),
+                    ));
+                }
+                _ => {
+                    let mut request = format!(
+                        "{description}; {} of {} versions",
+                        pending.len(),
+                        versions.len()
+                    );
+                    if sent > 1 {
+                        request.push_str(&format!("; sent {sent} times"));
+                    }
+                    error.request = Some(request.into_boxed_str());
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Sends one exact deletion and validates its acknowledgement. Returns
+    /// the description of the request for an error message with the outcome.
+    fn delete_exact_once(
+        &self,
+        versions: &[(String, String)],
+        replayed: bool,
+    ) -> (String, S3Result<()>) {
         let (operation, args) = if let [(key, version)] = versions {
             (
                 "delete_object",
@@ -746,35 +812,36 @@ impl S3Client {
                 json!({"Bucket":self.bucket,"Delete":{"Objects":versions.iter().map(|(key, version)|json!({"Key":key,"VersionId":version})).collect::<Vec<_>>()}}),
             )
         };
-        let plan = self.plan(operation, &args, None)?;
-        for attempt in 0..=INTERRUPTED_READ_RETRIES {
-            let result = self
-                .run_buffered_request(&plan, &plan.body)
-                .and_then(|response| self.read_response(operation, response))
-                .and_then(|response| {
-                    if versions.len() == 1 {
-                        if response.value["VersionId"]
-                            .as_str()
-                            .is_some_and(|version| version != versions[0].1)
-                        {
-                            return Err(S3Error::local(
-                                "S3 exact deletion acknowledged a different version",
-                            ));
-                        }
-                        Ok(())
-                    } else {
-                        validate_delete_result(&response.value, versions)
+        let plan = match self.plan(operation, &args, None) {
+            Ok(plan) => plan,
+            Err(error) => return (operation.to_owned(), Err(error)),
+        };
+        let result = self
+            .run_buffered_request(&plan, &plan.body)
+            .and_then(|response| self.read_response(operation, response))
+            .and_then(|response| {
+                if versions.len() == 1 {
+                    if response.value["VersionId"]
+                        .as_str()
+                        .is_some_and(|version| version != versions[0].1)
+                    {
+                        return Err(S3Error::local(
+                            "S3 exact deletion acknowledged a different version",
+                        ));
                     }
-                });
-            match result {
-                Err(error)
-                    if attempt < INTERRUPTED_READ_RETRIES
-                        && error.status != Some(200)
-                        && error.is_retryable() => {}
-                result => return result,
-            }
-        }
-        unreachable!("bounded delete retries return on the last attempt")
+                    Ok(())
+                } else {
+                    validate_delete_result(&response.value, versions, replayed)
+                }
+            })
+            .or_else(|error| {
+                if replayed && versions.len() == 1 && absent_version_code(&error.code) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            });
+        (plan.describe(1), result)
     }
 
     /// Streams into a caller-owned scratch file. The caller verifies metadata,
@@ -2059,7 +2126,46 @@ fn validate_exact_versions(versions: &[(String, String)]) -> S3Result<()> {
     Ok(())
 }
 
-fn validate_delete_result(value: &Value, versions: &[(String, String)]) -> S3Result<()> {
+/// The provider's answer for one exact version that no longer exists.
+fn absent_version_code(code: &str) -> bool {
+    matches!(code, "NoSuchVersion" | "NoSuchKey")
+}
+
+/// The versions of `pending` to ask again after an HTTP 200 answer with item
+/// errors: the refused ones, when the provider refused every one of them only
+/// transiently. The versions it acknowledged are done. `None` when any refusal
+/// is final or the answer does not name exactly versions of this request.
+fn transient_delete_items(
+    error: &S3Error,
+    pending: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    let mut again = Vec::new();
+    for failure in error.details["Errors"].as_array()? {
+        if !matches!(
+            failure["Code"].as_str()?,
+            "SlowDown" | "RequestTimeout" | "InternalError" | "ServiceUnavailable"
+        ) {
+            return None;
+        }
+        let item = (
+            failure["Key"].as_str()?.to_owned(),
+            failure["VersionId"].as_str()?.to_owned(),
+        );
+        if !pending.contains(&item) || again.contains(&item) {
+            return None;
+        }
+        again.push(item);
+    }
+    (!again.is_empty()).then_some(again)
+}
+
+/// `absent_is_done` accepts the provider's "no such version" for a requested
+/// version as its deletion. That holds only for a replayed request.
+fn validate_delete_result(
+    value: &Value,
+    versions: &[(String, String)],
+    absent_is_done: bool,
+) -> S3Result<()> {
     let mut remaining = versions
         .iter()
         .map(|(key, version)| (key.as_str(), version.as_str()))
@@ -2084,11 +2190,13 @@ fn validate_delete_result(value: &Value, versions: &[(String, String)]) -> S3Res
                 ));
             }
             if section == "Errors" {
-                record["Code"]
+                let code = record["Code"]
                     .as_str()
                     .filter(|code| !code.is_empty())
                     .ok_or_else(|| S3Error::local("S3 batch deletion item error has no code"))?;
-                failures.push(record.clone());
+                if !(absent_is_done && absent_version_code(code)) {
+                    failures.push(record.clone());
+                }
             } else if record["DeleteMarkerVersionId"]
                 .as_str()
                 .is_some_and(|marker| marker != version)
@@ -4051,8 +4159,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn exact_batch_delete_propagates_http_200_item_errors_without_replaying() {
-        for code in ["AccessDenied", "SlowDown"] {
+    fn exact_batch_delete_propagates_a_final_http_200_item_error_without_replaying() {
+        // A version that is already absent on the first request was not
+        // deleted by this client: it is refused like any other final error.
+        for code in ["AccessDenied", "NoSuchVersion"] {
             let (client, worker) = single_reply_fixture(Reply::xml(&format!(
                 "<DeleteResult><Deleted><Key>root/a</Key><VersionId>v1</VersionId></Deleted><Error><Key>root/a</Key><VersionId>v2</VersionId><Code>{code}</Code><Message>provider rejected this version</Message></Error></DeleteResult>"
             )));
@@ -4065,7 +4175,215 @@ pub(crate) mod tests {
             assert_eq!(error.status, Some(200));
             assert_eq!(error.code, code);
             assert_eq!(error.details["Errors"][0]["VersionId"], "v2");
+            assert!(
+                error
+                    .to_string()
+                    .ends_with("[delete_objects POST /fixture-bucket; 2 of 2 versions]"),
+                "{error}"
+            );
             assert_eq!(worker.finish_requests().len(), 1);
+        }
+    }
+
+    fn item_error(version: &str, code: &str) -> String {
+        format!(
+            "<Error><Key>root/a</Key><VersionId>{version}</VersionId><Code>{code}</Code></Error>"
+        )
+    }
+
+    fn item_deleted(version: &str) -> String {
+        format!("<Deleted><Key>root/a</Key><VersionId>{version}</VersionId></Deleted>")
+    }
+
+    fn requested_versions(request: &WireRequest) -> Vec<String> {
+        parse_xml(&request.body)
+            .unwrap()
+            .children
+            .iter()
+            .filter(|node| node.name == "Object")
+            .map(|node| node.child("VersionId").unwrap().text.clone())
+            .collect()
+    }
+
+    fn versions_of_a(count: usize) -> Vec<(String, String)> {
+        (1..=count)
+            .map(|index| ("root/a".to_owned(), format!("v{index}")))
+            .collect()
+    }
+
+    fn result(items: &[String]) -> Reply {
+        Reply::xml(&format!("<DeleteResult>{}</DeleteResult>", items.concat()))
+    }
+
+    fn no_such_version() -> Reply {
+        Reply {
+            status: 404,
+            headers: Vec::new(),
+            body: b"<Error><Code>NoSuchVersion</Code></Error>".to_vec(),
+        }
+    }
+
+    #[test]
+    fn exact_batch_delete_asks_again_only_for_transiently_refused_versions() {
+        let (client, worker) = routed_fixture(move |request| {
+            if request.method == "DELETE" {
+                // The one version left is asked for alone.
+                assert_eq!(request.target, "/fixture-bucket/root/a?versionId=v4");
+                return Reply {
+                    status: 204,
+                    headers: vec![("x-amz-version-id", "v4".into())],
+                    body: Vec::new(),
+                };
+            }
+            assert_eq!(request.method, "POST");
+            match requested_versions(request).len() {
+                4 => result(&[
+                    item_deleted("v1"),
+                    item_error("v2", "SlowDown"),
+                    item_error("v3", "InternalError"),
+                    item_error("v4", "ServiceUnavailable"),
+                ]),
+                // The internal error may have hidden a deletion that was
+                // applied: the version is gone now, which is the goal.
+                3 => result(&[
+                    item_deleted("v2"),
+                    item_error("v3", "NoSuchVersion"),
+                    item_error("v4", "RequestTimeout"),
+                ]),
+                other => panic!("unexpected batch of {other}"),
+            }
+        });
+        client.delete_versions(&versions_of_a(4)).unwrap();
+        let requests = worker.finish_requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requested_versions(&requests[0]), ["v1", "v2", "v3", "v4"]);
+        assert_eq!(requested_versions(&requests[1]), ["v2", "v3", "v4"]);
+        assert_eq!(requests[2].method, "DELETE");
+    }
+
+    #[test]
+    fn a_version_refused_as_busy_and_then_absent_was_not_deleted_by_this_request() {
+        // "Slow down" says the deletion did not start. A version that is gone
+        // afterwards was removed by someone else, which is refused.
+        for (first, accepted) in [("SlowDown", false), ("InternalError", true)] {
+            let (client, worker) = routed_fixture(move |request| {
+                if request.method == "POST" {
+                    result(&[item_deleted("v1"), item_error("v2", first)])
+                } else {
+                    assert_eq!(request.target, "/fixture-bucket/root/a?versionId=v2");
+                    no_such_version()
+                }
+            });
+            let outcome = client.delete_versions(&versions_of_a(2));
+            assert_eq!(outcome.is_ok(), accepted, "{first}: {outcome:?}");
+            if let Err(error) = outcome {
+                assert_eq!(error.code, "NoSuchVersion");
+                assert!(
+                    error.to_string().ends_with(
+                        "[delete_object DELETE /fixture-bucket/root/a versionId=v2; 1 of 2 versions; sent 2 times]"
+                    ),
+                    "{error}"
+                );
+            }
+            assert_eq!(worker.finish_requests().len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_replayed_batch_accepts_versions_its_lost_answer_already_deleted() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        let (client, worker) = routed_fixture(move |request| {
+            assert_eq!(request.method, "POST");
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                // A gateway answers after the provider applied the request.
+                Reply {
+                    status: 502,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }
+            } else {
+                result(&[
+                    item_error("v1", "NoSuchVersion"),
+                    item_deleted("v2"),
+                    item_error("v3", "NoSuchKey"),
+                ])
+            }
+        });
+        client.delete_versions(&versions_of_a(3)).unwrap();
+        let requests = worker.finish_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[test]
+    fn a_request_the_provider_turned_away_does_not_make_absent_versions_deleted() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        let (client, worker) = routed_fixture(move |request| {
+            assert_eq!(request.method, "POST");
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply {
+                    status: 503,
+                    headers: Vec::new(),
+                    body: b"<Error><Code>SlowDown</Code></Error>".to_vec(),
+                }
+            } else {
+                result(&[item_error("v1", "NoSuchVersion"), item_deleted("v2")])
+            }
+        });
+        let error = client.delete_versions(&versions_of_a(2)).unwrap_err();
+        assert_eq!(error.code, "NoSuchVersion");
+        assert_eq!(worker.finish_requests().len(), 2);
+    }
+
+    #[test]
+    fn transient_exact_deletion_failures_stop_within_a_bound_and_name_the_request() {
+        // Refused as a whole every time.
+        let (client, worker) = routed_fixture(|_| Reply {
+            status: 503,
+            headers: Vec::new(),
+            body: b"<Error><Code>SlowDown</Code></Error>".to_vec(),
+        });
+        let error = client.delete_versions(&versions_of_a(3)).unwrap_err();
+        assert!(error.is_retryable());
+        assert!(
+            error.to_string().ends_with(&format!(
+                "[delete_objects POST /fixture-bucket; 3 of 3 versions; sent {} times]",
+                DELETE_RETRIES + 1
+            )),
+            "{error}"
+        );
+        assert_eq!(worker.finish_requests().len(), DELETE_RETRIES + 1);
+
+        // Two versions refused every time inside an HTTP 200 answer.
+        let (client, worker) = routed_fixture(|request| {
+            let items = requested_versions(request)
+                .iter()
+                .map(|version| {
+                    if version == "v1" {
+                        item_deleted(version)
+                    } else {
+                        item_error(version, "SlowDown")
+                    }
+                })
+                .collect::<Vec<_>>();
+            result(&items)
+        });
+        let error = client.delete_versions(&versions_of_a(3)).unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (Some(200), "SlowDown"));
+        assert!(
+            error.to_string().ends_with(&format!(
+                "[delete_objects POST /fixture-bucket; 2 of 3 versions; sent {} times]",
+                DELETE_RETRIES + 1
+            )),
+            "{error}"
+        );
+        let requests = worker.finish_requests();
+        assert_eq!(requests.len(), DELETE_RETRIES + 1);
+        assert_eq!(requested_versions(&requests[0]), ["v1", "v2", "v3"]);
+        for request in &requests[1..] {
+            assert_eq!(requested_versions(request), ["v2", "v3"]);
         }
     }
 
@@ -4119,7 +4437,7 @@ pub(crate) mod tests {
                 client.delete_versions(&versions).unwrap_err().code,
                 "TransportError"
             );
-            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(attempts.load(Ordering::SeqCst), DELETE_RETRIES + 1);
             assert!(worker.finish_requests().is_empty());
         }
         let versions = vec![

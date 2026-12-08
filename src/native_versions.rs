@@ -990,9 +990,14 @@ fn delete_candidates_with_catalog(
                 .push(candidate.clone());
         }
     }
+    // `verified` is the caller's own record of the one complete destination
+    // verification of this source: empty before it, and afterwards what each
+    // repeat compares a fresh destination listing with. Everything else is
+    // read again on every call.
     let verify_registry = |source: &str,
                            objects: &BTreeMap<String, Vec<Value>>,
-                           present: Option<&BTreeMap<(String, String), Value>>|
+                           present: Option<&BTreeMap<(String, String), Value>>,
+                           verified: &mut Option<native_archive::VerifiedHistory>|
      -> Result<Value> {
         let receipt = native_archive::registry_read(client, repo, source)?.ok_or_else(|| {
             Error::message("archive cleanup requires a published canonical registry")
@@ -1024,7 +1029,15 @@ fn delete_candidates_with_catalog(
             ));
         }
         native_archive::verify_coordination(client, repo, &receipt, &proof["coordination"], true)?;
-        native_archive::verify_history(client, &receipt)?;
+        match verified.take() {
+            // Versions are immutable: the destination is the history already
+            // verified version by version when it lists the same rows.
+            Some(history) => {
+                native_archive::confirm_history(client, &receipt, &history)?;
+                *verified = Some(history);
+            }
+            None => *verified = Some(native_archive::verify_history(client, &receipt)?),
+        }
         let mapped = receipt["versions"]
             .as_array()
             .ok_or_else(|| Error::message("invalid canonical registry"))?
@@ -1063,7 +1076,8 @@ fn delete_candidates_with_catalog(
             .into_iter()
             .map(|v| Ok((identity(&v)?, v)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let receipt = verify_registry(source, objects, Some(&present))?;
+        let mut verified = None;
+        let receipt = verify_registry(source, objects, Some(&present), &mut verified)?;
         let mapped = receipt["versions"]
             .as_array()
             .ok_or_else(|| Error::message("invalid canonical registry"))?
@@ -1101,7 +1115,7 @@ fn delete_candidates_with_catalog(
         // The batch helper deletes only these exact IDs and validates every
         // acknowledgement; retries cannot target a replacement generation.
         delete_archive_versions(client, &exact, || {
-            verify_registry(source, objects, Some(&present)).map(|_| ())
+            verify_registry(source, objects, Some(&present), &mut verified).map(|_| ())
         })?;
         for (object, candidates) in objects {
             let existing = existing_by_object.remove(object).unwrap_or_default();
@@ -1123,9 +1137,13 @@ fn delete_candidates_with_catalog(
         }
         // Do not report retirement completion if the canonical archive or its
         // copied versions changed while the source request was in flight.
-        verify_registry(source, objects, Some(&present))?;
-        // Take the source snapshot last: a write during destination HEADs
-        // must remain queued rather than disappearing from an earlier scan.
+        // Without a request nothing was in flight: the verification above is
+        // the one this report rests on, and repeating it proves nothing new.
+        if !exact.is_empty() {
+            verify_registry(source, objects, Some(&present), &mut verified)?;
+        }
+        // Take the source snapshot last: a write during the destination
+        // check must remain queued rather than disappearing from an earlier scan.
         let remaining = client.list_versions(&prefix)?;
         if remaining
             .iter()
@@ -1215,8 +1233,9 @@ fn delete_candidates_with_catalog(
                     .iter()
                     .map(|candidate| string(candidate, "version_id").map(str::to_owned))
                     .collect::<Result<BTreeSet<_>>>()?;
+                let mut verified = None;
                 if !exact.is_empty() {
-                    verify_registry(&source, &objects, None)?;
+                    verify_registry(&source, &objects, None, &mut verified)?;
                 }
                 let mut present = BTreeSet::new();
                 let mut mapped_versions = Vec::new();
@@ -1240,10 +1259,10 @@ fn delete_candidates_with_catalog(
                     }
                 }
                 delete_archive_versions(client, &mapped_versions, || {
-                    verify_registry(&source, &objects, None).map(|_| ())
+                    verify_registry(&source, &objects, None, &mut verified).map(|_| ())
                 })?;
                 if !exact.is_empty() {
-                    verify_registry(&source, &objects, None)?;
+                    verify_registry(&source, &objects, None, &mut verified)?;
                     let remaining = client.list_versions(&remote)?;
                     if remaining.iter().any(|item| {
                         item["Key"] == remote

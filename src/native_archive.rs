@@ -31,6 +31,9 @@ const MAX_PAGES: usize = 100_000;
 const COPY_LIMIT: u64 = 5 * (1 << 30);
 const COPY_PART_SIZE: u64 = 512 * (1 << 20);
 const READ_WORKERS: usize = 16;
+/// HEAD requests of one inventory in flight at once: as many as the client
+/// keeps idle connections for, so that every worker reuses a connection.
+const HEAD_WORKERS: usize = 32;
 /// Repeats of one version's copy after transient failures, each preceded by a
 /// delay and a reconciliation of the destination with the journal.
 const COPY_RETRIES: usize = 5;
@@ -282,7 +285,7 @@ impl Storage for S3Client {
 fn parallel_heads(store: &(impl Storage + Sync), requests: &[Value]) -> Result<Vec<Value>> {
     crate::native_versions::bounded_map_with_workers(
         requests,
-        READ_WORKERS,
+        HEAD_WORKERS,
         false,
         |args: &Value| Ok(store.call("head_object", args, None)?.value),
     )
@@ -1176,54 +1179,56 @@ fn validate_destination(
             "archive destination lost a previously copied object version",
         ));
     }
-    for chunk in actual.chunks(READ_WORKERS) {
-        let mut indices = Vec::new();
-        let mut payloads = Vec::new();
-        let mut requests = Vec::new();
-        for item in chunk {
-            let index = *wanted
-                .get(&identity(item)?)
-                .ok_or_else(|| message("archive destination contains an unknown version"))?;
-            let row = &journal["versions"][index];
-            if item["delete_marker"] != row["delete_marker"] {
-                return Err(message(
-                    "archive destination has a mismatched delete marker",
-                ));
-            }
-            indices.push(index);
-            if row["delete_marker"] != true {
-                payloads.push(index);
-                requests.push(json!({"Bucket":store.bucket(),
-                    "Key":key(store,text(row,"destination_object")?),
-                    "VersionId":text(row,"destination_version_id")?}));
-            }
+    // One request list for the whole inventory: the store's workers take the
+    // next HEAD as soon as one answers instead of waiting for a whole chunk.
+    let mut indices = Vec::with_capacity(actual.len());
+    let mut payloads = Vec::new();
+    let mut requests = Vec::new();
+    for item in &actual {
+        let index = *wanted
+            .get(&identity(item)?)
+            .ok_or_else(|| message("archive destination contains an unknown version"))?;
+        let row = &journal["versions"][index];
+        if item["delete_marker"] != row["delete_marker"] {
+            return Err(message(
+                "archive destination has a mismatched delete marker",
+            ));
         }
-        for (index, info) in payloads.into_iter().zip(checked_heads(store, &requests)?) {
-            let row = &journal["versions"][index];
-            validate_payload_head(
-                &info,
-                text(row, "destination_object")?,
-                text(row, "destination_version_id")?,
-                &row["size"],
-                &row["destination_etag"],
-            )?;
+        indices.push(index);
+        if row["delete_marker"] != true {
+            payloads.push(index);
+            requests.push(json!({"Bucket":store.bucket(),
+                "Key":key(store,text(row,"destination_object")?),
+                "VersionId":text(row,"destination_version_id")?}));
         }
-        for (index, item) in indices.into_iter().zip(chunk) {
-            journal["versions"][index]["destination_last_modified"] =
-                timestamp(&item["LastModified"])?.into();
-        }
+    }
+    for (index, info) in payloads.into_iter().zip(checked_heads(store, &requests)?) {
+        let row = &journal["versions"][index];
+        validate_payload_head(
+            &info,
+            text(row, "destination_object")?,
+            text(row, "destination_version_id")?,
+            &row["size"],
+            &row["destination_etag"],
+        )?;
+    }
+    for (index, item) in indices.into_iter().zip(&actual) {
+        journal["versions"][index]["destination_last_modified"] =
+            timestamp(&item["LastModified"])?.into();
     }
     Ok(actual)
 }
 fn verify_history_with(store: &impl Storage, context: &Value, journal: &mut Value) -> Result<()> {
-    verify_history_mode(store, context, journal, false)
+    verify_history_mode(store, context, journal, false).map(|_| ())
 }
+/// Returns the destination listing rows of the receipt's versions, every
+/// payload among them confirmed by its own HEAD.
 fn verify_history_mode(
     store: &impl Storage,
     context: &Value,
     journal: &mut Value,
     allow_additions: bool,
-) -> Result<()> {
+) -> Result<Vec<Value>> {
     if rows(journal)?.iter().any(|row| {
         row["destination_version_id"]
             .as_str()
@@ -1233,7 +1238,7 @@ fn verify_history_mode(
     }
     let actual = validate_destination(store, context, journal, false, allow_additions)?;
     if allow_additions {
-        return Ok(());
+        return Ok(actual);
     }
     let latest = actual
         .iter()
@@ -1258,7 +1263,7 @@ fn verify_history_mode(
             "archive destination current versions differ from the source snapshot",
         ));
     }
-    Ok(())
+    Ok(actual)
 }
 fn verify_receipt_history_with(
     store: &impl Storage,
@@ -1266,7 +1271,90 @@ fn verify_receipt_history_with(
     receipt: &mut Value,
 ) -> Result<()> {
     let allow_additions = validated_rename_receipt(receipt)?;
-    verify_history_mode(store, context, receipt, allow_additions)
+    verify_history_mode(store, context, receipt, allow_additions).map(|_| ())
+}
+
+/// What one listing row says about a destination version: size, ETag, whether
+/// it is a delete marker and whether it is the current version of its object.
+type HistoryRow = (Value, Value, bool, bool);
+
+/// The destination of one receipt as listed by a verification in which every
+/// payload version also answered its own HEAD. Object versions are immutable,
+/// so a later listing with these exact rows shows the same verified history.
+/// A receipt never names the replaceable `null` generation as a destination:
+/// `validate_receipt` refuses it.
+pub(crate) struct VerifiedHistory {
+    /// Digest of the complete receipt this history was verified against.
+    receipt: String,
+    rows: BTreeMap<(String, String), HistoryRow>,
+    /// A renamed task stays active: versions beyond the receipt's may appear
+    /// and replace its current ones, so only the receipt's rows are compared.
+    additions: bool,
+}
+
+fn history_rows(
+    actual: &[Value],
+    additions: bool,
+) -> Result<BTreeMap<(String, String), HistoryRow>> {
+    let mut rows = BTreeMap::new();
+    for item in actual {
+        let row = (
+            item["Size"].clone(),
+            item["ETag"].clone(),
+            item["delete_marker"] == true,
+            !additions && item["IsLatest"] == true,
+        );
+        if rows.insert(identity(item)?, row).is_some() {
+            return Err(message("S3 history listing repeated an object version"));
+        }
+    }
+    Ok(rows)
+}
+
+fn verified_history_with(
+    store: &impl Storage,
+    context: &Value,
+    receipt: &Value,
+) -> Result<VerifiedHistory> {
+    validate_receipt(receipt, context)?;
+    let additions = validated_rename_receipt(receipt)?;
+    let actual = verify_history_mode(store, context, &mut receipt.clone(), additions)?;
+    let rows = history_rows(&actual, additions)?;
+    Ok(VerifiedHistory {
+        receipt: digest(&canonical(receipt)?),
+        rows,
+        additions,
+    })
+}
+
+/// Confirms that the destination still is the history `verified` describes
+/// by listing it again and comparing every row, without another HEAD of each
+/// version. A different receipt is verified completely instead.
+fn confirm_history_with(
+    store: &impl Storage,
+    context: &Value,
+    receipt: &Value,
+    verified: &VerifiedHistory,
+) -> Result<()> {
+    if verified.receipt != digest(&canonical(receipt)?) {
+        return verified_history_with(store, context, receipt).map(|_| ());
+    }
+    let mut actual = destination_inventory(store, context)?;
+    if verified.additions {
+        let mut kept = Vec::with_capacity(actual.len());
+        for item in actual {
+            if verified.rows.contains_key(&identity(&item)?) {
+                kept.push(item);
+            }
+        }
+        actual = kept;
+    }
+    if history_rows(&actual, verified.additions)? != verified.rows {
+        return Err(message(
+            "archive destination history changed after it was verified",
+        ));
+    }
+    Ok(())
 }
 fn validated_rename_receipt(receipt: &Value) -> Result<bool> {
     if receipt.get("migration_kind").is_none() {
@@ -1283,10 +1371,19 @@ fn validated_rename_receipt(receipt: &Value) -> Result<bool> {
     crate::archive_migration::validate(&path, receipt)?;
     Ok(crate::archive_migration::is_task_rename(receipt))
 }
-pub(crate) fn verify_history(client: &S3Client, receipt: &Value) -> Result<()> {
-    let context = context(client, receipt)?;
-    validate_receipt(receipt, &context)?;
-    verify_receipt_history_with(client, &context, &mut receipt.clone())
+/// Verifies the complete destination history of `receipt`, one HEAD for each
+/// payload version, and returns what a later `confirm_history` compares.
+pub(crate) fn verify_history(client: &S3Client, receipt: &Value) -> Result<VerifiedHistory> {
+    verified_history_with(client, &context(client, receipt)?, receipt)
+}
+/// Confirms by one listing that the destination of `receipt` is unchanged
+/// since `verified`. See `confirm_history_with`.
+pub(crate) fn confirm_history(
+    client: &S3Client,
+    receipt: &Value,
+    verified: &VerifiedHistory,
+) -> Result<()> {
+    confirm_history_with(client, &context(client, receipt)?, receipt, verified)
 }
 fn verify_cancel_source_with(store: &impl Storage, context: &Value, receipt: &Value) -> Result<()> {
     validate_receipt(receipt, context)?;

@@ -606,11 +606,13 @@ mod tests {
     #[cfg(not(feature = "test-storage"))]
     #[test]
     fn production_build_rejects_filesystem_storage() {
-        let mut config = Config::default();
-        config.s3 = Some(S3Config {
-            url: "/tmp/test-storage".to_owned(),
-            endpoint_url: None,
-        });
+        let config = Config {
+            s3: Some(S3Config {
+                url: "/tmp/test-storage".to_owned(),
+                endpoint_url: None,
+            }),
+            ..Config::default()
+        };
         assert!(config.validate().is_err());
     }
 }
