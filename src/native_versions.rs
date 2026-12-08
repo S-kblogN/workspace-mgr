@@ -586,8 +586,15 @@ pub(crate) fn read(
                 let response = loop {
                     match client.get_to_file(&args, &destination) {
                         Ok(response) => break Ok(response),
-                        Err(error) if error.is_retryable() && attempt < 2 => {
+                        Err(error) if error.is_retryable() && attempt < 4 => {
+                            // Sixteen workers repeating at once is what an
+                            // overloaded provider rejects again; spread them.
                             attempt += 1;
+                            std::thread::sleep(crate::native_s3::retry_delay(
+                                attempt,
+                                std::time::Duration::from_millis(500),
+                                std::time::Duration::from_secs(8),
+                            ));
                         }
                         Err(error) => break Err(error),
                     }

@@ -73,6 +73,13 @@ on it. Compressed Git usage accounting retains `pack.threads=1`: changing its
 packing result would also change quota approval decisions. These are correctness
 constraints, not unchecked performance shortcuts.
 
+Archive and task-rename publication copies up to 16 versions of different
+objects at once (`COPY_WORKERS`), one standard S3 `CopyObject` request each.
+The versions of one object, delete markers, multipart copies and versions over
+256 MiB are written one at a time, so an object's history keeps its order. One
+Git claim read covers a batch, and the journal is saved once before a batch is
+sent and once after its answers.
+
 ## Shared exact-version verification
 
 Schema 2 manifests record a verified association between raw-byte SHA256 and an

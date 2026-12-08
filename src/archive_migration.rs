@@ -223,7 +223,10 @@ pub fn prepare(
 ) -> Result<Vec<Value>> {
     let mut completed = Vec::new();
     let mut proof_client = None;
-    for (path, mut receipt) in receipts(repo, scopes)? {
+    let receipts = receipts(repo, scopes)?;
+    let mut progress = crate::progress::Progress::new("archive storage tasks", receipts.len());
+    for (path, mut receipt) in receipts {
+        progress.tick(completed.len());
         let source = text(&receipt, "source")?.to_owned();
         let destination = text(&receipt, "destination")?.to_owned();
         let existing = repo.run_unchecked(["show", &format!("{base}:{path}")])?;

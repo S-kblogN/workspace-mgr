@@ -5,6 +5,14 @@ pub enum Error {
     #[error("{0}")]
     Message(String),
 
+    /// A provider or connection failure that may succeed when repeated. It
+    /// prints exactly like a message; only a caller that owns a recovery
+    /// protocol for the failed operation may act on the distinction.
+    /// `unanswered` says the request may have reached the provider without a
+    /// usable answer coming back, so a write may still take effect later.
+    #[error("{detail}")]
+    Transient { detail: String, unanswered: bool },
+
     #[error("failed to read or write {path}: {source}")]
     Io {
         path: PathBuf,
@@ -51,6 +59,33 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn message(message: impl Into<String>) -> Self {
         Self::Message(message.into())
+    }
+
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient { .. })
+    }
+
+    /// The same failure, known to have come from a request that cannot leave
+    /// a write pending, such as a read.
+    pub fn settled(self) -> Self {
+        match self {
+            Self::Transient { detail, .. } => Self::Transient {
+                detail,
+                unanswered: false,
+            },
+            other => other,
+        }
+    }
+
+    /// A transient failure after which the outcome of a write is unknown.
+    pub fn is_unanswered(&self) -> bool {
+        matches!(
+            self,
+            Self::Transient {
+                unanswered: true,
+                ..
+            }
+        )
     }
 }
 

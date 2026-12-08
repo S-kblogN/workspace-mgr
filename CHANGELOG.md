@@ -5,6 +5,87 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.13] - 2026-12-08
+
+### Fixed
+
+- A stalled S3 request is ended much sooner than the 30-minute whole-request
+  limit. Request headers must be sent within 60 seconds. Response headers must
+  arrive within 2 minutes for a read, 5 minutes for a small write, and two
+  minutes plus one second per MiB for a server-side copy of a known size.
+- Archive and task-rename publication repeats a version copy that failed
+  transiently, up to five times per version with increasing delays, instead of
+  failing the whole publication on one dropped connection or HTTP 503 among
+  thousands of copies. Before each repeat it reconciles the
+  destination with the private journal exactly as a later invocation would,
+  so a copy whose response was lost is adopted rather than written twice.
+  When the outcome of the failed write is unknown, it waits as long as a copy
+  of that size can take and reconciles a second time before repeating, and
+  checks the destination again right after the repeat. A delete marker whose
+  outcome is unknown is adopted when present and never written again in the
+  same invocation.
+- A Git claim read made for an archive write is repeated when Git cannot reach
+  the remote; an answer that differs from the claim stays final.
+- A buffered S3 request body of 64 KiB or more waits up to one second for the
+  provider's go-ahead (`Expect: 100-continue`) before it is sent. A provider that refuses a
+  request from its headers alone, as Backblaze B2 does for the `If-None-Match`
+  condition of a registry receipt, closes the connection without reading the
+  body; with a large receipt, such as the one of a task with thousands of
+  versions, that ended in a broken pipe which hid the answer, so the
+  unconditional fallback was never reached and publication failed every time.
+- Archive registry publication repeats the write of a registry receipt, up
+  to four times with increasing delays, when the provider is known not to
+  have applied it: it answered as busy, or the connection broke while the
+  request was still being sent. A broken pipe is now recognised as such a
+  failure. A write whose outcome is unknown is still left to the next
+  publication, which first reads what is there.
+- Buffered S3 reads (HEAD, GET and listings) repeat a transient failure up to
+  four times with backoff and jitter, and managed-storage downloads back off
+  between their repeats. This covers `refresh` prefetch and archive
+  eligibility checks over many tasks.
+- An unsuccessful S3 response whose body is not XML keeps its HTTP status
+  instead of being reported as an invalid XML response.
+
+### Changed
+
+- Archive and task-rename publication copies up to 16 versions of different
+  objects at once, each with one standard S3 `CopyObject` request, instead of
+  one version at a time; the copy of a history of thousands of small objects
+  was bound by one network round trip after another. The versions of one
+  object, delete markers and versions over 256 MiB are still written one at a
+  time in their order. Every answer of a batch is journaled before a failure
+  is reported, and a version whose answer was lost is adopted by the
+  ownership token its copy carries, also when several are pending. An
+  interrupted copy that left several versions pending must be continued with
+  this version or later; an earlier version refuses it without writing.
+- A continued archive copy that finds writes of an earlier attempt unanswered
+  waits until they have had the time to land, counted from the journal's last
+  save, which now precedes every request that creates a version, and looks
+  again before it sends anything a second time. A version sent twice without
+  an answer is looked for once more after the second, also across attempts.
+- The S3 client keeps up to 32 idle connections for reuse instead of 3, so
+  that 16 concurrent requests do not open most of their connections anew.
+- While versions are being copied, a payload copy reuses the remote's answer
+  about its Git copy claim for up to 10 seconds, by both the monotonic and the
+  wall clock, instead of asking Git before every version; one Git round trip
+  per version made up most of the time of a copy of thousands of small
+  versions. Should the claim be removed or replaced out of band, payload
+  copies started within those 10 seconds are still sent, each carrying the
+  transaction token that `archive cancel` cleans up by. The first and final
+  check of a copy, a delete marker and a multipart completion always ask the
+  remote, and every local check still runs before each write.
+- Errors from buffered S3 calls and from failed connections name the request:
+  operation, method, object path, version or upload identifiers and, when it
+  was repeated, how many times it was sent. They include the provider request
+  ID from the response headers when the body carries none.
+- A failed managed-storage prefetch suggests checking credentials and provider
+  caps only for a refusal. A transient provider or connection failure says so.
+- Long archive publication reports progress on stderr every 30 seconds, by
+  task and by copied version, and reports each copy retry. Operations that
+  finish sooner print nothing.
+- A connection that the local system refuses (permission denied) is reported
+  as `TransportRefused` and is not repeated.
+
 ## [0.8.12] - 2026-12-07
 
 ### Changed
