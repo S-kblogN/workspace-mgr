@@ -5,6 +5,7 @@
 //! every other number is an `f64`, mappings keep insertion order, and a local
 //! tag wraps the value it is applied to.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
@@ -162,11 +163,108 @@ impl Serialize for TaggedValue {
     }
 }
 
-/// A mapping in insertion order. Lookups are linear: the documents read here
-/// have a handful of keys per mapping.
-#[derive(Clone, Debug, Default)]
+/// A mapping in insertion order.
+///
+/// A small mapping is searched entry by entry. From [`INDEXED_FROM`] entries
+/// on, the positions of scalar keys are also kept in hash tables, so that
+/// reading a mapping of many keys (each key is looked up for a duplicate)
+/// stays linear in its size. Keys that are sequences, mappings or tagged
+/// values are still compared one by one.
+#[derive(Clone, Default)]
 pub(crate) struct Mapping {
     entries: Vec<(Value, Value)>,
+    index: Option<Box<KeyIndex>>,
+}
+
+/// The number of entries from which a mapping keeps a [`KeyIndex`].
+const INDEXED_FROM: usize = 16;
+
+/// From each key of a mapping to its position in `entries`.
+#[derive(Clone, Default)]
+struct KeyIndex {
+    strings: HashMap<String, usize>,
+    scalars: HashMap<ScalarKey, usize>,
+    /// The positions of the keys that are not scalars.
+    others: Vec<usize>,
+}
+
+/// A null, boolean or number key, equal exactly when the values are.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ScalarKey {
+    Null,
+    Bool(bool),
+    PosInt(u64),
+    NegInt(i64),
+    /// The bits of the float, one pattern for every NaN and one for zero.
+    Float(u64),
+}
+
+enum KeyRef<'a> {
+    String(&'a str),
+    Scalar(ScalarKey),
+    Other,
+}
+
+fn key_ref(key: &Value) -> KeyRef<'_> {
+    match key {
+        Value::String(string) => KeyRef::String(string),
+        Value::Null => KeyRef::Scalar(ScalarKey::Null),
+        Value::Bool(boolean) => KeyRef::Scalar(ScalarKey::Bool(*boolean)),
+        Value::Number(Number(N::PosInt(value))) => KeyRef::Scalar(ScalarKey::PosInt(*value)),
+        Value::Number(Number(N::NegInt(value))) => KeyRef::Scalar(ScalarKey::NegInt(*value)),
+        Value::Number(Number(N::Float(value))) => {
+            let value = if value.is_nan() {
+                f64::NAN
+            } else if *value == 0.0 {
+                0.0
+            } else {
+                *value
+            };
+            KeyRef::Scalar(ScalarKey::Float(value.to_bits()))
+        }
+        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(_) => KeyRef::Other,
+    }
+}
+
+impl KeyIndex {
+    fn add(&mut self, key: &Value, position: usize) {
+        match key_ref(key) {
+            KeyRef::String(string) => {
+                self.strings.insert(string.to_owned(), position);
+            }
+            KeyRef::Scalar(scalar) => {
+                self.scalars.insert(scalar, position);
+            }
+            KeyRef::Other => self.others.push(position),
+        }
+    }
+
+    fn forget(&mut self, key: &Value, position: usize) {
+        match key_ref(key) {
+            KeyRef::String(string) => {
+                self.strings.remove(string);
+            }
+            KeyRef::Scalar(scalar) => {
+                self.scalars.remove(&scalar);
+            }
+            KeyRef::Other => self.others.retain(|other| *other != position),
+        }
+    }
+
+    /// Records that the entry at `from` is now at `to`.
+    fn moved(&mut self, key: &Value, from: usize, to: usize) {
+        self.forget(key, from);
+        self.add(key, to);
+    }
+}
+
+impl fmt::Debug for Mapping {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter
+            .debug_struct("Mapping")
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 impl Mapping {
@@ -179,7 +277,7 @@ impl Mapping {
         match self.position(&key) {
             Some(index) => Some(std::mem::replace(&mut self.entries[index].1, value)),
             None => {
-                self.entries.push((key, value));
+                self.push(key, value);
                 None
             }
         }
@@ -203,9 +301,15 @@ impl Mapping {
 
     /// Removes an entry; the last entry takes its place.
     pub(crate) fn remove<I: Index>(&mut self, index: I) -> Option<Value> {
-        index
-            .position_in(self)
-            .map(|position| self.entries.swap_remove(position).1)
+        let position = index.position_in(self)?;
+        let (key, value) = self.entries.swap_remove(position);
+        if let Some(index) = &mut self.index {
+            index.forget(&key, position);
+            if let Some((moved, _)) = self.entries.get(position) {
+                index.moved(moved, self.entries.len(), position);
+            }
+        }
+        Some(value)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -224,23 +328,56 @@ impl Mapping {
         self.entries.iter().map(|(key, _)| key)
     }
 
+    /// Appends an entry whose key is not in the mapping.
+    fn push(&mut self, key: Value, value: Value) {
+        let position = self.entries.len();
+        match &mut self.index {
+            Some(index) => index.add(&key, position),
+            None if position + 1 >= INDEXED_FROM => {
+                let mut index = Box::<KeyIndex>::default();
+                for (position, (existing, _)) in self.entries.iter().enumerate() {
+                    index.add(existing, position);
+                }
+                index.add(&key, position);
+                self.index = Some(index);
+            }
+            None => {}
+        }
+        self.entries.push((key, value));
+    }
+
     fn position(&self, key: &Value) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|(existing, _)| existing == key)
+        let Some(index) = &self.index else {
+            return self
+                .entries
+                .iter()
+                .position(|(existing, _)| existing == key);
+        };
+        match key_ref(key) {
+            KeyRef::String(string) => index.strings.get(string).copied(),
+            KeyRef::Scalar(scalar) => index.scalars.get(&scalar).copied(),
+            KeyRef::Other => index
+                .others
+                .iter()
+                .copied()
+                .find(|position| self.entries[*position].0 == *key),
+        }
     }
 
     fn position_of_str(&self, key: &str) -> Option<usize> {
-        self.entries.iter().position(
-            |(existing, _)| matches!(existing, Value::String(existing) if existing == key),
-        )
+        match &self.index {
+            Some(index) => index.strings.get(key).copied(),
+            None => self.entries.iter().position(
+                |(existing, _)| matches!(existing, Value::String(existing) if existing == key),
+            ),
+        }
     }
 
     fn entry_or_null(&mut self, key: Value) -> &mut Value {
         let position = match self.position(&key) {
             Some(position) => position,
             None => {
-                self.entries.push((key, Value::Null));
+                self.push(key, Value::Null);
                 self.entries.len() - 1
             }
         };
@@ -290,7 +427,7 @@ impl<'de> Deserialize<'de> for Mapping {
                         return Err(de::Error::custom(DuplicateKey(&key)));
                     }
                     let value = data.next_value()?;
-                    mapping.entries.push((key, value));
+                    mapping.push(key, value);
                 }
                 Ok(mapping)
             }

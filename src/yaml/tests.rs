@@ -5,8 +5,9 @@
 //! fixtures of the test suite and edge cases of scalar resolution, quoting,
 //! structure, tags, anchors, streams and syntax errors) and of values to
 //! write. The same functions now run with this module and must give the
-//! recorded results. The few documents that the new parser reads differently
-//! carry both results and the reason, and a test counts them.
+//! recorded results. The few documents that the new parser reads differently,
+//! and the strings written differently, carry both results and the reason,
+//! and a test counts them.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -838,16 +839,19 @@ pub(crate) fn tagged_cases() -> Vec<(String, String)> {
     cases
 }
 
-/// Why a document is read otherwise than `serde_yaml` read it, and how many
-/// recorded documents each reason covers.
-const EXPECTED_DIFFERENCES: [(&str, usize); 9] = [
+/// Why a document is read otherwise than `serde_yaml` read it, or written
+/// back otherwise, and how many recorded documents each reason covers.
+const EXPECTED_DIFFERENCES: [(&str, usize); 12] = [
     ("a block scalar header no more indented than its parent", 4),
-    ("a byte order mark", 3),
-    ("a comment directly after a quoted scalar", 3),
+    ("a byte order mark before a document of several lines", 2),
+    ("a comment that nothing separates from what it follows", 9),
     ("a document end marker alone is an empty document", 2),
+    ("a string with U+2028 or U+2029 is written escaped", 5),
+    ("a surrogate pair escape is read as one character", 3),
     ("a tab where indentation or a token is expected", 12),
-    ("an anchor name may contain a colon", 1),
-    ("an indicator character alone or leading a plain scalar", 27),
+    ("a tag with an exclamation mark after its handle", 4),
+    ("an anchor name runs to the next space or flow indicator", 6),
+    ("an indicator character alone or leading a plain scalar", 36),
     ("an unescaped U+2028 or U+2029 is refused", 7),
     ("an unknown or malformed directive is ignored", 4),
 ];
@@ -903,6 +907,13 @@ fn strings_are_written_as_recorded() {
             .map(|written| written.as_str().unwrap())
             .collect();
         assert_eq!(string_case(text), expected, "{text:?}");
+        // The one kind of string written otherwise than `serde_yaml` wrote
+        // it, which is recorded next to what is written now.
+        assert_eq!(
+            !line["serde_yaml"].is_null(),
+            text.contains(['\u{2028}', '\u{2029}']),
+            "{text:?}"
+        );
     }
 }
 
@@ -924,7 +935,10 @@ fn reports_and_tagged_values_are_written_as_recorded() {
 
 /// The documents `serde_yaml` read otherwise are syntax that libyaml (YAML
 /// 1.1) and the parser used now (YAML 1.2) scan differently. None is written
-/// by DVC or by this program. A change of this list is a change of behaviour.
+/// by DVC or by this program. The recorded documents are examples of each
+/// kind, found by comparing the two libraries over generated documents; a
+/// kind that is not here has not been found, which is not to say there is
+/// none. A change of this list is a change of behaviour.
 #[test]
 fn documents_read_differently_from_serde_yaml_are_the_recorded_ones() {
     let mut reasons = BTreeMap::<String, usize>::new();
@@ -1043,11 +1057,60 @@ fn an_unescaped_line_or_paragraph_separator_is_refused() {
     }
     let read: Value = yaml::from_str("k: \"a\\u2028b\\Lc\\Pd\"\n").unwrap();
     assert_eq!(read["k"].as_str(), Some("a\u{2028}b\u{2028}c\u{2029}d"));
-    // What is written for such a string is unchanged, and is refused when
-    // read back.
-    let written = yaml::to_string(&["a\u{2028}b"]).unwrap();
-    assert_eq!(written, "- 'a\u{2028}  b'\n");
-    assert!(yaml::from_str::<Value>(&written).is_err());
+}
+
+/// `serde_yaml` wrote U+2028 and U+2029 unescaped, in a single-quoted or
+/// block scalar. This module refuses them in that form, so it writes them
+/// escaped, as U+0085 always was. That is the one place where the text
+/// written differs from what `serde_yaml` wrote.
+#[test]
+fn a_string_with_a_unicode_line_break_is_written_escaped() {
+    assert_eq!(
+        yaml::to_string(&["a\u{2028}b", "a\u{2029}b", "a\u{85}b"]).unwrap(),
+        "- \"a\\Lb\"\n- \"a\\Pb\"\n- \"a\\Nb\"\n"
+    );
+    assert_eq!(
+        yaml::to_string(&BTreeMap::from([("a\u{2028}b", "x\ny\u{2029}z\n")])).unwrap(),
+        "? \"a\\Lb\"\n: \"x\\ny\\Pz\\n\"\n"
+    );
+}
+
+/// What is written is read back as the same value: normalizing, importing
+/// and rewriting a pointer all read the text they have just written.
+#[test]
+fn a_written_value_is_read_back_unchanged() {
+    let mut texts: Vec<String> = golden("string")
+        .iter()
+        .map(|line| line["text"].as_str().unwrap().to_owned())
+        .collect();
+    for special in [
+        '\u{85}', '\u{2028}', '\u{2029}', '\u{feff}', '\r', '\t', '\0', '\u{a0}',
+    ] {
+        for shape in [
+            "a@b", "@", "@a", "a@", "a@@b", "a @ b", "a\n@b", "a@\nb\n", "'@'", "- @: #",
+        ] {
+            texts.push(shape.replace('@', &special.to_string()));
+        }
+    }
+    for text in &texts {
+        let string = Value::String(text.clone());
+        let mut as_value = yaml::Mapping::new();
+        as_value.insert(Value::String("k".into()), string.clone());
+        let mut as_key = yaml::Mapping::new();
+        as_key.insert(string.clone(), Value::Sequence(vec![string.clone()]));
+        for value in [
+            string.clone(),
+            Value::Sequence(vec![string.clone(), string.clone()]),
+            Value::Mapping(as_value),
+            Value::Mapping(as_key),
+        ] {
+            let written = yaml::to_string(&value).unwrap();
+            let read = yaml::from_str::<Value>(&written)
+                .unwrap_or_else(|error| panic!("{text:?} written as {written:?}: {error}"));
+            assert_eq!(read, value, "{text:?} written as {written:?}");
+            assert_eq!(yaml::to_string(&read).unwrap(), written, "{text:?}");
+        }
+    }
 }
 
 /// libyaml also ended a line at U+0085 and read it as a line feed.
@@ -1055,4 +1118,225 @@ fn an_unescaped_line_or_paragraph_separator_is_refused() {
 fn a_next_line_character_ends_a_line() {
     let read: Value = yaml::from_str("a: 1\u{85}b: 'x\u{85}  y'\u{85}").unwrap();
     assert_eq!(dump(&read), "{\"a\" => u1, \"b\" => \"x y\"}");
+}
+
+/// libyaml skipped a byte order mark that starts a line between two tokens,
+/// and counted a column for it; anywhere else the mark was text.
+#[test]
+fn a_byte_order_mark_between_tokens_is_skipped_and_counts_a_column() {
+    let read = |text: &str| {
+        yaml::from_str::<Value>(text)
+            .map(|value| dump(&value))
+            .map_err(|error| error.to_string())
+    };
+    let pointer = "outs:\n- md5: 0123456789abcdef0123456789abcdef\n  size: 19\n  path: a.bin\n";
+    let expected = read(pointer).unwrap();
+    for text in [
+        format!("{pointer}\u{feff}"),
+        format!("{pointer}\u{feff}\n"),
+        format!("{pointer}\u{feff}  \n\u{feff}# c\n"),
+        pointer.replace("\n  size", "\n\u{feff}\n  size"),
+        pointer.replace("\n  size", "\n\u{feff} # c\n  size"),
+        // One column for the mark and one space: the indentation of `md5`.
+        pointer.replace("\n  size", "\n\u{feff} size"),
+        format!("\u{feff}{pointer}"),
+        format!("# c\n\u{feff}{pointer}"),
+    ] {
+        assert_eq!(read(&text).as_deref(), Ok(expected.as_str()), "{text:?}");
+    }
+    for (text, expected) in [
+        ("a: 1\n\u{feff}\nb: 2\n", "{\"a\" => u1, \"b\" => u2}"),
+        ("a: |\n  x\n\u{feff}\n", "{\"a\" => \"x\\n\"}"),
+        (
+            "a: |\n x\n\u{feff}# c\nb: 2\n",
+            "{\"a\" => \"x\\n\", \"b\" => u2}",
+        ),
+        ("---\n\u{feff}\n...\n", "~"),
+        ("!!str\n\u{feff}\n", "\"\""),
+        ("a:\n\u{feff} b: 1\n", "{\"a\" => {\"b\" => u1}}"),
+        ("a:\n\u{feff}- 1\n\u{feff}- 2\n", "{\"a\" => [u1, u2]}"),
+        ("[a,\n\u{feff}b]\n", "[\"a\", \"b\"]"),
+        // A block scalar ends at the mark.
+        (
+            "a:\n  b: |\n    x\n\u{feff} c: 1\n",
+            "{\"a\" => {\"b\" => \"x\\n\", \"c\" => u1}}",
+        ),
+        ("a:\n\u{feff} |\n  x\n", "{\"a\" => \"x\\n\"}"),
+        // The mark before the document counted a column where that was
+        // readable, and is skipped where it was not.
+        ("\u{feff}a:\n b:\n", "{\"a\" => ~, \"b\" => ~}"),
+        ("\u{feff}a:\nb:\n", "{\"a\" => ~, \"b\" => ~}"),
+        ("\u{feff}\u{feff}a: 1\n", "{\"\\u{feff}a\" => u1}"),
+        // Text: inside a scalar, or where a token starts after the first
+        // column.
+        ("a: 'x\n\u{feff}\n y'\n", "{\"a\" => \"x \\u{feff} y\"}"),
+        ("[a\n\u{feff}\n]\n", "[\"a \\u{feff}\"]"),
+        ("a\n\u{feff}b\n", "\"a \\u{feff}b\""),
+        ("a: \u{feff}b\n", "{\"a\" => \"\\u{feff}b\"}"),
+        ("a:\n \u{feff}b: 2\n", "{\"a\" => {\"\\u{feff}b\" => u2}}"),
+    ] {
+        assert_eq!(read(text).as_deref(), Ok(expected), "{text:?}");
+    }
+    // Refused by libyaml: the column of the mark puts the key out of line,
+    // or the scalar before the mark has ended and another follows.
+    for text in [
+        "a: 1\n\u{feff}b: 2\n",
+        "---\n\u{feff}a: 1\nb: 2\n",
+        "a: x\n\u{feff}y\n",
+        "a: 1\n\u{feff}...\n",
+        "a: 1\n\u{feff}---\nb: 2\n",
+        "a: |\n x\n\u{feff} y\n",
+        "a: >\n\u{feff}-  t\n\n  u\n",
+        "a: |\n\u{feff} x\n",
+        "a: |\n  x\n\u{feff}\n  y\n",
+        "- a\n\u{feff}  b\n",
+        "a: 1\n\u{feff}\rb: |\r  x\r\u{feff} y\r",
+    ] {
+        assert!(read(text).is_err(), "{text:?} read as {:?}", read(text));
+    }
+    // Marks on consecutive lines are rewritten together; each other place
+    // costs a pass over the text before it, and their number is limited.
+    let run = "\u{feff}\n\u{feff} # c\r\n\n# c\r\u{feff}\r".repeat(300);
+    assert_eq!(
+        read(&format!("a: 1\n{run}b: 2\n")).unwrap(),
+        "{\"a\" => u1, \"b\" => u2}"
+    );
+    let places = |count: usize| -> String {
+        let marks = (0..count).map(|index| format!("{}\nk{index}: 1\n", '\u{feff}'));
+        format!("a: 1\n{}", marks.collect::<String>())
+    };
+    assert!(read(&places(256)).is_ok());
+    assert_eq!(
+        read(&places(257)).err().as_deref(),
+        Some("byte order marks in more than 256 places between the tokens of a document")
+    );
+}
+
+/// A large mapping keeps an index of its keys. It must find, replace and
+/// remove exactly what the search of a small one does, in the same order.
+#[test]
+fn a_large_mapping_behaves_as_a_small_one() {
+    let key = |index: usize| match index % 7 {
+        0 => Value::String(format!("k{index}")),
+        1 => Value::Number((index as u64).into()),
+        2 => Value::Number((-(index as i64)).into()),
+        3 => Value::Number((index as f64 + 0.5).into()),
+        4 => Value::Sequence(vec![Value::Number(index.into())]),
+        5 => Value::String(index.to_string()),
+        _ => Value::Tagged(Box::new(yaml::value::TaggedValue {
+            tag: yaml::value::Tag::new("t"),
+            value: Value::Number(index.into()),
+        })),
+    };
+    for size in [0, 1, 15, 16, 17, 40, 300] {
+        let mut mapping = yaml::Mapping::new();
+        let mut model: Vec<(Value, Value)> = Vec::new();
+        for index in 0..size {
+            assert_eq!(
+                mapping.insert(key(index), Value::Number(index.into())),
+                None
+            );
+            model.push((key(index), Value::Number(index.into())));
+        }
+        for extra in [Value::Null, Value::Bool(true), Value::Bool(false)] {
+            assert!(!mapping.contains_key(&extra));
+            assert_eq!(mapping.insert(extra.clone(), Value::Null), None);
+            assert_eq!(
+                mapping.insert(extra.clone(), "again".into()),
+                Some(Value::Null)
+            );
+            model.push((extra, "again".into()));
+        }
+        let check = |mapping: &yaml::Mapping, model: &[(Value, Value)]| {
+            assert_eq!(mapping.len(), model.len());
+            assert!(
+                mapping
+                    .iter()
+                    .eq(model.iter().map(|(key, value)| (key, value)))
+            );
+            for (key, value) in model {
+                assert_eq!(mapping.get(key), Some(value), "{key:?}");
+                if let Value::String(text) = key {
+                    assert_eq!(mapping.get(text.as_str()), Some(value));
+                }
+            }
+            for absent in [
+                Value::String("absent".into()),
+                Value::String("1".repeat(9)),
+                Value::Number(1e9.into()),
+                Value::Number(u64::MAX.into()),
+                Value::Sequence(vec![]),
+                Value::String("true".into()),
+            ] {
+                assert_eq!(mapping.get(&absent), None, "{absent:?}");
+            }
+        };
+        check(&mapping, &model);
+        // A float key is found by an equal float only, zero by either zero.
+        mapping.insert(Value::Number(0.0.into()), "zero".into());
+        model.push((Value::Number(0.0.into()), "zero".into()));
+        assert_eq!(
+            mapping.get(Value::Number((-0.0).into())),
+            Some(&"zero".into())
+        );
+        mapping.insert(Value::Number(f64::NAN.into()), "nan".into());
+        model.push((Value::Number(f64::NAN.into()), "nan".into()));
+        assert_eq!(
+            mapping.get(Value::Number((-f64::NAN).into())),
+            Some(&"nan".into())
+        );
+        check(&mapping, &model);
+        assert_eq!(mapping.clone(), mapping);
+        // Removal moves the last entry into the place of the removed one.
+        let mut position = 0;
+        while position < model.len() {
+            let (removed, value) = model.swap_remove(position);
+            assert_eq!(mapping.remove(&removed), Some(value));
+            assert_eq!(mapping.remove(&removed), None);
+            check(&mapping, &model);
+            position += 3;
+        }
+        for (key, value) in model.clone() {
+            assert_eq!(mapping.insert(key, Value::Null), Some(value));
+        }
+        while let Some((key, _)) = model.pop() {
+            assert_eq!(mapping.remove(&key), Some(Value::Null));
+        }
+        assert!(mapping.is_empty());
+        mapping.insert("after".into(), "x".into());
+        assert_eq!(mapping.get("after"), Some(&"x".into()));
+    }
+}
+
+/// Reading a mapping looks every key up for a duplicate. With a search of
+/// the entries that took 24 seconds for 100,000 keys in a release build; it
+/// takes a fraction of a second with the index.
+#[test]
+fn a_mapping_of_many_keys_is_read_in_linear_time() {
+    let count = 60_000;
+    let mut text = String::new();
+    for index in 0..count {
+        writeln!(text, "k{index}: &a{index} v").unwrap();
+        writeln!(text, "{index}: *a{index}").unwrap();
+    }
+    let started = std::time::Instant::now();
+    let value: Value = yaml::from_str(&text).unwrap();
+    let mapping = value.as_mapping().unwrap();
+    assert_eq!(mapping.len(), 2 * count);
+    assert_eq!(value["k59999"].as_str(), Some("v"));
+    assert_eq!(value[59_999].as_str(), Some("v"));
+    assert_eq!(yaml::to_string(&value).unwrap().lines().count(), 2 * count);
+    let error = yaml::from_str::<Value>(&format!("{text}k7: again\n")).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("duplicate entry with key \"k7\"")
+    );
+    let error = yaml::from_str::<Value>(&format!("{text}7: again\n")).unwrap_err();
+    assert!(error.to_string().starts_with("duplicate entry with key 7"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
 }

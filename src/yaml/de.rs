@@ -14,7 +14,7 @@ use serde::de::{
 };
 
 use super::error::{Error, Mark};
-use super::loader::{Document, Event, Loader, Scalar, ScalarStyle};
+use super::loader::{Document, Event, Loader, Scalar, ScalarStyle, with_skipped_marks_rewritten};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -31,8 +31,9 @@ pub(crate) fn from_str<T: DeserializeOwned>(input: &str) -> Result<T> {
     // read as a line feed in every place, so it is one here. The other two
     // were kept in a scalar that ran over them, which a replacement cannot
     // reproduce, and reading them as text would change such a scalar without
-    // notice (the text written here for a string that holds one would come
-    // back with the indentation in it). They are refused instead.
+    // notice (what `serde_yaml` wrote for a string that holds one would come
+    // back with the indentation in it). They are refused instead, and the
+    // emitter writes them escaped.
     if let Some(found) = input
         .chars()
         .find(|ch| matches!(ch, '\u{2028}' | '\u{2029}'))
@@ -46,6 +47,11 @@ pub(crate) fn from_str<T: DeserializeOwned>(input: &str) -> Result<T> {
         std::borrow::Cow::Owned(input.replace('\u{85}', "\n"))
     } else {
         std::borrow::Cow::Borrowed(input)
+    };
+    // libyaml also skipped a byte order mark between tokens.
+    let input = match with_skipped_marks_rewritten(&input)? {
+        std::borrow::Cow::Borrowed(_) => input,
+        std::borrow::Cow::Owned(rewritten) => std::borrow::Cow::Owned(rewritten),
     };
     let mut loader = Loader::new(&input);
     let Some(document) = loader.next_document() else {

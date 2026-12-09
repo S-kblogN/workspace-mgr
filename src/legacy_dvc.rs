@@ -1033,6 +1033,43 @@ mod tests {
         }
     }
 
+    /// Every pointer is normalized and then read from the normalized text,
+    /// so what normalization writes must be something this program reads.
+    #[test]
+    fn a_normalized_pointer_is_read_back_whatever_its_path_holds() {
+        for path in [
+            "a\u{2028}b.bin",
+            "a\u{2029}b.bin",
+            "a\u{85}b.bin",
+            "a\u{feff}b.bin",
+            "\u{feff}",
+            "a\tb\u{a0}c 😀.bin",
+        ] {
+            let escaped: String = path
+                .chars()
+                .map(|ch| format!("\\U{:08X}", ch as u32))
+                .collect();
+            let raw = format!(
+                "outs:\n- md5: 0123456789abcdef0123456789abcdef\n  size: 19\n  hash: md5\n  path: \"{escaped}\"\n  cloud:\n    research-data:\n      version_id: source-0\n"
+            );
+            assert_eq!(parse_document(&raw, "data.dvc").unwrap().outs[0].path, path);
+            let normalized =
+                normalize_remote_binding(&raw, "data.dvc", Some("research-data")).unwrap();
+            let document = parse_document(&normalized, "data.dvc").unwrap();
+            assert_eq!(document.outs[0].path, path, "{normalized:?}");
+            assert_eq!(document.outs[0].version_id.as_deref(), Some("source-0"));
+            assert_eq!(
+                normalize_remote_binding(&normalized, "data.dvc", Some("workspace-mgr")).unwrap(),
+                normalized
+            );
+            assert_eq!(
+                normalize_remote_binding(&normalized, "data.dvc", Some("other")).ok(),
+                None,
+                "the binding is under workspace-mgr now"
+            );
+        }
+    }
+
     #[test]
     fn normalized_text_cache_resolves_algorithm_specific_file_and_directory_objects() {
         let fixture = tempfile::tempdir().unwrap();

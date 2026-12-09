@@ -573,7 +573,12 @@ impl Emitter {
                     block_indicators = true;
                 }
             }
-            if !is_printable(ch) {
+            // libyaml wrote U+2028 and U+2029 as themselves, as the line
+            // breaks they were in YAML 1.1, in a single-quoted or block
+            // scalar. The reader here refuses them unescaped, so a string
+            // that holds one is written double-quoted, where they are `\L`
+            // and `\P` to every reader. (U+0085 already was `\N`.)
+            if !is_printable(ch) || matches!(ch, '\u{2028}' | '\u{2029}') {
                 special_characters = true;
             }
             if is_break(ch) {

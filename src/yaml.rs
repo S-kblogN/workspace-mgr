@@ -10,7 +10,9 @@
 //! what each Rust type accepts, and the exact text written for a value. That
 //! behaviour is pinned by `yaml/tests.rs` against output captured from the
 //! old library; change it only on purpose, since written files and reports
-//! are read by scripts and by earlier releases.
+//! are read by scripts and by earlier releases. The recorded exceptions are
+//! there too. One is in what is written: U+2028 and U+2029 are escaped,
+//! because this module refuses them unescaped and must read what it writes.
 //!
 //! The code above the syntax is adapted from `serde_yaml` and, for the
 //! emitter, from libyaml; `yaml/NOTICE` carries their license.
