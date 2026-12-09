@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -78,6 +79,109 @@ where
     Ok(result)
 }
 
+/// The oldest Git whose options this program uses: `worktree list --porcelain
+/// -z` and `checkout-index --ignore-skip-worktree-bits` both arrived in 2.36.0.
+pub const MINIMUM_GIT: (u32, u32, u32) = (2, 36, 0);
+
+pub fn git_version_text((major, minor, patch): (u32, u32, u32)) -> String {
+    format!("{major}.{minor}.{patch}")
+}
+
+/// Reads the leading `major.minor[.patch]` of what `git version` prints. What
+/// follows the numbers (a vendor suffix, `.windows.1`, `.GIT`, `-rc1`) is not
+/// part of the comparison.
+pub fn parse_git_version(output: &str) -> Option<(u32, u32, u32)> {
+    let rest = output.trim().strip_prefix("git version ")?;
+    let mut numbers = rest.split('.').map(|part| {
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        (part[..digits].parse::<u32>().ok(), digits == part.len())
+    });
+    let (Some(major), true) = numbers.next()? else {
+        return None;
+    };
+    let (Some(minor), whole) = numbers.next()? else {
+        return None;
+    };
+    let patch = match numbers.next() {
+        Some((Some(patch), _)) if whole => patch,
+        _ => 0,
+    };
+    Some((major, minor, patch))
+}
+
+/// The version of the `git` on `PATH`, asked once per process.
+pub fn git_version(cwd: &Path) -> Result<(u32, u32, u32)> {
+    static VERSION: OnceLock<std::result::Result<(u32, u32, u32), String>> = OnceLock::new();
+    if let Some(known) = VERSION.get() {
+        return known.clone().map_err(Error::message);
+    }
+    let output = command("git")
+        .arg("version")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|source| match source.kind() {
+            std::io::ErrorKind::NotFound => Error::MissingCommand("git".to_owned()),
+            _ => Error::Io {
+                path: cwd.to_path_buf(),
+                source,
+            },
+        })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let answer = match parse_git_version(&stdout) {
+        Some(version) if output.status.success() => Ok(version),
+        _ => Err(format!(
+            "could not read the Git version: `git version` ended with {} and printed {:?}",
+            output.status,
+            stdout.trim()
+        )),
+    };
+    VERSION
+        .get_or_init(|| answer)
+        .clone()
+        .map_err(Error::message)
+}
+
+/// Fails unless the `git` on `PATH` is at least [`MINIMUM_GIT`].
+pub fn require_git(cwd: &Path) -> Result<()> {
+    let found = git_version(cwd)?;
+    require_minimum_git(found, which::which("git").ok().as_deref())
+}
+
+fn require_minimum_git(found: (u32, u32, u32), path: Option<&Path>) -> Result<()> {
+    if found >= MINIMUM_GIT {
+        return Ok(());
+    }
+    let at = path.map_or_else(String::new, |path| format!(" at {}", path.display()));
+    Err(Error::message(format!(
+        "workspace-mgr requires Git {} or newer; found Git {}{at}. Upgrade Git and retry.",
+        git_version_text(MINIMUM_GIT),
+        git_version_text(found),
+    )))
+}
+
+fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    if program == "git" {
+        pin_git_locale(&mut command, std::env::var_os("LC_ALL"));
+    }
+    command
+}
+
+/// Makes Git print its messages in English whatever the user's language is:
+/// `Error::is_local_ref_lock` recognizes a locked ref by Git's wording. The
+/// character type the user had in effect is kept, so file names and prompts
+/// are still read and shown in their encoding.
+fn pin_git_locale(command: &mut Command, lc_all: Option<OsString>) {
+    if let Some(lc_all) = lc_all.filter(|value| !value.is_empty()) {
+        command.env("LC_CTYPE", lc_all);
+    }
+    command
+        .env_remove("LC_ALL")
+        .env_remove("LANGUAGE")
+        .env("LC_MESSAGES", "C");
+}
+
 /// Runs a command and returns its standard output without text decoding.
 pub fn run_bytes<I, S>(
     program: &str,
@@ -126,7 +230,10 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_owned())
         .collect();
-    let mut command = Command::new(program);
+    if program == "git" {
+        require_git(cwd)?;
+    }
+    let mut command = command(program);
     command
         .args(&args)
         .current_dir(cwd)
@@ -303,7 +410,10 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_owned())
         .collect();
-    let mut child = Command::new(program)
+    if program == "git" {
+        require_git(cwd)?;
+    }
+    let mut child = command(program)
         .args(&args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -469,10 +579,6 @@ fn failure(program: &str, code: i32, detail: &str) -> Error {
     }
 }
 
-pub fn command_exists(program: &str) -> bool {
-    which::which(program).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +591,158 @@ mod tests {
         receiver
             .recv_timeout(std::time::Duration::from_secs(120))
             .expect("child process exchange deadlocked")
+    }
+
+    fn environment(command: &Command) -> BTreeMap<String, Option<String>> {
+        command
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_locale_pin_keeps_the_character_type_and_drops_the_message_language() {
+        let mut pinned = Command::new("git");
+        pin_git_locale(&mut pinned, Some("de_DE.UTF-8".into()));
+        assert_eq!(
+            environment(&pinned),
+            BTreeMap::from([
+                ("LANGUAGE".to_owned(), None),
+                ("LC_ALL".to_owned(), None),
+                ("LC_CTYPE".to_owned(), Some("de_DE.UTF-8".to_owned())),
+                ("LC_MESSAGES".to_owned(), Some("C".to_owned())),
+            ])
+        );
+        for lc_all in [None, Some(OsString::new())] {
+            let mut pinned = Command::new("git");
+            pin_git_locale(&mut pinned, lc_all);
+            assert_eq!(
+                environment(&pinned),
+                BTreeMap::from([
+                    ("LANGUAGE".to_owned(), None),
+                    ("LC_ALL".to_owned(), None),
+                    ("LC_MESSAGES".to_owned(), Some("C".to_owned())),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn only_git_commands_are_pinned() {
+        let git = environment(&command("git"));
+        assert_eq!(git.get("LC_MESSAGES"), Some(&Some("C".to_owned())));
+        assert_eq!(git.get("LC_ALL"), Some(&None));
+        assert_eq!(git.get("LANGUAGE"), Some(&None));
+        for program in ["sh", "gh", "kill"] {
+            assert!(environment(&command(program)).is_empty(), "{program}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_children_run_with_the_pinned_locale() {
+        let directory = tempfile::tempdir().unwrap();
+        let arguments = ["-c", "alias.wm-env=!env", "wm-env"];
+        let streamed = run("git", arguments, directory.path()).unwrap();
+        let limited = run_within(
+            "git",
+            arguments,
+            directory.path(),
+            Duration::from_secs(60),
+            "git wm-env",
+        )
+        .unwrap();
+        for output in [streamed, limited] {
+            let lines = output.stdout.lines().collect::<Vec<_>>();
+            assert!(lines.contains(&"LC_MESSAGES=C"), "{}", output.stdout);
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("LC_ALL=") || line.starts_with("LANGUAGE=")),
+                "{}",
+                output.stdout
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_caller_environment_reaches_git_after_the_pin() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([("GIT_INDEX_FILE".to_owned(), "wm-index".to_owned())]);
+        let output = run_with(
+            "git",
+            ["-c", "alias.wm-env=!env", "wm-env"],
+            directory.path(),
+            &env,
+            None,
+            true,
+        )
+        .unwrap();
+        let lines = output.stdout.lines().collect::<Vec<_>>();
+        assert!(
+            lines.contains(&"GIT_INDEX_FILE=wm-index"),
+            "{}",
+            output.stdout
+        );
+        assert!(lines.contains(&"LC_MESSAGES=C"), "{}", output.stdout);
+    }
+
+    #[test]
+    fn git_version_output_is_parsed_up_to_the_patch_number() {
+        for (output, expected) in [
+            ("git version 2.54.0 (Apple Git-157)\n", Some((2, 54, 0))),
+            ("git version 2.43.0.windows.1\n", Some((2, 43, 0))),
+            ("git version 2.50.GIT\n", Some((2, 50, 0))),
+            ("git version 2.36.0-rc1\n", Some((2, 36, 0))),
+            ("git version 2.36\n", Some((2, 36, 0))),
+            ("git version 2.48.0.rc1\n", Some((2, 48, 0))),
+            ("git version 2.35.9\n", Some((2, 35, 9))),
+            ("git version 2\n", None),
+            ("git version two.36.0\n", None),
+            ("git version 2x.36.0\n", None),
+            ("git version .36.0\n", None),
+            ("git version 2..1\n", None),
+            ("2.36.0\n", None),
+            ("usage: git [-v | --version]\n", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_git_version(output), expected, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn the_git_version_is_read_once_and_meets_the_minimum() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = git_version(directory.path()).unwrap();
+        assert!(first >= MINIMUM_GIT, "{first:?}");
+        // The answer is kept, so a directory that could not start a child is
+        // never used.
+        let second = git_version(&directory.path().join("missing")).unwrap();
+        assert_eq!(first, second);
+        require_git(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn a_git_older_than_the_minimum_is_refused() {
+        require_minimum_git(MINIMUM_GIT, None).unwrap();
+        require_minimum_git((2, 54, 0), None).unwrap();
+        require_minimum_git((3, 0, 0), None).unwrap();
+        let error = require_minimum_git((2, 35, 9), Some(Path::new("/usr/bin/git"))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "workspace-mgr requires Git 2.36.0 or newer; found Git 2.35.9 at /usr/bin/git. Upgrade Git and retry."
+        );
+        let error = require_minimum_git((1, 99, 0), None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "workspace-mgr requires Git 2.36.0 or newer; found Git 1.99.0. Upgrade Git and retry."
+        );
     }
 
     #[cfg(unix)]

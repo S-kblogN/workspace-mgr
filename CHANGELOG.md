@@ -5,6 +5,20 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Git older than 2.36.0 is refused with one error that names the version found
+  and where it is, instead of failing at the first Git option that version
+  does not know (`worktree list -z`, `checkout-index
+  --ignore-skip-worktree-bits`). `setup` checks the version, and `doctor`
+  reports it in `repository-runtime`; with Git missing or too old, `doctor`
+  reports that one check and stops.
+- Git runs with `LC_MESSAGES=C`, with `LC_ALL` and `LANGUAGE` removed and the
+  character type of `LC_ALL` kept as `LC_CTYPE`. Git's messages quoted in
+  errors are therefore always English, and a locked ref is recognized whatever
+  the user's language is. Programs Git starts (ssh, credential helpers, hooks,
+  filters) inherit this.
+
 ## [0.8.14] - 2026-12-08
 
 ### Fixed
