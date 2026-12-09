@@ -24,6 +24,17 @@ pub(crate) struct RefEntry {
     pub peeled: Option<String>,
 }
 
+/// One checkout from Git's worktree listing. `branch` is the name below
+/// `refs/heads/`, and is absent for a detached or bare entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Worktree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub bare: bool,
+}
+
+const WORKTREES_NOT_UTF8: &str = "Git worktree paths are not UTF-8";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeEntry {
     pub mode: String,
@@ -55,13 +66,55 @@ impl GitRepo {
             ],
             &candidate,
         )?;
-        if !output.success() {
-            return Err(Error::message(format!(
-                "not inside a Git repository: {}",
-                candidate.display()
-            )));
+        if output.success() {
+            return Ok(Self::at(output.stdout.trim()));
         }
-        Ok(Self::at(output.stdout.trim()))
+        // Git runs with LC_MESSAGES=C, so these two texts do not depend on
+        // the user's language.
+        let absent = ["not a git repository", "must be run in a work tree"]
+            .iter()
+            .any(|marker| output.stderr.contains(marker));
+        Err(Error::message(if absent {
+            format!("not inside a Git repository: {}", candidate.display())
+        } else {
+            format!(
+                "cannot open the Git repository at {}: {}",
+                candidate.display(),
+                output.stderr.trim()
+            )
+        }))
+    }
+
+    /// The checkouts of this repository in Git's order, the primary one first.
+    pub(crate) fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let output = self.run_bytes(["worktree", "list", "--porcelain", "-z"], None)?;
+        parse_worktrees(output.stdout, WORKTREES_NOT_UTF8)
+    }
+
+    /// The first checkout Git lists for a Git directory that is known only by
+    /// its own path.
+    fn primary_worktree_of(git_dir: &Path) -> Result<Option<PathBuf>> {
+        let output = run_bytes(
+            "git",
+            [
+                "--git-dir",
+                &git_dir.to_string_lossy(),
+                "worktree",
+                "list",
+                "--porcelain",
+                "-z",
+            ],
+            git_dir,
+            &BTreeMap::new(),
+            None,
+            true,
+        )?;
+        Ok(
+            parse_worktrees(output.stdout, "primary checkout path is not UTF-8")?
+                .into_iter()
+                .next()
+                .map(|worktree| worktree.path),
+        )
     }
 
     pub fn discover_for_manifest(path: &Path) -> Result<Self> {
@@ -98,30 +151,10 @@ impl GitRepo {
                             "infrastructure manifest is outside private task state: {error}"
                         ))
                     })?;
-                let output = run_bytes(
-                    "git",
-                    [
-                        "--git-dir",
-                        &git_directory.to_string_lossy(),
-                        "worktree",
-                        "list",
-                        "--porcelain",
-                        "-z",
-                    ],
-                    git_directory,
-                    &BTreeMap::new(),
-                    None,
-                    true,
-                )?;
-                let listing = String::from_utf8(output.stdout)
-                    .map_err(|_| Error::message("primary checkout path is not UTF-8"))?;
-                let root = listing
-                    .split('\0')
-                    .find_map(|field| field.strip_prefix("worktree "))
-                    .ok_or_else(|| {
-                        Error::message("infrastructure manifest requires a primary checkout")
-                    })?;
-                match Self::discover(Path::new(root)) {
+                let root = Self::primary_worktree_of(git_directory)?.ok_or_else(|| {
+                    Error::message("infrastructure manifest requires a primary checkout")
+                })?;
+                match Self::discover(&root) {
                     Ok(repo) => repo,
                     Err(_) => {
                         let configured = run_unchecked(
@@ -172,33 +205,21 @@ impl GitRepo {
                 path: self.root.clone(),
                 source,
             })?;
-        let output = self.run_bytes(["worktree", "list", "--porcelain", "-z"], None)?;
-        let listing = String::from_utf8(output.stdout)
-            .map_err(|_| Error::message("shared checkout paths are not UTF-8"))?;
         let mut shared = Vec::new();
         let mut unavailable = Vec::new();
-        for block in listing.split("\0\0") {
-            let fields = block.split('\0').collect::<Vec<_>>();
-            let Some(checkout) = fields
-                .iter()
-                .find_map(|field| field.strip_prefix("worktree "))
-            else {
+        for worktree in self.worktrees()? {
+            let checkout = worktree.path;
+            let Some(branch) = worktree.branch else {
                 continue;
             };
-            let Some(branch) = fields
-                .iter()
-                .find_map(|field| field.strip_prefix("branch refs/heads/"))
-            else {
-                continue;
-            };
-            let checkout = if Path::new(checkout).canonicalize().ok().as_ref() == Some(&common) {
+            let checkout = if checkout.canonicalize().ok().as_ref() == Some(&common) {
                 crate::local_state::directory_unmigrated(self)?
                     .parent()
                     .and_then(Path::parent)
                     .ok_or_else(|| Error::message("local state has no primary checkout"))?
                     .to_path_buf()
             } else {
-                PathBuf::from(checkout)
+                checkout
             };
             let repo = match Self::discover(&checkout) {
                 Ok(repo) => repo,
@@ -752,23 +773,12 @@ impl GitRepo {
     }
 
     pub fn branch_worktrees(&self, branch: &str) -> Result<Vec<PathBuf>> {
-        let target = format!("branch refs/heads/{branch}");
-        let mut worktree = None;
-        let mut matches = Vec::new();
-        for line in self
-            .run(["worktree", "list", "--porcelain"])?
-            .stdout
-            .lines()
-        {
-            if let Some(path) = line.strip_prefix("worktree ") {
-                worktree = Some(PathBuf::from(path));
-            } else if line == target
-                && let Some(path) = worktree.take()
-            {
-                matches.push(path);
-            }
-        }
-        Ok(matches)
+        Ok(self
+            .worktrees()?
+            .into_iter()
+            .filter(|worktree| worktree.branch.as_deref() == Some(branch))
+            .map(|worktree| worktree.path)
+            .collect())
     }
 
     pub fn current_branch(&self) -> Result<Option<String>> {
@@ -1179,6 +1189,29 @@ fn command_detail(stderr: &str, fallback: &str) -> String {
     } else {
         detail.to_owned()
     }
+}
+
+/// Read `worktree list --porcelain -z`: blocks end with an empty field, and a
+/// block without a path is not a checkout.
+fn parse_worktrees(stdout: Vec<u8>, not_utf8: &str) -> Result<Vec<Worktree>> {
+    let listing = String::from_utf8(stdout).map_err(|_| Error::message(not_utf8))?;
+    Ok(listing
+        .split("\0\0")
+        .filter_map(|block| {
+            let fields = block.split('\0').collect::<Vec<_>>();
+            let path = fields
+                .iter()
+                .find_map(|field| field.strip_prefix("worktree "))?;
+            Some(Worktree {
+                path: PathBuf::from(path),
+                branch: fields
+                    .iter()
+                    .find_map(|field| field.strip_prefix("branch refs/heads/"))
+                    .map(str::to_owned),
+                bare: fields.contains(&"bare"),
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1878,6 +1911,257 @@ mod tests {
                     "{branch:?}"
                 );
             }
+        }
+    }
+
+    /// Discovery, repository paths and the worktree listing against the Git
+    /// commands they stand for.
+    mod checkouts {
+        use super::*;
+
+        fn init(root: &Path) -> GitRepo {
+            fs::create_dir_all(root).unwrap();
+            let repo = GitRepo::at(root);
+            repo.run(["init", "-q", "-b", "main"]).unwrap();
+            for (key, value) in [
+                ("user.name", "Checkout fixture"),
+                ("user.email", "fixture@example.invalid"),
+                ("commit.gpgsign", "false"),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            repo.run(["commit", "-q", "--allow-empty", "-m", "first"])
+                .unwrap();
+            repo
+        }
+
+        /// A temporary directory under the spelling Git prints for it.
+        fn directory() -> (tempfile::TempDir, PathBuf) {
+            let directory = tempfile::tempdir().unwrap();
+            let real = directory.path().canonicalize().unwrap();
+            (directory, real)
+        }
+
+        fn raw(root: &Path, args: &[&str]) -> CommandOutput {
+            let mut full = vec!["-C".to_owned(), root.to_string_lossy().into_owned()];
+            full.extend(args.iter().map(|arg| (*arg).to_owned()));
+            run_unchecked("git", full, root).unwrap()
+        }
+
+        fn add_worktree(repo: &GitRepo, path: &Path, branch: Option<&str>) {
+            let path = path.to_string_lossy().into_owned();
+            let mut args = vec!["worktree", "add", "-q"];
+            match branch {
+                Some(branch) => args.extend(["-b", branch, &path]),
+                None => args.extend(["--detach", &path]),
+            }
+            args.push("main");
+            repo.run(args).unwrap();
+        }
+
+        /// The listing read field by field, without the helper's parser.
+        fn raw_worktrees(repo: &GitRepo) -> Vec<Worktree> {
+            let stdout = repo
+                .run_bytes(["worktree", "list", "--porcelain", "-z"], None)
+                .unwrap()
+                .stdout;
+            let mut listed = Vec::new();
+            for field in stdout.split(|byte| *byte == 0) {
+                let field = std::str::from_utf8(field).unwrap();
+                if let Some(path) = field.strip_prefix("worktree ") {
+                    listed.push(Worktree {
+                        path: PathBuf::from(path),
+                        branch: None,
+                        bare: false,
+                    });
+                } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
+                    listed.last_mut().unwrap().branch = Some(branch.to_owned());
+                } else if field == "bare" {
+                    listed.last_mut().unwrap().bare = true;
+                }
+            }
+            listed
+        }
+
+        #[test]
+        fn discover_tells_no_repository_from_one_that_cannot_be_opened() {
+            let (_guard, base) = directory();
+
+            let plain = base.join("plain");
+            fs::create_dir(&plain).unwrap();
+            let bare = base.join("bare.git");
+            GitRepo::at(&base)
+                .run(["init", "-q", "--bare", "-b", "main", "bare.git"])
+                .unwrap();
+            for absent in [&plain, &bare] {
+                assert!(!raw(absent, &["rev-parse", "--show-toplevel"]).success());
+                assert_eq!(
+                    GitRepo::discover(absent).unwrap_err().to_string(),
+                    format!("not inside a Git repository: {}", absent.display())
+                );
+            }
+
+            let garbage = base.join("garbage");
+            fs::create_dir(&garbage).unwrap();
+            fs::write(garbage.join(".git"), "garbage\n").unwrap();
+            let unsupported = init(&base.join("unsupported"));
+            unsupported
+                .run(["config", "core.repositoryformatversion", "99"])
+                .unwrap();
+            for broken in [&garbage, &unsupported.root] {
+                let output = raw(broken, &["rev-parse", "--show-toplevel"]);
+                assert!(!output.success());
+                assert!(!output.stderr.trim().is_empty());
+                assert_eq!(
+                    GitRepo::discover(broken).unwrap_err().to_string(),
+                    format!(
+                        "cannot open the Git repository at {}: {}",
+                        broken.display(),
+                        output.stderr.trim()
+                    )
+                );
+            }
+        }
+
+        #[test]
+        fn discover_returns_the_top_level_git_prints() {
+            let (_guard, base) = directory();
+            let repo = init(&base.join("repo"));
+            let nested = repo.root.join("a/b");
+            fs::create_dir_all(&nested).unwrap();
+            let mut inside = vec![repo.root.clone(), nested];
+            #[cfg(unix)]
+            {
+                let link = base.join("link");
+                std::os::unix::fs::symlink(&repo.root, &link).unwrap();
+                inside.push(link.clone());
+                inside.push(link.join("a"));
+            }
+            for path in inside {
+                let found = GitRepo::discover(&path).unwrap().root;
+                assert_eq!(found, repo.root, "{}", path.display());
+                assert_eq!(
+                    found.to_string_lossy(),
+                    raw(&path, &["rev-parse", "--show-toplevel"]).stdout.trim()
+                );
+            }
+        }
+
+        #[test]
+        fn repository_directories_match_rev_parse_in_main_and_linked_checkouts() {
+            let (_guard, base) = directory();
+            let repo = init(&base.join("repo"));
+            let linked = GitRepo::at(base.join("linked"));
+            add_worktree(&repo, &linked.root, None);
+
+            assert_eq!(repo.git_dir().unwrap(), repo.root.join(".git"));
+            assert_eq!(repo.common_dir().unwrap(), repo.root.join(".git"));
+            assert_eq!(
+                linked.git_dir().unwrap(),
+                repo.root.join(".git/worktrees/linked")
+            );
+            assert_eq!(linked.common_dir().unwrap(), repo.root.join(".git"));
+            for checkout in [&repo, &linked] {
+                for (flag, found) in [
+                    ("--git-dir", checkout.git_dir().unwrap()),
+                    ("--git-common-dir", checkout.common_dir().unwrap()),
+                ] {
+                    let printed = raw(&checkout.root, &["rev-parse", flag]);
+                    assert_eq!(found, checkout.root.join(printed.stdout.trim()), "{flag}");
+                }
+            }
+        }
+
+        #[test]
+        fn worktrees_match_the_porcelain_listing() {
+            let (_guard, base) = directory();
+            let repo = init(&base.join("repo"));
+            let detached = base.join("detached");
+            let branched = base.join("on branch (é) 'x'");
+            let deleted = base.join("deleted");
+            add_worktree(&repo, &detached, None);
+            add_worktree(&repo, &branched, Some("topic"));
+            add_worktree(&repo, &deleted, Some("gone"));
+            fs::remove_dir_all(&deleted).unwrap();
+
+            let listed = repo.worktrees().unwrap();
+            assert_eq!(listed, raw_worktrees(&repo));
+            assert_eq!(
+                listed[0],
+                Worktree {
+                    path: repo.root.clone(),
+                    branch: Some("main".to_owned()),
+                    bare: false,
+                }
+            );
+            let mut linked = listed[1..].to_vec();
+            linked.sort_by(|left, right| left.path.cmp(&right.path));
+            let mut expected = [
+                (detached.clone(), None),
+                (branched.clone(), Some("topic")),
+                (deleted.clone(), Some("gone")),
+            ]
+            .map(|(path, branch)| Worktree {
+                path,
+                branch: branch.map(str::to_owned),
+                bare: false,
+            });
+            expected.sort_by(|left, right| left.path.cmp(&right.path));
+            assert_eq!(linked, expected);
+            assert_eq!(GitRepo::at(&branched).worktrees().unwrap(), listed);
+
+            assert_eq!(repo.branch_worktrees("topic").unwrap(), [branched]);
+            assert_eq!(repo.branch_worktrees("gone").unwrap(), [deleted]);
+            assert_eq!(
+                repo.branch_worktrees("main").unwrap(),
+                std::slice::from_ref(&repo.root)
+            );
+            assert!(repo.branch_worktrees("absent").unwrap().is_empty());
+            assert!(repo.branch_worktrees("top").unwrap().is_empty());
+            assert!(repo.ensure_branch_not_checked_out("absent").is_ok());
+            assert!(repo.ensure_branch_not_checked_out("gone").is_err());
+
+            assert_eq!(
+                GitRepo::primary_worktree_of(&repo.root.join(".git")).unwrap(),
+                Some(repo.root.clone())
+            );
+        }
+
+        #[test]
+        fn worktrees_of_a_bare_repository_list_it_as_bare() {
+            let (_guard, base) = directory();
+            GitRepo::at(&base)
+                .run(["init", "-q", "--bare", "-b", "main", "bare.git"])
+                .unwrap();
+            let bare = GitRepo::at(base.join("bare.git"));
+            let listed = bare.worktrees().unwrap();
+            assert_eq!(listed, raw_worktrees(&bare));
+            assert_eq!(
+                listed,
+                [Worktree {
+                    path: bare.root.clone(),
+                    branch: None,
+                    bare: true,
+                }]
+            );
+        }
+
+        #[test]
+        fn worktree_listing_errors_are_not_an_empty_listing() {
+            let (_guard, base) = directory();
+            assert!(GitRepo::at(&base).worktrees().is_err());
+            assert!(GitRepo::at(&base).branch_worktrees("main").is_err());
+            assert!(GitRepo::primary_worktree_of(&base).is_err());
+            assert_eq!(
+                parse_worktrees(b"worktree /a\xff\0bare\0\0".to_vec(), WORKTREES_NOT_UTF8)
+                    .unwrap_err()
+                    .to_string(),
+                "Git worktree paths are not UTF-8"
+            );
+            assert_eq!(
+                parse_worktrees(b"HEAD 0\0detached\0\0".to_vec(), WORKTREES_NOT_UTF8).unwrap(),
+                []
+            );
         }
     }
 }

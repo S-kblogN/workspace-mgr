@@ -23,19 +23,12 @@ const MANIFEST_ALIASES: &str = "legacy-manifest-paths.json";
 /// Use Git's primary checkout, rather than the current worktree or branch.
 /// In particular, a separate Git directory need not be below that checkout.
 pub fn directory_unmigrated(repo: &GitRepo) -> Result<PathBuf> {
-    let output = repo.run_bytes(["worktree", "list", "--porcelain", "-z"], None)?;
-    let listing = String::from_utf8(output.stdout)
-        .map_err(|_| Error::message("primary checkout path is not UTF-8"))?;
-    let first = listing.split("\0\0").next().unwrap_or_default();
-    if first.split('\0').any(|field| field == "bare") {
-        return Err(Error::message(
-            "workspace-mgr local state requires a primary checkout",
-        ));
-    }
-    let mut root = first
-        .split('\0')
-        .find_map(|field| field.strip_prefix("worktree "))
-        .map(PathBuf::from)
+    let mut root = repo
+        .worktrees()?
+        .into_iter()
+        .next()
+        .filter(|primary| !primary.bare)
+        .map(|primary| primary.path)
         .ok_or_else(|| Error::message("workspace-mgr local state requires a primary checkout"))?;
     let common = repo.common_dir()?.canonicalize().at(&repo.root)?;
     if root.canonicalize().ok().as_ref() == Some(&common) {

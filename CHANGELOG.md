@@ -27,6 +27,13 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   "symbolic" (`branch cleanup`) or "no remote default branch" (`init`).
 - `doctor` reports why a configured remote name is refused in
   `publication-remote`, instead of saying that the remote does not exist.
+- A repository that Git finds but cannot open (an unsupported repository
+  format, a damaged `.git` file, an ownership Git does not trust) is reported
+  as `cannot open the Git repository at <path>` with Git's reason, instead of
+  `not inside a Git repository`.
+- A failed worktree listing after a temporary preparation worktree is removed
+  is reported as a cleanup failure instead of being read as "not registered".
+  A worktree path that is not UTF-8 is an error wherever worktrees are listed.
 
 ## [0.8.14] - 2026-12-08
 

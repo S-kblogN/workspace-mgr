@@ -1520,6 +1520,17 @@ fn prefetch_error(oid: &str, source: Error) -> Error {
     ))
 }
 
+/// A step that failed leaves the cleanup unverified, whatever the other
+/// steps saw: a listing that could not be read says nothing about
+/// registration.
+fn preparation_worktree_is_gone(
+    registered: bool,
+    checkout_exists: bool,
+    failures: &[&Option<String>],
+) -> bool {
+    !registered && !checkout_exists && failures.iter().all(|failure| failure.is_none())
+}
+
 fn cleanup_preparation_worktree(
     repo: &GitRepo,
     checkout: &Path,
@@ -1544,11 +1555,15 @@ fn cleanup_preparation_worktree(
         Ok(output) => Some(output.stderr.trim().to_owned()),
         Err(error) => Some(error.to_string()),
     };
-    let listing = repo.run_unchecked(["worktree", "list", "--porcelain"]);
-    let marker = format!("worktree {}", checkout.display());
-    let (registered, listing_error) = match listing {
-        Ok(output) if output.success() => (output.stdout.lines().any(|line| line == marker), None),
-        Ok(output) => (false, Some(output.stderr.trim().to_owned())),
+    // The path is compared as Git printed it, so a checkout Git recorded
+    // under another spelling of the same directory is not seen as registered.
+    let (registered, listing_error) = match repo.worktrees() {
+        Ok(worktrees) => (
+            worktrees
+                .iter()
+                .any(|worktree| worktree.path.as_os_str() == checkout.as_os_str()),
+            None,
+        ),
         Err(error) => (false, Some(error.to_string())),
     };
     let checkout_exists = match fs::symlink_metadata(checkout) {
@@ -1561,7 +1576,11 @@ fn cleanup_preparation_worktree(
             )));
         }
     };
-    if !registered && !checkout_exists && close_error.is_none() && prune_error.is_none() {
+    if preparation_worktree_is_gone(
+        registered,
+        checkout_exists,
+        &[&close_error, &prune_error, &listing_error],
+    ) {
         return Ok(());
     }
 
@@ -1691,6 +1710,43 @@ mod tests {
         assert!(!error.contains("caps"));
         assert!(error.contains("usually temporary"));
         assert!(error.contains("S3 HttpError (HTTP 503)"));
+    }
+
+    #[test]
+    fn failed_worktree_listing_leaves_preparation_cleanup_unverified() {
+        assert!(preparation_worktree_is_gone(
+            false,
+            false,
+            &[&None, &None, &None]
+        ));
+        let failed = Some("fatal: cannot list".to_owned());
+        assert!(!preparation_worktree_is_gone(
+            false,
+            false,
+            &[&None, &None, &failed]
+        ));
+        assert!(!preparation_worktree_is_gone(
+            true,
+            false,
+            &[&None, &None, &None]
+        ));
+        assert!(!preparation_worktree_is_gone(
+            false,
+            true,
+            &[&None, &None, &None]
+        ));
+
+        let outside = tempfile::tempdir().unwrap();
+        let container = tempfile::tempdir().unwrap();
+        let checkout = container.path().join("checkout");
+        let error = cleanup_preparation_worktree(
+            &GitRepo::at(outside.path().to_path_buf()),
+            &checkout,
+            container,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Git verification: "), "{error}");
     }
 
     #[test]
