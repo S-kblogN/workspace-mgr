@@ -22,8 +22,8 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   read as a ref that does not exist. A broken ref file or a symbolic ref
   without a target fails the commands that look that ref up, and
   `branch cleanup`, the archive destination protection listing and the S3
-  purge protection listing fail when Git leaves such a ref out of a listing
-  with a warning. A failing `git symbolic-ref` is likewise an error, not
+  purge protection listing (so every command that cleans up S3) fail when Git
+  leaves such a ref out of a listing with a warning. A failing `git symbolic-ref` is likewise an error, not
   "symbolic" (`branch cleanup`) or "no remote default branch" (`init`).
 - `doctor` reports why a configured remote name is refused in
   `publication-remote`, instead of saying that the remote does not exist.
@@ -40,8 +40,11 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   (published task path checks) stop instead of proceeding, the
   `minimum_cli_version` gate of a fetched revision is no longer skipped, and
   the archive completion and pending-rename checks no longer treat the receipt
-  as unpublished. A path whose tree entry exists but whose object is missing
-  now counts as present in these checks.
+  as unpublished. `task upgrade` reports Git's failure instead of asking for a
+  task manifest on the shared branch, and `refresh`, like every command that
+  fetches a revision, applies the `minimum_cli_version` gate or stops. A path
+  whose tree entry exists but whose object is missing now counts as present in
+  these checks.
 - A Git failure while checking that a commit is held locally is reported as
   that failure, instead of starting a fetch that ends in "changed while it was
   being inspected". An object of another kind under the expected commit ID is

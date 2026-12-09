@@ -8,7 +8,8 @@ Release artifacts are built and tested natively on:
 Building from source requires Rust 1.99 or newer. Repository development, CI,
 and release builds use Rust 1.99.0, pinned in `rust-toolchain.toml`.
 The native installer and `workspace-mgr setup` require platform Git.
-Storage operations run in the Rust
+Every command that runs Git requires Git 2.36.0 or newer. Storage operations
+run in the Rust
 binary, including AWS Signature Version 4, exact-version reads, history copying,
 registry publication, and cancellation. They require no Python or DVC install.
 

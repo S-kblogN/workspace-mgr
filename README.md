@@ -312,9 +312,9 @@ The native installer checks Git and copies the CLI to
 `${HOME}/.local/bin` by default. Set `WORKSPACE_MGR_PREFIX` to choose another
 executable prefix.
 
-`setup` checks Git. Storage, exact-version S3 reads, archive, and cancellation
-run inside the Rust executable; Python, DVC, and a separate storage runtime are
-not required. Native manifests use `.wm-storage.json`; `manage` adopts supported
+`setup` checks Git, which must be 2.36.0 or newer. Storage, exact-version S3
+reads, archive, and cancellation run inside the Rust executable; Python, DVC,
+and a separate storage runtime are not required. Native manifests use `.wm-storage.json`; `manage` adopts supported
 legacy pointers and configuration across the whole repository. Existing
 path-based versions retain their exact bindings. Ordinary DVC S3 objects are
 verified and copied from content-addressed keys to native object paths, including

@@ -3447,4 +3447,176 @@ mod tests {
             );
         }
     }
+
+    /// Local read-only Git queries live behind `GitRepo`, so the backend can
+    /// change in this file alone. This scan fails when production code in
+    /// another file names one of those commands again.
+    mod boundary {
+        use std::fs;
+        use std::path::Path;
+
+        const QUERIES: &[&str] = &[
+            "\"cat-file\"",
+            "\"ls-tree\"",
+            "\"rev-parse\"",
+            "\"symbolic-ref\"",
+            "\"merge-base\"",
+            "\"for-each-ref\"",
+            "\"check-ref-format\"",
+            "\"--show-toplevel\"",
+            "\"--git-common-dir\"",
+            "\"show\"",
+        ];
+
+        const ALLOWED: &[(&str, &str)] = &[
+            // Reads a private index, not the object store.
+            ("storage.rs", "\"rev-parse\""),
+            // Reads a commit message; history queries get helpers later.
+            ("transaction.rs", "\"show\""),
+        ];
+
+        fn is_test_only(attribute: &str) -> bool {
+            attribute.strip_prefix("#[cfg(").is_some_and(|condition| {
+                condition
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '"')
+                    .any(|word| word == "test")
+            })
+        }
+
+        /// The numbered lines that are not inside an item compiled for tests
+        /// only. It relies on rustfmt: an item that opens a block ends at the
+        /// closing line with the attribute's indentation, any other item at
+        /// the first line that ends a statement.
+        fn production_lines(source: &str) -> Vec<(usize, &str)> {
+            let mut kept = Vec::new();
+            let mut lines = source.lines().enumerate();
+            while let Some((index, line)) = lines.next() {
+                let text = line.trim_start();
+                if !is_test_only(text) {
+                    kept.push((index + 1, line));
+                    continue;
+                }
+                let indent = line.len() - text.len();
+                let mut opened = false;
+                for (_, next) in lines.by_ref() {
+                    let body = next.trim_start();
+                    if body.starts_with("#[") || body.starts_with("//") {
+                        continue;
+                    }
+                    if opened {
+                        if next.len() - body.len() == indent
+                            && body.starts_with(['}', ')', ']'])
+                            && body.ends_with(['}', ';', ','])
+                        {
+                            break;
+                        }
+                    } else if body.ends_with([';', ',']) {
+                        break;
+                    } else {
+                        opened = body.ends_with(['{', '(', '[']);
+                    }
+                }
+            }
+            kept
+        }
+
+        fn violations(file: &str, source: &str) -> Vec<String> {
+            let lines = production_lines(source);
+            let mut found = Vec::new();
+            for (position, (number, line)) in lines.iter().enumerate() {
+                for query in QUERIES {
+                    if line.contains(query) && !ALLOWED.contains(&(file, query)) {
+                        found.push(format!("src/{file}:{number}: {query}"));
+                    }
+                }
+                let listing = line.contains("\"worktree\"")
+                    && (line.contains("\"list\"")
+                        || lines
+                            .get(position + 1)
+                            .is_some_and(|(_, next)| next.contains("\"list\"")));
+                if listing {
+                    found.push(format!("src/{file}:{number}: \"worktree\" \"list\""));
+                }
+            }
+            found
+        }
+
+        #[test]
+        fn local_read_only_queries_stay_in_this_file() {
+            let directory = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+            let mut found = Vec::new();
+            let mut scanned = 0;
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let file = path.file_name().unwrap().to_str().unwrap().to_owned();
+                if !file.ends_with(".rs") || file == "git.rs" || file.ends_with("_tests.rs") {
+                    continue;
+                }
+                scanned += 1;
+                found.extend(violations(&file, &fs::read_to_string(&path).unwrap()));
+            }
+            assert!(scanned > 40, "scanned only {scanned} source files");
+            found.sort();
+            assert!(
+                found.is_empty(),
+                "local read-only Git queries outside src/git.rs; add a typed helper to GitRepo:\n{}",
+                found.join("\n")
+            );
+        }
+
+        #[test]
+        fn scan_reports_production_code_and_skips_test_items() {
+            let source = [
+                "fn production(repo: &GitRepo) {",
+                "    repo.run([\"cat-file\", \"-e\", \"HEAD\"]);",
+                "    repo.run([",
+                "        \"worktree\",",
+                "        \"list\",",
+                "    ]);",
+                "    repo.run([\"worktree\", \"prune\"]);",
+                "    repo.run([\"rev-parse\", \":path\"]);",
+                "    #[cfg(test)]",
+                "    repo.run([\"ls-tree\", \"HEAD\"]);",
+                "    #[cfg(feature = \"test-storage\")]",
+                "    repo.run([\"merge-base\", \"a\", \"b\"]);",
+                "}",
+                "",
+                "#[cfg(test)]",
+                "fn helper(",
+                "    repo: &GitRepo,",
+                ") -> bool {",
+                "    repo.run([\"symbolic-ref\", \"HEAD\"]);",
+                "}",
+                "",
+                "#[cfg(all(test, unix))]",
+                "#[path = \"x_tests.rs\"]",
+                "mod x_tests;",
+                "",
+                "fn later(repo: &GitRepo) {",
+                "    repo.run([\"show\", \"HEAD:path\"]);",
+                "}",
+                "",
+                "#[cfg(test)]",
+                "mod tests {",
+                "    fn head() {",
+                "        repo.run([\"rev-parse\", \"HEAD\"]);",
+                "    }",
+                "}",
+            ]
+            .join("\n");
+            assert_eq!(
+                violations("storage.rs", &source),
+                [
+                    "src/storage.rs:2: \"cat-file\"",
+                    "src/storage.rs:4: \"worktree\" \"list\"",
+                    "src/storage.rs:12: \"merge-base\"",
+                    "src/storage.rs:27: \"show\"",
+                ]
+            );
+            assert!(
+                violations("other.rs", &source)
+                    .contains(&"src/other.rs:8: \"rev-parse\"".to_owned())
+            );
+        }
+    }
 }

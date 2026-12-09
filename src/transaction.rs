@@ -3121,29 +3121,13 @@ fn staged_config(repo: &GitRepo, index: &Path) -> Result<Option<IndexEntry>> {
 }
 
 fn tree_config(repo: &GitRepo, revision: &str) -> Result<Option<IndexEntry>> {
-    let listed = repo.run(["ls-tree", "-z", revision, "--", CONFIG_NAME])?;
-    for record in listed
-        .stdout
-        .split('\0')
-        .filter(|record| !record.is_empty())
-    {
-        let parsed = record.split_once('\t').and_then(|(metadata, path)| {
-            let mut fields = metadata.split(' ');
-            let mode = fields.next()?.to_owned();
-            let _kind = fields.next()?;
-            Some(IndexEntry {
-                mode,
-                oid: fields.next()?.to_owned(),
-                path: path.to_owned(),
-            })
-        });
-        let entry =
-            parsed.ok_or_else(|| Error::message(format!("unexpected tree entry {record:?}")))?;
-        if entry.path == CONFIG_NAME {
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
+    Ok(repo
+        .tree_entry(revision, CONFIG_NAME)?
+        .map(|entry| IndexEntry {
+            mode: entry.mode,
+            oid: entry.oid,
+            path: CONFIG_NAME.to_owned(),
+        }))
 }
 
 /// Whether the task branch's configuration is exactly what workspace-mgr
