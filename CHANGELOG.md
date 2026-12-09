@@ -5,45 +5,12 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
-## [0.8.15] - 2026-12-08
+## [0.8.16] - 2026-12-09
 
-This release prepares the replacement of the `git` executable by a Git
-library for local read-only queries. No library is used yet: every Git
-operation still runs the `git` executable. The local queries (refs, ancestry,
-trees, file content at a revision, object kinds and sizes, repository
-discovery, the worktree listing) now go through one set of typed functions,
-and each of them tells "no" and "absent" from a Git failure.
+This release replaces the YAML library. Nothing else changes.
 
 ### Changed
 
-- Git older than 2.36.0 is refused with one error that names the version found
-  and where it is, instead of failing at the first Git option that version
-  does not know (`worktree list -z`, `checkout-index
-  --ignore-skip-worktree-bits`). `setup` checks the version, and `doctor`
-  reports it in `repository-runtime`; with Git missing or too old, `doctor`
-  reports that one check and stops.
-- Git runs with `LC_MESSAGES=C`, with `LC_ALL` and `LANGUAGE` removed and the
-  character type of `LC_ALL` kept as `LC_CTYPE`. Git's messages quoted in
-  errors are therefore always English, and a locked ref is recognized whatever
-  the user's language is. Programs Git starts (ssh, credential helpers, hooks,
-  filters) inherit this.
-- Git runs without `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`,
-  `GIT_NOGLOB_PATHSPECS` and `GIT_ICASE_PATHSPECS`. Git sets these for the
-  hooks and aliases of `git --literal-pathspecs` and its sibling options;
-  with the first one inherited, every path that this program marks as literal
-  matched nothing, so tree, index and work-tree checks read existing paths as
-  absent, and with the last one Git refused those commands.
-- A local ref that Git cannot read is reported as an error instead of being
-  read as a ref that does not exist. A broken ref file or a symbolic ref
-  without a target fails the commands that look that ref up, and
-  `branch cleanup`, the archive destination protection listing and the S3
-  purge protection listing (so every command that cleans up S3) fail when Git
-  leaves such a ref out of a listing with a warning. A ref that does not exist
-  is still read as absent whatever else Git prints (a configuration warning,
-  `GIT_TRACE` output). A failing `git symbolic-ref` is likewise an error, not
-  "symbolic" (`branch cleanup`) or "no remote default branch" (`manage`).
-- `doctor` reports why a configured remote name is refused in
-  `publication-remote`, instead of saying that the remote does not exist.
 - YAML is no longer read and written by `serde_yaml` and its `unsafe-libyaml`
   (unmaintained, RUSTSEC-2024-0449). The syntax is parsed by `granit-parser`,
   which has no `unsafe` code; scalar resolution, the reading of pointer
@@ -99,6 +66,46 @@ and each of them tells "no" and "absent" from a Git failure.
     string `v`, before a mapping from null to `v`.
   A byte order mark at the start of a later line, between two tokens, is
   skipped and counts as one column, as before.
+
+## [0.8.15] - 2026-12-08
+
+This release prepares the replacement of the `git` executable by a Git
+library for local read-only queries. No library is used yet: every Git
+operation still runs the `git` executable. The local queries (refs, ancestry,
+trees, file content at a revision, object kinds and sizes, repository
+discovery, the worktree listing) now go through one set of typed functions,
+and each of them tells "no" and "absent" from a Git failure.
+
+### Changed
+
+- Git older than 2.36.0 is refused with one error that names the version found
+  and where it is, instead of failing at the first Git option that version
+  does not know (`worktree list -z`, `checkout-index
+  --ignore-skip-worktree-bits`). `setup` checks the version, and `doctor`
+  reports it in `repository-runtime`; with Git missing or too old, `doctor`
+  reports that one check and stops.
+- Git runs with `LC_MESSAGES=C`, with `LC_ALL` and `LANGUAGE` removed and the
+  character type of `LC_ALL` kept as `LC_CTYPE`. Git's messages quoted in
+  errors are therefore always English, and a locked ref is recognized whatever
+  the user's language is. Programs Git starts (ssh, credential helpers, hooks,
+  filters) inherit this.
+- Git runs without `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`,
+  `GIT_NOGLOB_PATHSPECS` and `GIT_ICASE_PATHSPECS`. Git sets these for the
+  hooks and aliases of `git --literal-pathspecs` and its sibling options;
+  with the first one inherited, every path that this program marks as literal
+  matched nothing, so tree, index and work-tree checks read existing paths as
+  absent, and with the last one Git refused those commands.
+- A local ref that Git cannot read is reported as an error instead of being
+  read as a ref that does not exist. A broken ref file or a symbolic ref
+  without a target fails the commands that look that ref up, and
+  `branch cleanup`, the archive destination protection listing and the S3
+  purge protection listing (so every command that cleans up S3) fail when Git
+  leaves such a ref out of a listing with a warning. A ref that does not exist
+  is still read as absent whatever else Git prints (a configuration warning,
+  `GIT_TRACE` output). A failing `git symbolic-ref` is likewise an error, not
+  "symbolic" (`branch cleanup`) or "no remote default branch" (`manage`).
+- `doctor` reports why a configured remote name is refused in
+  `publication-remote`, instead of saying that the remote does not exist.
 - A repository that Git finds but cannot open (an unsupported repository
   format, a `.git` file Git cannot parse, an ownership Git does not trust) is
   reported as `cannot open the Git repository at <path>` with Git's reason,
