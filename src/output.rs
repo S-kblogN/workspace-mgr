@@ -16,7 +16,7 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
 }
 
 pub fn print_human<T: Serialize>(value: &T) -> Result<()> {
-    let text = crate::yaml::to_string(value)
+    let text = serde_yaml::to_string(value)
         .map_err(|error| Error::message(format!("failed to encode output: {error}")))?;
     print!("{text}");
     Ok(())

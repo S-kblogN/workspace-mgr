@@ -53,7 +53,6 @@ mod task_upgrade;
 mod timestamp;
 mod transaction;
 mod update;
-mod yaml;
 
 use crate::archive::{ArchiveOptions, archive};
 use crate::cli::{

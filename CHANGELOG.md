@@ -5,68 +5,6 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
-## [0.8.16] - 2026-12-09
-
-This release replaces the YAML library. Nothing else changes.
-
-### Changed
-
-- YAML is no longer read and written by `serde_yaml` and its `unsafe-libyaml`
-  (unmaintained, RUSTSEC-2024-0449). The syntax is parsed by `granit-parser`,
-  which has no `unsafe` code; scalar resolution, the reading of pointer
-  fields, and the writer are in this program and reproduce the old library.
-  What is written is byte for byte what it was (human-format reports and
-  rewritten or normalized legacy pointers, including quoting, indentation and
-  number formatting), except for a string that holds U+2028 or U+2029; see
-  below. Legacy pointers as DVC and earlier releases write them are read as
-  before. The wording of YAML errors changes. The documents below are read
-  differently. DVC writes none of them, and this program wrote the first
-  kind only. The list is what comparing the two libraries over generated
-  documents found; it is not a proof that there is nothing else.
-  - A document with an unescaped U+2028 or U+2029 is refused. Before, these
-    characters ended a line and were kept in a quoted or block scalar that ran
-    over them. Earlier releases wrote a string that holds one in that form
-    (`'a<U+2028>  b'`), so a legacy pointer that an earlier release rewrote
-    with such a character in a path or another string is refused; write the
-    character as `"\u2028"` in a double-quoted scalar. This release writes
-    such a string double-quoted with `\L` or `\P`, which it and earlier
-    releases read as the same string, so a pointer it normalizes, imports or
-    rewrites is read back. `"\u2028"`, `"\L"` and `"\P"` in a double-quoted
-    scalar are read as before.
-  - Refused now, read before: `#` directly after a quoted scalar, a flow
-    collection or a block scalar header (`'a'#c`, `[a]#c`, `{a: 1}#c`,
-    `|#c`), which was a comment; `-` alone as an entry of a flow collection
-    (`[-]`), which was the string `-`; a block scalar header (`|`, `>`) on
-    its own line no more indented than the key or `-` it belongs to; a tag
-    with a `!` after its handle (`!!s!r`, `!!seq!`, `!?!str`); an alias to
-    an anchor written directly before `:` (`&a: v` and later `*a`, see
-    below); a byte order mark alone on a line after a comment that follows a
-    document that is one plain scalar of several lines; byte order marks
-    between tokens in more than 256 separate places of one document.
-  - Read now, refused before: a tab before the first token of a line or after
-    `- `, and a tab starting a line inside a block scalar; a document of
-    several lines after a byte order mark (the mark is skipped; before, it
-    counted as a column of indentation, which only a document whose other
-    lines are indented by one column survived, and such a document is still
-    read as it was); a document that is only `...` (empty), and content after
-    a leading `...` line; a directive other than `%YAML` and `%TAG`
-    (ignored); `:` without a key in a block mapping (`: v`, the key is null);
-    in a flow collection, an entry that is only `:`, an entry of a flow
-    sequence that is only `?`, a key without a value before `,` or the
-    closing bracket (`{a:, b}`, `{a:}`, `[a:]`), a key whose `:` is on the
-    next line, a plain scalar starting with `?` or `:` (`{a: ?b}`, `[:a]`),
-    and a tag without a value (`[!a]`); `:`, `?` or `#` directly after an
-    anchor name (`k: &a: 1`, `k: &a#c`), which is part of the name; a UTF-16
-    surrogate pair written as two escapes in a double-quoted scalar
-    (`"\ud83d\ude00"`, one character).
-  - Read otherwise: `?` directly before a key in a flow collection is part of
-    the key (`{?a: b}` has the key `?a`, `[?a]` is the string `?a`, `{?}` has
-    the key `?`), before it marked the key (`a`, a mapping with the key `a`,
-    a null key); in `&a: v` the anchor is named `a:` and the node is the
-    string `v`, before a mapping from null to `v`.
-  A byte order mark at the start of a later line, between two tokens, is
-  skipped and counts as one column, as before.
-
 ## [0.8.15] - 2026-12-08
 
 This release prepares the replacement of the `git` executable by a Git

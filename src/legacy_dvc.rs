@@ -2,9 +2,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::yaml::Value;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
+use serde_yaml::Value;
 use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
@@ -55,7 +55,7 @@ fn version(cloud: Option<&Value>) -> (Option<String>, Option<String>) {
 }
 
 pub(crate) fn parse_document(raw: &str, origin: &str) -> Result<PointerDocument> {
-    let document: Document = crate::yaml::from_str(raw).map_err(|error| {
+    let document: Document = serde_yaml::from_str(raw).map_err(|error| {
         Error::message(format!("invalid legacy DVC metadata {origin}: {error}"))
     })?;
     Ok(PointerDocument {
@@ -128,7 +128,7 @@ pub(crate) fn normalize_remote_binding(
     let Some(selected) = selected.filter(|name| *name != "workspace-mgr") else {
         return Ok(raw.to_owned());
     };
-    let mut document: Value = crate::yaml::from_str(raw)
+    let mut document: Value = serde_yaml::from_str(raw)
         .map_err(|_| Error::message(format!("invalid legacy pointer {origin:?}")))?;
     if let Some(outputs) = document.get_mut("outs").and_then(Value::as_sequence_mut) {
         for output in outputs {
@@ -140,7 +140,7 @@ pub(crate) fn normalize_remote_binding(
             }
         }
     }
-    crate::yaml::to_string(&document)
+    serde_yaml::to_string(&document)
         .map_err(|_| Error::message("cannot normalize selected legacy storage remote"))
 }
 
@@ -255,7 +255,7 @@ pub(crate) fn selected_remote(
 }
 
 pub(crate) fn hash_algorithm(raw: &str, origin: &str) -> Result<String> {
-    let yaml: Value = crate::yaml::from_str(raw).map_err(|error| {
+    let yaml: Value = serde_yaml::from_str(raw).map_err(|error| {
         Error::message(format!("invalid legacy DVC metadata {origin}: {error}"))
     })?;
     let outputs = yaml["outs"]
@@ -388,19 +388,6 @@ pub(crate) fn parse_directory_manifest(
     Ok(files)
 }
 
-/// One file of a directory manifest as a row of the pointer's `files`.
-fn directory_row(file: &PointerFileVersion) -> Value {
-    let mut row = crate::yaml::Mapping::new();
-    row.insert("relpath".into(), file.relpath.as_str().into());
-    if let Some(md5) = &file.md5 {
-        row.insert("md5".into(), md5.as_str().into());
-    }
-    if let Some(size) = file.size {
-        row.insert("size".into(), size.into());
-    }
-    Value::Mapping(row)
-}
-
 pub(crate) fn import_manifest_with_remote_inventory(
     raw: &str,
     origin: &str,
@@ -417,13 +404,14 @@ pub(crate) fn import_manifest_with_remote_inventory(
         .and_then(|out| out.md5)
         .ok_or_else(|| Error::message("legacy output has no MD5 checksum"))?;
     let mut yaml: Value =
-        crate::yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
+        serde_yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
     let out = &mut yaml["outs"][0];
     if digest.ends_with(".dir") {
         if let Some(bytes) = directory_bytes {
             let files = parse_directory_manifest(bytes, &digest)?;
             if out.get("files").is_none() {
-                out["files"] = Value::Sequence(files.iter().map(directory_row).collect());
+                out["files"] = serde_yaml::to_value(files)
+                    .map_err(|error| Error::message(error.to_string()))?;
             }
         }
         let files = out["files"]
@@ -477,7 +465,7 @@ pub(crate) fn import_manifest_with_remote_inventory(
         out["size"] = size.into();
     }
     let resolved =
-        crate::yaml::to_string(&yaml).map_err(|error| Error::message(error.to_string()))?;
+        serde_yaml::to_string(&yaml).map_err(|error| Error::message(error.to_string()))?;
     import_manifest_inner(&resolved, origin, Some(root))
 }
 
@@ -548,7 +536,7 @@ pub(crate) fn cas_key_candidates(digest: &str, algorithm: &str) -> Result<Vec<St
 fn import_manifest_inner(raw: &str, origin: &str, root: Option<&Path>) -> Result<Manifest> {
     let algorithm = hash_algorithm(raw, origin)?;
     let yaml: Value =
-        crate::yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
+        serde_yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
     for key in yaml
         .as_mapping()
         .into_iter()
@@ -1005,69 +993,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    /// The bytes `serde_yaml` 0.9.34 wrote for these pointers. A rewritten
-    /// pointer is committed, so the bytes are part of the behaviour.
-    #[test]
-    fn a_normalized_pointer_is_written_byte_for_byte_as_before() {
-        let cases = [
-            (
-                "outs:\n- md5: 0123456789abcdef0123456789abcdef\n  size: 19\n  hash: md5\n  path: artifact.bin\n  cloud:\n    research-data:\n      version_id: source-0\n      etag: old-etag\n",
-                "outs:\n- md5: 0123456789abcdef0123456789abcdef\n  size: 19\n  hash: md5\n  path: artifact.bin\n  cloud:\n    workspace-mgr:\n      version_id: source-0\n      etag: old-etag\n",
-            ),
-            (
-                "# written by hand\nmeta: {owner: research, tags: [a, b], empty: {}, none: [], note: ~}\nouts:\n  - md5: \"11111111111111111111111111111111\"\n    size: 0x13\n    hash: 'md5'\n    path: \"dir with space/artifact #1.bin\"   # trailing comment\n    remote: research-data\n    desc: |\n      two\n      lines\n    cloud: {research-data: {version_id: \"123\", etag: 0123}}\n    yes: no\n    ratio: 1.50\n    big: 12345678901234567890\n    when: 2026-12-08\n",
-                "meta:\n  owner: research\n  tags:\n  - a\n  - b\n  empty: {}\n  none: []\n  note: null\nouts:\n- md5: '11111111111111111111111111111111'\n  size: 19\n  hash: md5\n  path: 'dir with space/artifact #1.bin'\n  remote: workspace-mgr\n  desc: |\n    two\n    lines\n  cloud:\n    workspace-mgr:\n      version_id: '123'\n      etag: '0123'\n  yes: no\n  ratio: 1.5\n  big: 12345678901234567890\n  when: 2026-12-08\n",
-            ),
-            (
-                "outs:\n- md5: d41d8cd98f00b204e9800998ecf8427e.dir\n  nfiles: 2\n  path: 数据\n  cloud:\n    research-data:\n      version_id: aggregate\n  files:\n  - relpath: \"a: b.bin\"\n    md5: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    size: 12\n    cloud:\n      research-data:\n        version_id: 'null'\n        etag: \"true\"\n  - relpath: nested/- b.bin\n    md5: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n    size: 19\n    cloud:\n      research-data:\n        version_id: 1e3\n        etag: ''\n",
-                "outs:\n- md5: d41d8cd98f00b204e9800998ecf8427e.dir\n  nfiles: 2\n  path: 数据\n  cloud:\n    workspace-mgr:\n      version_id: aggregate\n  files:\n  - relpath: 'a: b.bin'\n    md5: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    size: 12\n    cloud:\n      workspace-mgr:\n        version_id: 'null'\n        etag: 'true'\n  - relpath: nested/- b.bin\n    md5: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n    size: 19\n    cloud:\n      workspace-mgr:\n        version_id: 1000.0\n        etag: ''\n",
-            ),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(
-                normalize_remote_binding(raw, "data.dvc", Some("research-data")).unwrap(),
-                expected
-            );
-        }
-    }
-
-    /// Every pointer is normalized and then read from the normalized text,
-    /// so what normalization writes must be something this program reads.
-    #[test]
-    fn a_normalized_pointer_is_read_back_whatever_its_path_holds() {
-        for path in [
-            "a\u{2028}b.bin",
-            "a\u{2029}b.bin",
-            "a\u{85}b.bin",
-            "a\u{feff}b.bin",
-            "\u{feff}",
-            "a\tb\u{a0}c 😀.bin",
-        ] {
-            let escaped: String = path
-                .chars()
-                .map(|ch| format!("\\U{:08X}", ch as u32))
-                .collect();
-            let raw = format!(
-                "outs:\n- md5: 0123456789abcdef0123456789abcdef\n  size: 19\n  hash: md5\n  path: \"{escaped}\"\n  cloud:\n    research-data:\n      version_id: source-0\n"
-            );
-            assert_eq!(parse_document(&raw, "data.dvc").unwrap().outs[0].path, path);
-            let normalized =
-                normalize_remote_binding(&raw, "data.dvc", Some("research-data")).unwrap();
-            let document = parse_document(&normalized, "data.dvc").unwrap();
-            assert_eq!(document.outs[0].path, path, "{normalized:?}");
-            assert_eq!(document.outs[0].version_id.as_deref(), Some("source-0"));
-            assert_eq!(
-                normalize_remote_binding(&normalized, "data.dvc", Some("workspace-mgr")).unwrap(),
-                normalized
-            );
-            assert_eq!(
-                normalize_remote_binding(&normalized, "data.dvc", Some("other")).ok(),
-                None,
-                "the binding is under workspace-mgr now"
-            );
-        }
     }
 
     #[test]

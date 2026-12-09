@@ -674,7 +674,7 @@ fn path_version_pointers(
                 "historical storage metadata has no supported checksum: {pointer}"
             )));
         }
-        let yaml: crate::yaml::Value = crate::yaml::from_str(raw).map_err(|_| {
+        let yaml: serde_yaml::Value = serde_yaml::from_str(raw).map_err(|_| {
             Error::message(format!("invalid historical storage metadata: {pointer}"))
         })?;
         let row = &yaml["outs"][0];
