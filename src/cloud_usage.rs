@@ -3638,7 +3638,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("repo");
             fs::create_dir(&root).unwrap();
-            let repo = GitRepo { root };
+            let repo = GitRepo::at(root);
             repo.run(["init", "-q", "-b", "main"]).unwrap();
             repo.run(["config", "user.name", "workspace-mgr test"])
                 .unwrap();

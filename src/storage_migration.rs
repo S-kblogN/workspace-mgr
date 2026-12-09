@@ -1570,9 +1570,7 @@ mod tests {
     #[test]
     fn interrupted_metadata_only_journal_keeps_credentials_ignored_before_scaffold_writes() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         fs::create_dir(repo.root.join(".dvc")).unwrap();
         fs::write(repo.root.join(".dvc/.gitignore"), "/config.local\n").unwrap();
@@ -1637,9 +1635,7 @@ mod tests {
     #[test]
     fn native_route_without_legacy_layout_proof_does_not_guess_cas() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         let config = "[git]\nremote = \"origin\"\nbranch = \"main\"\n[s3]\nurl = \"s3://offline.invalid/repository\"\n";
         fs::write(repo.root.join(CONFIG_NAME), config).unwrap();
@@ -1660,9 +1656,7 @@ mod tests {
     #[test]
     fn proven_cas_using_public_route_retains_old_cache_beside_transfer_cache() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         let config = "[git]\nremote = \"origin\"\nbranch = \"main\"\n[s3]\nurl = \"s3://offline.invalid/repository\"\n";
         fs::write(repo.root.join(CONFIG_NAME), config).unwrap();
@@ -1688,9 +1682,7 @@ mod tests {
     #[test]
     fn version_aware_cache_moves_below_an_existing_native_cache() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         let config = "[git]\nremote = \"origin\"\nbranch = \"main\"\n[s3]\nurl = \"s3://offline.invalid/repository\"\n";
         fs::write(repo.root.join(CONFIG_NAME), config).unwrap();
@@ -1719,7 +1711,7 @@ mod tests {
         for scenario in ["edited-source", "destination-collision"] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
-            let repo = GitRepo { root: root.clone() };
+            let repo = GitRepo::at(root.clone());
             repo.run(["init", "-b", "main"]).unwrap();
             fs::create_dir(root.join(".dvc")).unwrap();
             let config = "[core]\nremote = workspace-mgr\n['remote \"workspace-mgr\"']\nurl = s3://offline.invalid/repository\nversion_aware = true\n";

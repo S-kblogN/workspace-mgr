@@ -540,9 +540,7 @@ mod tests {
     #[test]
     fn committed_requirements_are_read_from_revisions() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "workspace-mgr test"])
             .unwrap();

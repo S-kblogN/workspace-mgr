@@ -5493,9 +5493,7 @@ pub(crate) mod tests {
     #[test]
     fn native_repository_uses_tracked_routing_and_ignores_legacy_remote_files() {
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().to_owned(),
-        };
+        let repo = GitRepo::at(directory.path().to_owned());
         configure_repo(&client("http://127.0.0.1:1"), &repo);
         fs::create_dir(repo.root.join(".dvc")).unwrap();
         fs::write(repo.root.join(".dvc/config"), "[core]\nremote = other\n['remote \"other\"']\nurl = s3://wrong/wrong\nendpointurl = https://wrong.invalid\n").unwrap();
@@ -5514,9 +5512,7 @@ pub(crate) mod tests {
     #[test]
     fn malformed_root_configuration_never_falls_back_to_a_legacy_remote() {
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().to_owned(),
-        };
+        let repo = GitRepo::at(directory.path().to_owned());
         repo.run(["init", "-q"]).unwrap();
         fs::create_dir(repo.root.join(".dvc")).unwrap();
         fs::write(repo.root.join(".dvc/config"), "[core]\nremote = old\n['remote \"old\"']\nurl = s3://legacy/root\naccess_key_id = fixture\nsecret_access_key = fixture-secret\n").unwrap();
@@ -5537,9 +5533,7 @@ pub(crate) mod tests {
     #[test]
     fn local_credentials_reject_routing_overrides_and_redact_parse_errors() {
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().to_owned(),
-        };
+        let repo = GitRepo::at(directory.path().to_owned());
         repo.run(["init", "-q"]).unwrap();
         fs::create_dir_all(repo.root.join(".workspace-mgr/local")).unwrap();
         for raw in [
@@ -5559,7 +5553,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let primary_root = directory.path().join("primary");
         fs::create_dir(&primary_root).unwrap();
-        let primary = GitRepo { root: primary_root };
+        let primary = GitRepo::at(primary_root);
         configure_repo(&client("http://127.0.0.1:1"), &primary);
         primary.run(["add", ".workspace-mgr.toml"]).unwrap();
         primary
@@ -5577,7 +5571,7 @@ pub(crate) mod tests {
         primary
             .run(["worktree", "add", "--detach", linked_root.to_str().unwrap()])
             .unwrap();
-        let linked = GitRepo { root: linked_root };
+        let linked = GitRepo::at(linked_root);
         fs::create_dir_all(linked.root.join(".workspace-mgr/local")).unwrap();
         fs::write(
             linked.root.join(CREDENTIALS_NAME),
@@ -5603,7 +5597,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let primary_root = directory.path().join("primary");
         fs::create_dir(&primary_root).unwrap();
-        let primary = GitRepo { root: primary_root };
+        let primary = GitRepo::at(primary_root);
         primary.run(["init", "-q"]).unwrap();
         fs::create_dir(primary.root.join(".dvc")).unwrap();
         fs::write(
@@ -5633,9 +5627,7 @@ pub(crate) mod tests {
                 historical_root.to_str().unwrap(),
             ])
             .unwrap();
-        let historical = GitRepo {
-            root: historical_root,
-        };
+        let historical = GitRepo::at(historical_root);
         assert!(!Config::path(&historical).exists());
         let resolved = S3Client::from_repo(&historical).unwrap();
         assert_eq!(resolved.bucket, "historical-bucket");
@@ -5653,9 +5645,7 @@ pub(crate) mod tests {
     #[test]
     fn local_credentials_cannot_traverse_symlinks() {
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().to_owned(),
-        };
+        let repo = GitRepo::at(directory.path().to_owned());
         repo.run(["init", "-q"]).unwrap();
         fs::create_dir_all(repo.root.join(".workspace-mgr/local")).unwrap();
         let outside = directory.path().join("private-source");

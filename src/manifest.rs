@@ -703,9 +703,7 @@ mod tests {
     #[test]
     fn published_manifests_of_other_tasks_may_carry_unknown_fields() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let task_id = "20260829-170000-sample-task";
         let write = |path: &str, raw: &str| {
@@ -759,9 +757,7 @@ mod tests {
 
     fn load_manifest_at(raw: &str, directory: &str) -> Result<ResolvedTask> {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         let path = repo.root.join(directory).join(TASK_MANIFEST_NAME);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, raw).unwrap();
@@ -771,9 +767,7 @@ mod tests {
     #[test]
     fn infrastructure_manifests_are_per_task_and_require_explicit_selection() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let raw = |slug: &str| {
             format!(

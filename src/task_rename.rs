@@ -391,16 +391,15 @@ fn inspect_remote_task(
     // A newer release may have published the task branch with a declaration
     // this one does not meet.
     require_supported_cli_at(repo, &fetched, &format!("{}/{}", task.remote, task.branch))?;
-    let merged = repo.run_unchecked(["merge-base", "--is-ancestor", &fetched, remote_base_oid])?;
-    match merged.code {
-        0 => Err(Error::message(
+    let merged = repo
+        .is_ancestor(&fetched, remote_base_oid)
+        .map_err(|_| Error::message("failed to determine whether the task branch was merged"))?;
+    if merged {
+        return Err(Error::message(
             "task branch is already contained in the remote shared branch; merged tasks cannot be renamed",
-        )),
-        1 => Ok(Some(fetched)),
-        _ => Err(Error::message(
-            "failed to determine whether the task branch was merged",
-        )),
+        ));
     }
+    Ok(Some(fetched))
 }
 
 fn validate_paths(

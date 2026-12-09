@@ -279,24 +279,15 @@ fn snapshot(repo: &GitRepo, task: &ResolvedTask) -> Result<DiscardSnapshot> {
 
 fn reject_merged_task(repo: &GitRepo, task: &ResolvedTask, state: &DiscardSnapshot) -> Result<()> {
     if let Some(remote) = &state.remote_branch_oid {
-        let ancestor = repo.run_unchecked([
-            "merge-base",
-            "--is-ancestor",
-            remote,
-            &state.remote_base_oid,
-        ])?;
-        match ancestor.code {
-            0 => {
-                return Err(Error::message(
-                    "task branch is already contained in the remote shared branch; merged tasks cannot be discarded",
-                ));
-            }
-            1 => {}
-            _ => {
-                return Err(Error::message(
-                    "failed to determine whether the task branch was merged",
-                ));
-            }
+        let merged = repo
+            .is_ancestor(remote, &state.remote_base_oid)
+            .map_err(|_| {
+                Error::message("failed to determine whether the task branch was merged")
+            })?;
+        if merged {
+            return Err(Error::message(
+                "task branch is already contained in the remote shared branch; merged tasks cannot be discarded",
+            ));
         }
     }
     if let Some(path) = &task.task_path {

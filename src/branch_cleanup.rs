@@ -284,15 +284,15 @@ fn merged_proof(
             "merged PR has invalid exact commit evidence",
         ));
     }
-    let ancestor = repo.run_unchecked(["merge-base", "--is-ancestor", &merge.oid, base])?;
-    match ancestor.code {
-        0 => Ok(Ok(pr)),
-        1 => Ok(Err(
+    let reachable = repo.is_ancestor(&merge.oid, base).map_err(|_| {
+        Error::message("cannot verify the PR merge commit on the synchronized base")
+    })?;
+    if reachable {
+        Ok(Ok(pr))
+    } else {
+        Ok(Err(
             "PR merge is not reachable from the synchronized base".into()
-        )),
-        _ => Err(Error::message(
-            "cannot verify the PR merge commit on the synchronized base",
-        )),
+        ))
     }
 }
 
@@ -407,11 +407,7 @@ fn remove_tracking_ref(
     }
     // HEAD and other symbolic aliases are repository configuration, not stale
     // cached branch tips. Never dereference one while removing a cache ref.
-    if repo
-        .run_unchecked(["symbolic-ref", "--quiet", &reference])?
-        .code
-        != 1
-    {
+    if repo.symbolic_target(&reference)?.is_some() {
         return Ok(());
     }
     repo.run([
@@ -425,26 +421,18 @@ fn remove_tracking_ref(
 }
 
 fn local_heads(repo: &GitRepo) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
-    let output = repo.run([
-        "for-each-ref",
-        "--format=%(refname)%00%(objectname)%00%(symref)",
-        "refs/heads/",
-    ])?;
     let mut result = BTreeMap::new();
     let mut symbolic = BTreeSet::new();
-    for line in output.stdout.lines() {
-        let fields = line.split('\0').collect::<Vec<_>>();
-        if fields.len() != 3 || !oid(fields[1]) {
-            return Err(Error::message("invalid local branch listing"));
-        }
-        let name = fields[0]
+    for entry in repo.refs_under("refs/heads/", false)? {
+        let name = entry
+            .name
             .strip_prefix("refs/heads/")
             .ok_or_else(|| Error::message("local branch listing escaped heads"))?;
         repo.validate_branch(name)?;
-        if !fields[2].is_empty() {
+        if entry.symbolic_target.is_some() {
             symbolic.insert(name.to_owned());
         }
-        result.insert(name.to_owned(), fields[1].to_owned());
+        result.insert(name.to_owned(), entry.oid);
     }
     Ok((result, symbolic))
 }
@@ -585,4 +573,46 @@ fn failure(report: &mut BranchCleanupReport, branch: &str, action: &'static str,
         action,
         error: error.to_string(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_branch_listing_fails_when_git_skips_a_broken_ref() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = GitRepo::at(directory.path());
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        repo.run([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ])
+        .unwrap();
+        repo.run(["symbolic-ref", "refs/heads/alias", "refs/heads/main"])
+            .unwrap();
+        let head = repo.optional_oid("HEAD").unwrap().unwrap();
+        let (heads, symbolic) = local_heads(&repo).unwrap();
+        assert_eq!(
+            heads,
+            BTreeMap::from([
+                ("alias".to_owned(), head.clone()),
+                ("main".to_owned(), head)
+            ])
+        );
+        assert_eq!(symbolic, BTreeSet::from(["alias".to_owned()]));
+
+        std::fs::write(directory.path().join(".git/refs/heads/broken"), "garbage\n").unwrap();
+        let error = local_heads(&repo).unwrap_err().to_string();
+        assert!(error.contains("refs/heads/broken"), "{error}");
+    }
 }

@@ -469,9 +469,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, GitRepo, PathBuf) {
         let temporary = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temporary.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let local = directory_unmigrated(&repo).unwrap();
         fs::create_dir_all(&local).unwrap();

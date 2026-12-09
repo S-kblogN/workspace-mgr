@@ -9,9 +9,7 @@ use sha2::{Digest, Sha256};
 
 fn repo() -> (tempfile::TempDir, GitRepo) {
     let directory = tempfile::tempdir().unwrap();
-    let repo = GitRepo {
-        root: directory.path().to_path_buf(),
-    };
+    let repo = GitRepo::at(directory.path().to_path_buf());
     (directory, repo)
 }
 fn entry(object: &str) -> Entry {
@@ -1485,9 +1483,7 @@ fn named_remote_git_history_hydrates_original_file_and_directory_versions() {
         &old_oid,
     ])
     .unwrap();
-    let historical_repo = GitRepo {
-        root: checkout.clone(),
-    };
+    let historical_repo = GitRepo::at(checkout.clone());
     crate::storage_metadata::link_private_worktree_state(&repo, &historical_repo).unwrap();
     let report = crate::storage_metadata::hydrate(
         &historical_repo,
@@ -1920,7 +1916,7 @@ fn generic_destination_guard_fixture(
             );
             retired.store(true, Ordering::SeqCst);
             if matches!(fault, DestinationGuardFault::BindingAfterDelete) {
-                GitRepo { root: root.clone() }
+                GitRepo::at(root.clone())
                     .run(["push", "-q", "origin", &format!(":{reference}")])
                     .unwrap();
             }
@@ -2707,9 +2703,7 @@ fn cleanup_run_fixture(
     use std::sync::atomic::AtomicBool;
 
     let directory = tempfile::tempdir().unwrap();
-    let repo = GitRepo {
-        root: directory.path().join("checkout"),
-    };
+    let repo = GitRepo::at(directory.path().join("checkout"));
     fs::create_dir(&repo.root).unwrap();
     let receipt = copied_receipt();
     published_proof(&repo, &directory.path().join("remote.git"), &receipt);
@@ -2788,9 +2782,7 @@ enum LaterPublication {
 /// the receipt.
 #[cfg(unix)]
 fn publish_from_another_checkout(home: &std::path::Path, later: LaterPublication) {
-    let other = GitRepo {
-        root: home.join(format!("other-{later:?}")),
-    };
+    let other = GitRepo::at(home.join(format!("other-{later:?}")));
     crate::process::run(
         "git",
         [
@@ -2958,9 +2950,7 @@ fn cleanup_refuses_when_the_moved_shared_branch_publishes_another_receipt() {
 #[test]
 fn cleanup_refuses_a_shared_branch_reconfigured_during_the_run() {
     let fixture = cleanup_run_fixture(|home| {
-        let repo = GitRepo {
-            root: home.join("checkout"),
-        };
+        let repo = GitRepo::at(home.join("checkout"));
         let mut config = crate::config::Config::load(&repo).unwrap();
         config.git.branch = "another".into();
         fs::write(crate::config::Config::path(&repo), config.render().unwrap()).unwrap();
@@ -2982,9 +2972,7 @@ fn cleanup_refuses_a_shared_branch_reconfigured_during_the_run() {
 fn cleanup_refuses_a_binding_removed_or_replaced_after_its_proof_and_before_the_deletion() {
     for replace in [false, true] {
         let fixture = cleanup_run_fixture(move |home| {
-            let repo = GitRepo {
-                root: home.join("checkout"),
-            };
+            let repo = GitRepo::at(home.join("checkout"));
             let reference = crate::archive_registry::binding_ref(&copied_receipt()).unwrap();
             let refspec = if replace {
                 let other = crate::archive_git_control::object_ids(&repo.root, "{}", true).unwrap();

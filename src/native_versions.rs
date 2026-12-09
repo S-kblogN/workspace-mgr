@@ -833,13 +833,7 @@ fn bound_destination_receipts(
         &refspec,
     ];
     let fetch_claims = || repo.run(claims).map(drop);
-    let list_claims = || {
-        repo.run([
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            &namespace,
-        ])
-    };
+    let list_claims = || repo.refs_under(&namespace, false);
     // Groups of one run discover the claims at the same time. Their fetches
     // write the same local refs, and Git fails a fetch that finds a ref
     // locked by another instead of waiting for it.
@@ -859,11 +853,10 @@ fn bound_destination_receipts(
     };
     let mut receipts = Vec::new();
     let mut bindings = BTreeMap::new();
-    for line in listing.stdout.lines() {
-        let (oid, reference) = line
-            .split_once(' ')
-            .ok_or_else(|| Error::message("invalid archive destination protection ref response"))?;
-        let suffix = reference
+    for entry in &listing {
+        let oid = entry.oid.as_str();
+        let suffix = entry
+            .name
             .strip_prefix(&format!("{namespace}/"))
             .ok_or_else(|| {
                 Error::message("archive destination protection ref escaped its namespace")

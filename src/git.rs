@@ -10,6 +10,18 @@ use crate::process::{
 #[derive(Debug, Clone)]
 pub struct GitRepo {
     pub root: PathBuf,
+    // Keeps construction inside this module, where the backend lives.
+    _backend: (),
+}
+
+/// One ref from a listing. `peeled` is the object an annotated tag finally
+/// names, and is filled only when the listing was asked to peel tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefEntry {
+    pub name: String,
+    pub oid: String,
+    pub symbolic_target: Option<String>,
+    pub peeled: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +32,14 @@ pub(crate) struct TreeEntry {
 }
 
 impl GitRepo {
+    /// A handle for the checkout at `root`, which is not inspected.
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            _backend: (),
+        }
+    }
+
     pub fn discover(path: &Path) -> Result<Self> {
         let candidate = path.canonicalize().map_err(|source| Error::Io {
             path: path.to_path_buf(),
@@ -41,9 +61,7 @@ impl GitRepo {
                 candidate.display()
             )));
         }
-        Ok(Self {
-            root: PathBuf::from(output.stdout.trim()),
-        })
+        Ok(Self::at(output.stdout.trim()))
     }
 
     pub fn discover_for_manifest(path: &Path) -> Result<Self> {
@@ -765,14 +783,124 @@ impl GitRepo {
         }
     }
 
+    /// The object id `reference` (`HEAD` or a full `refs/...` name) points
+    /// to: a tag ref gives the tag object, and the object is not looked up.
+    /// `None` means the ref does not exist; a ref Git cannot read is an error.
     pub fn optional_oid(&self, reference: &str) -> Result<Option<String>> {
+        if reference != "HEAD" && !reference.starts_with("refs/") {
+            return Err(Error::message(format!(
+                "cannot resolve {reference:?}: expected HEAD or a full ref name"
+            )));
+        }
         let output = self.run_unchecked(["rev-parse", "--verify", "--quiet", reference])?;
+        match output.code {
+            0 => Ok(Some(output.stdout.trim().to_owned())),
+            // Git also exits 1 for a ref it found and could not use, and
+            // says so only on stderr.
+            1 if output.stderr.trim().is_empty() => Ok(None),
+            1 => Err(Error::message(format!(
+                "failed to resolve {reference}: {}",
+                output.stderr.trim()
+            ))),
+            _ => Err(Error::message(command_detail(
+                &output.stderr,
+                &format!("failed to resolve {reference}"),
+            ))),
+        }
+    }
+
+    /// The full name of the ref that the symbolic ref `reference` points to,
+    /// whether or not that target exists. `None` means `reference` is a plain
+    /// ref or does not exist.
+    pub fn symbolic_target(&self, reference: &str) -> Result<Option<String>> {
+        let output = self.run_unchecked(["symbolic-ref", "--quiet", reference])?;
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),
             1 => Ok(None),
             _ => Err(Error::message(command_detail(
                 &output.stderr,
-                &format!("failed to resolve {reference}"),
+                &format!("failed to read symbolic ref {reference}"),
+            ))),
+        }
+    }
+
+    /// The refs below `prefix`, which matches whole path components, in
+    /// Git's order. A ref that Git skips because it cannot read it fails the
+    /// listing: callers treat a ref that is not listed as one that does not
+    /// exist.
+    pub(crate) fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
+        let mut format = "--format=%(refname)%00%(objectname)%00%(symref)".to_owned();
+        if peel_tags {
+            format.push_str("%00%(*objectname)");
+        }
+        let output = self.run_unchecked(["for-each-ref", &format, prefix])?;
+        if !output.success() {
+            return Err(Error::message(command_detail(
+                &output.stderr,
+                &format!("failed to list refs under {prefix}"),
+            )));
+        }
+        if let Some(skipped) = output
+            .stderr
+            .lines()
+            .find(|line| line.starts_with("warning: ignoring "))
+        {
+            return Err(Error::message(format!(
+                "failed to list refs under {prefix}: {skipped}"
+            )));
+        }
+        let expected = if peel_tags { 4 } else { 3 };
+        let optional = |field: &str| (!field.is_empty()).then(|| field.to_owned());
+        output
+            .stdout
+            .lines()
+            .map(|line| {
+                let fields = line.split('\0').collect::<Vec<_>>();
+                if fields.len() != expected || !is_oid(fields[1]) {
+                    return Err(Error::message(format!(
+                        "invalid ref listing under {prefix}"
+                    )));
+                }
+                let peeled = fields.get(3).copied().and_then(optional);
+                if peeled.as_deref().is_some_and(|oid| !is_oid(oid)) {
+                    return Err(Error::message(format!(
+                        "invalid ref listing under {prefix}"
+                    )));
+                }
+                Ok(RefEntry {
+                    name: fields[0].to_owned(),
+                    oid: fields[1].to_owned(),
+                    symbolic_target: optional(fields[2]),
+                    peeled,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether commit `ancestor` is reachable from commit `descendant`; a
+    /// commit is its own ancestor.
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let output = self.run_unchecked(["merge-base", "--is-ancestor", ancestor, descendant])?;
+        match output.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(Error::message(command_detail(
+                &output.stderr,
+                &format!("cannot compare {ancestor} with {descendant}"),
+            ))),
+        }
+    }
+
+    /// A best common ancestor of two commits; `None` when their histories
+    /// are unrelated.
+    pub fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
+        let output = self.run_unchecked(["merge-base", one, two])?;
+        match output.code {
+            0 => Ok(Some(output.stdout.trim().to_owned())),
+            1 => Ok(None),
+            _ => Err(Error::message(command_detail(
+                &output.stderr,
+                &format!("cannot find a common ancestor of {one} and {two}"),
             ))),
         }
     }
@@ -886,6 +1014,19 @@ impl GitRepo {
             )));
         }
         Ok(())
+    }
+
+    /// Whether `branch` is a name Git accepts below `refs/heads/`.
+    pub fn is_valid_branch(&self, branch: &str) -> Result<bool> {
+        let output = self.run_unchecked(["check-ref-format", &format!("refs/heads/{branch}")])?;
+        match output.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(Error::message(command_detail(
+                &output.stderr,
+                &format!("failed to check the branch name {branch:?}"),
+            ))),
+        }
     }
 
     pub fn validate_branch(&self, branch: &str) -> Result<()> {
@@ -1027,6 +1168,10 @@ impl BlobBatchDecoder {
     }
 }
 
+fn is_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn command_detail(stderr: &str, fallback: &str) -> String {
     let detail = stderr.trim();
     if detail.is_empty() {
@@ -1042,9 +1187,7 @@ mod tests {
 
     fn fixture() -> (tempfile::TempDir, GitRepo) {
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(directory.path().to_path_buf());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "Batch fixture"]).unwrap();
         repo.run(["config", "user.email", "fixture@example.invalid"])
@@ -1262,5 +1405,479 @@ mod tests {
         })
         .unwrap();
         assert_eq!(visited, 1_001);
+    }
+
+    /// The ref and ancestry helpers against the Git commands they stand for.
+    mod refs {
+        use super::*;
+
+        const ABSENT_OID: &str = "1234567890123456789012345678901234567890";
+
+        struct Fixture {
+            _directory: tempfile::TempDir,
+            repo: GitRepo,
+            linked: GitRepo,
+            first: String,
+            second: String,
+            orphan: String,
+            v1: String,
+            v2: String,
+            blob: String,
+        }
+
+        impl Fixture {
+            /// The main checkout and a linked one, which share every ref.
+            fn checkouts(&self) -> [&GitRepo; 2] {
+                [&self.repo, &self.linked]
+            }
+        }
+
+        fn text(repo: &GitRepo, args: &[&str]) -> String {
+            repo.run(args).unwrap().stdout.trim().to_owned()
+        }
+
+        fn init(root: &Path) -> GitRepo {
+            fs::create_dir_all(root).unwrap();
+            let repo = GitRepo::at(root);
+            repo.run(["init", "-q", "-b", "main"]).unwrap();
+            for (key, value) in [
+                ("user.name", "Ref fixture"),
+                ("user.email", "fixture@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("tag.gpgsign", "false"),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            repo
+        }
+
+        /// Two commits on `main`, an unrelated `orphan` branch, the annotated
+        /// tag `v1`, the tag `v2` of that tag, the symbolic ref
+        /// `refs/heads/sym` and a linked checkout.
+        fn fixture() -> Fixture {
+            let directory = tempfile::tempdir().unwrap();
+            let repo = init(&directory.path().join("repo"));
+            repo.run(["commit", "-q", "--allow-empty", "-m", "first"])
+                .unwrap();
+            let first = text(&repo, &["rev-parse", "HEAD"]);
+            repo.run(["commit", "-q", "--allow-empty", "-m", "second"])
+                .unwrap();
+            let second = text(&repo, &["rev-parse", "HEAD"]);
+            let tree = text(&repo, &["rev-parse", "HEAD^{tree}"]);
+            let orphan = text(&repo, &["commit-tree", &tree, "-m", "orphan"]);
+            repo.run(["update-ref", "refs/heads/orphan", &orphan])
+                .unwrap();
+            repo.run(["tag", "-a", "-m", "v1", "v1", &second]).unwrap();
+            repo.run(["tag", "-a", "-m", "v2", "v2", "v1"]).unwrap();
+            repo.run(["symbolic-ref", "refs/heads/sym", "refs/heads/main"])
+                .unwrap();
+            let blob = String::from_utf8(
+                repo.run_bytes(["hash-object", "-w", "--stdin"], Some(b"blob"))
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned();
+            let linked = directory.path().join("linked");
+            repo.run([
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &linked.to_string_lossy(),
+                "main",
+            ])
+            .unwrap();
+            Fixture {
+                v1: text(&repo, &["rev-parse", "refs/tags/v1"]),
+                v2: text(&repo, &["rev-parse", "refs/tags/v2"]),
+                linked: GitRepo::at(linked),
+                repo,
+                first,
+                second,
+                orphan,
+                blob,
+                _directory: directory,
+            }
+        }
+
+        fn write_ref(repo: &GitRepo, name: &str, content: &str) {
+            let path = repo.root.join(".git").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        fn garbage_ref(repo: &GitRepo, name: &str) {
+            write_ref(repo, name, "not an object id\n");
+        }
+
+        fn dangling_symref(repo: &GitRepo) {
+            repo.run(["symbolic-ref", "refs/heads/dangling", "refs/heads/nowhere"])
+                .unwrap();
+        }
+
+        /// What exit codes 0 and 1 of a Git query mean; any other is an error.
+        fn answer(repo: &GitRepo, args: &[&str]) -> Option<Option<String>> {
+            let output = repo.run_unchecked(args).unwrap();
+            match output.code {
+                0 => Some(Some(output.stdout.trim().to_owned())),
+                1 => Some(None),
+                _ => None,
+            }
+        }
+
+        fn listed(repo: &GitRepo, prefix: &str, peel_tags: bool) -> Vec<RefEntry> {
+            let column = |field: &str| {
+                let output = repo
+                    .run(["for-each-ref", &format!("--format={field}"), prefix])
+                    .unwrap()
+                    .stdout;
+                output.lines().map(str::to_owned).collect::<Vec<_>>()
+            };
+            let optional = |value: &String| (!value.is_empty()).then(|| value.clone());
+            let names = column("%(refname)");
+            let oids = column("%(objectname)");
+            let targets = column("%(symref)");
+            let peeled = column("%(*objectname)");
+            assert_eq!(names.len(), oids.len());
+            names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| RefEntry {
+                    name: name.clone(),
+                    oid: oids[index].clone(),
+                    symbolic_target: targets.get(index).and_then(optional),
+                    peeled: peeled.get(index).filter(|_| peel_tags).and_then(optional),
+                })
+                .collect()
+        }
+
+        #[test]
+        fn optional_oid_agrees_with_rev_parse() {
+            let fixture = fixture();
+            write_ref(&fixture.repo, "refs/heads/missing-object", ABSENT_OID);
+            for repo in fixture.checkouts() {
+                for (reference, expected) in [
+                    ("HEAD", Some(&fixture.second)),
+                    ("refs/heads/main", Some(&fixture.second)),
+                    ("refs/heads/sym", Some(&fixture.second)),
+                    ("refs/heads/orphan", Some(&fixture.orphan)),
+                    ("refs/tags/v1", Some(&fixture.v1)),
+                    ("refs/tags/v2", Some(&fixture.v2)),
+                    ("refs/heads/missing-object", Some(&ABSENT_OID.to_owned())),
+                    ("refs/heads/absent", None),
+                    ("refs/heads", None),
+                ] {
+                    let found = repo.optional_oid(reference).unwrap();
+                    assert_eq!(found.as_ref(), expected, "{reference}");
+                    assert_eq!(
+                        Some(found),
+                        answer(repo, &["rev-parse", "--verify", "--quiet", reference]),
+                        "{reference}"
+                    );
+                }
+            }
+            assert_ne!(fixture.v1, fixture.second);
+        }
+
+        #[test]
+        fn optional_oid_reads_an_unborn_head_as_absent() {
+            let directory = tempfile::tempdir().unwrap();
+            let repo = init(directory.path());
+            assert_eq!(repo.optional_oid("HEAD").unwrap(), None);
+            assert_eq!(repo.optional_oid("refs/heads/main").unwrap(), None);
+            assert_eq!(
+                answer(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"]),
+                Some(None)
+            );
+        }
+
+        #[test]
+        fn optional_oid_fails_for_a_ref_git_cannot_use() {
+            let fixture = fixture();
+            garbage_ref(&fixture.repo, "refs/heads/garbage");
+            dangling_symref(&fixture.repo);
+            for repo in fixture.checkouts() {
+                for (reference, warning) in [
+                    ("refs/heads/garbage", "ignoring broken ref"),
+                    ("refs/heads/dangling", "ignoring dangling symref"),
+                ] {
+                    // Git itself answers as for a ref that does not exist.
+                    let output = repo
+                        .run_unchecked(["rev-parse", "--verify", "--quiet", reference])
+                        .unwrap();
+                    assert_eq!(output.code, 1, "{reference}");
+                    let error = repo.optional_oid(reference).unwrap_err().to_string();
+                    assert!(error.contains(warning), "{error}");
+                    assert!(error.contains(reference), "{error}");
+                }
+                assert_eq!(repo.optional_oid("refs/heads/absent").unwrap(), None);
+            }
+        }
+
+        #[test]
+        fn optional_oid_refuses_a_short_name_without_asking_git() {
+            let fixture = fixture();
+            // A checkout that does not exist: any Git process would fail in
+            // another way.
+            let nowhere = GitRepo::at(fixture.repo.root.join("absent"));
+            for reference in ["main", "v1", "heads/main", "HEAD^", "refs", ""] {
+                for repo in [&fixture.repo, &nowhere] {
+                    let error = repo.optional_oid(reference).unwrap_err().to_string();
+                    assert!(
+                        error.contains("expected HEAD or a full ref name"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn symbolic_target_agrees_with_symbolic_ref() {
+            let fixture = fixture();
+            dangling_symref(&fixture.repo);
+            garbage_ref(&fixture.repo, "refs/heads/garbage");
+            for repo in fixture.checkouts() {
+                for (reference, expected) in [
+                    ("refs/heads/sym", Some("refs/heads/main")),
+                    ("refs/heads/dangling", Some("refs/heads/nowhere")),
+                    ("refs/heads/main", None),
+                    ("refs/tags/v1", None),
+                    ("refs/heads/absent", None),
+                ] {
+                    let found = repo.symbolic_target(reference).unwrap();
+                    assert_eq!(found.as_deref(), expected, "{reference}");
+                    assert_eq!(
+                        Some(found),
+                        answer(repo, &["symbolic-ref", "--quiet", reference]),
+                        "{reference}"
+                    );
+                }
+                assert_eq!(
+                    answer(repo, &["symbolic-ref", "--quiet", "refs/heads/garbage"]),
+                    None
+                );
+                let error = repo
+                    .symbolic_target("refs/heads/garbage")
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("refs/heads/garbage"), "{error}");
+            }
+            let main = fixture.repo.symbolic_target("HEAD").unwrap();
+            assert_eq!(main.as_deref(), Some("refs/heads/main"));
+            assert_eq!(fixture.linked.symbolic_target("HEAD").unwrap(), None);
+        }
+
+        #[test]
+        fn refs_under_agrees_with_for_each_ref() {
+            let fixture = fixture();
+            for repo in fixture.checkouts() {
+                for peel_tags in [false, true] {
+                    for prefix in [
+                        "refs/heads/",
+                        "refs/heads",
+                        "refs/tags",
+                        "refs/",
+                        "refs/hea",
+                    ] {
+                        assert_eq!(
+                            repo.refs_under(prefix, peel_tags).unwrap(),
+                            listed(repo, prefix, peel_tags),
+                            "{prefix}"
+                        );
+                    }
+                }
+                assert_eq!(repo.refs_under("refs/hea", true).unwrap(), Vec::new());
+                let entry = |name: &str, oid: &String, target: Option<&str>| RefEntry {
+                    name: name.to_owned(),
+                    oid: oid.clone(),
+                    symbolic_target: target.map(str::to_owned),
+                    peeled: None,
+                };
+                assert_eq!(
+                    repo.refs_under("refs/heads/", true).unwrap(),
+                    [
+                        entry("refs/heads/main", &fixture.second, None),
+                        entry("refs/heads/orphan", &fixture.orphan, None),
+                        entry("refs/heads/sym", &fixture.second, Some("refs/heads/main")),
+                    ]
+                );
+                let tags = repo.refs_under("refs/tags", true).unwrap();
+                assert_eq!(tags.len(), 2);
+                assert_eq!(
+                    (tags[0].name.as_str(), &tags[0].oid),
+                    ("refs/tags/v1", &fixture.v1)
+                );
+                assert_eq!(
+                    (tags[1].name.as_str(), &tags[1].oid),
+                    ("refs/tags/v2", &fixture.v2)
+                );
+                assert_eq!(tags[0].peeled.as_ref(), Some(&fixture.second));
+                // Git peels a tag of a tag to the commit; releases before
+                // that change stop at the inner tag.
+                let nested = tags[1].peeled.as_ref().unwrap();
+                assert!(
+                    nested == &fixture.second || nested == &fixture.v1,
+                    "{nested}"
+                );
+                assert!(
+                    repo.refs_under("refs/tags", false)
+                        .unwrap()
+                        .iter()
+                        .all(|tag| tag.peeled.is_none())
+                );
+            }
+        }
+
+        #[test]
+        fn refs_under_leaves_out_a_dangling_symref_as_git_does() {
+            let fixture = fixture();
+            let before = fixture.repo.refs_under("refs/heads/", false).unwrap();
+            dangling_symref(&fixture.repo);
+            for repo in fixture.checkouts() {
+                assert_eq!(repo.refs_under("refs/heads/", false).unwrap(), before);
+                assert_eq!(listed(repo, "refs/heads/", false), before);
+            }
+        }
+
+        #[test]
+        fn refs_under_fails_when_git_skips_a_broken_ref() {
+            let fixture = fixture();
+            let namespace = "refs/workspace-mgr/s3-protection/remote";
+            let kept = format!("{namespace}/heads/main");
+            fixture
+                .repo
+                .run(["update-ref", &kept, &fixture.second])
+                .unwrap();
+            let broken = format!("{namespace}/tags/broken");
+            garbage_ref(&fixture.repo, &broken);
+            for repo in fixture.checkouts() {
+                // Git lists the readable ref and exits 0.
+                let output = repo
+                    .run_unchecked(["for-each-ref", "--format=%(refname)", namespace])
+                    .unwrap();
+                assert_eq!((output.code, output.stdout.trim()), (0, kept.as_str()));
+                for peel_tags in [false, true] {
+                    let error = repo
+                        .refs_under(namespace, peel_tags)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(error.contains("ignoring broken ref"), "{error}");
+                    assert!(error.contains(&broken), "{error}");
+                }
+                // Another namespace is not affected.
+                assert_eq!(repo.refs_under("refs/heads/", false).unwrap().len(), 3);
+            }
+        }
+
+        #[test]
+        fn refs_under_fails_for_a_ref_to_a_missing_object() {
+            let fixture = fixture();
+            write_ref(&fixture.repo, "refs/tags/missing-object", ABSENT_OID);
+            for repo in fixture.checkouts() {
+                assert!(
+                    !repo
+                        .run_unchecked(["for-each-ref", "--format=%(*objectname)", "refs/tags"])
+                        .unwrap()
+                        .success()
+                );
+                let error = repo.refs_under("refs/tags", true).unwrap_err().to_string();
+                assert!(error.contains("refs/tags/missing-object"), "{error}");
+            }
+        }
+
+        #[test]
+        fn ancestry_agrees_with_merge_base() {
+            let fixture = fixture();
+            let (first, second, orphan) = (&fixture.first, &fixture.second, &fixture.orphan);
+            for repo in fixture.checkouts() {
+                for (one, two, ancestor, base) in [
+                    (first, second, Some(true), Some(Some(first))),
+                    (second, first, Some(false), Some(Some(first))),
+                    (second, second, Some(true), Some(Some(second))),
+                    (orphan, second, Some(false), Some(None)),
+                    (second, orphan, Some(false), Some(None)),
+                    (&ABSENT_OID.to_owned(), second, None, None),
+                    (second, &ABSENT_OID.to_owned(), None, None),
+                    (&fixture.blob, second, None, None),
+                    (second, &fixture.blob, None, None),
+                    (&"refs/heads/absent".to_owned(), second, None, None),
+                ] {
+                    let case = format!("{one} {two}");
+                    let is_ancestor = repo.is_ancestor(one, two);
+                    assert_eq!(is_ancestor.as_ref().ok().copied(), ancestor, "{case}");
+                    assert_eq!(
+                        is_ancestor.as_ref().ok().copied(),
+                        answer(repo, &["merge-base", "--is-ancestor", one, two])
+                            .map(|answer| answer.is_some()),
+                        "{case}"
+                    );
+                    let merge_base = repo.merge_base(one, two);
+                    assert_eq!(merge_base.as_ref().ok().map(Option::as_ref), base, "{case}");
+                    assert_eq!(
+                        merge_base.as_ref().ok().cloned(),
+                        answer(repo, &["merge-base", one, two]),
+                        "{case}"
+                    );
+                    if ancestor.is_none() {
+                        let stderr = repo
+                            .run_unchecked(["merge-base", "--is-ancestor", one, two])
+                            .unwrap()
+                            .stderr;
+                        assert_eq!(is_ancestor.unwrap_err().to_string(), stderr.trim());
+                        assert!(!stderr.trim().is_empty());
+                    }
+                }
+                assert!(repo.is_ancestor("refs/tags/v2", "refs/heads/sym").unwrap());
+            }
+        }
+
+        #[test]
+        fn is_valid_branch_agrees_with_check_ref_format() {
+            let fixture = fixture();
+            for (branch, expected) in [
+                ("main", true),
+                ("task/one", true),
+                ("-dash", true),
+                ("HEAD", true),
+                ("a.b", true),
+                ("a{b", true),
+                ("@", true),
+                ("a..b", false),
+                ("a.lock", false),
+                ("a.lock/b", false),
+                ("a/", false),
+                ("a//b", false),
+                ("/a", false),
+                ("a b", false),
+                ("a~b", false),
+                ("a^b", false),
+                ("a:b", false),
+                ("a?b", false),
+                ("a*b", false),
+                ("a[b", false),
+                ("a\\b", false),
+                (".a", false),
+                ("a/.b", false),
+                ("a.", false),
+                ("a@{b", false),
+                ("", false),
+                ("a\u{1}b", false),
+                ("a\u{7f}b", false),
+            ] {
+                let reference = format!("refs/heads/{branch}");
+                let raw = answer(&fixture.repo, &["check-ref-format", &reference])
+                    .map(|answer| answer.is_some());
+                let valid = fixture.repo.is_valid_branch(branch).unwrap();
+                assert_eq!(Some(valid), raw, "{branch:?}");
+                assert_eq!(valid, expected, "{branch:?}");
+                assert_eq!(
+                    fixture.repo.validate_branch(branch).is_ok(),
+                    valid,
+                    "{branch:?}"
+                );
+            }
+        }
     }
 }

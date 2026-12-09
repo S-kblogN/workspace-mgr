@@ -1708,19 +1708,10 @@ fn fetch_current_remote_tips(repo: &GitRepo, remote: &str) -> Result<Vec<String>
         &heads,
         &tags,
     ])?;
-    let listing = repo.run([
-        "for-each-ref",
-        "--format=%(objectname) %(*objectname)",
-        &namespace,
-    ])?;
-    let mut revisions = listing
-        .stdout
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let object = fields.next()?;
-            Some(fields.next().unwrap_or(object).to_owned())
-        })
+    let mut revisions = repo
+        .refs_under(&namespace, true)?
+        .into_iter()
+        .map(|entry| entry.peeled.unwrap_or(entry.oid))
         .collect::<Vec<_>>();
     revisions.sort();
     revisions.dedup();
@@ -2364,9 +2355,7 @@ mod tests {
     #[test]
     fn a_receipt_verified_clean_is_not_queued_again_until_it_changes() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let clean = receipt_with_version("clean", "v1");
         let busy = receipt_with_version("busy", "v2");
@@ -2861,9 +2850,7 @@ mod tests {
     #[test]
     fn archive_source_tree_batch_rejects_missing_referenced_tree_objects() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_owned(),
-        };
+        let repo = GitRepo::at(temp.path().to_owned());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "Purge fixture"]).unwrap();
         repo.run(["config", "user.email", "fixture@example.invalid"])
@@ -2906,9 +2893,7 @@ mod tests {
     #[test]
     fn read_only_pending_inspection_does_not_adopt_legacy_private_state() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let legacy = repo.common_dir().unwrap().join("workspace-mgr");
         fs::create_dir_all(&legacy).unwrap();
@@ -3030,9 +3015,7 @@ mod tests {
     #[test]
     fn prefix_intents_survive_disk_and_cancel_restores_only_the_current_attempt() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let prior = archive_prefixes(&repo).unwrap();
         let current = empty_receipt("empty-task");
@@ -3078,9 +3061,7 @@ mod tests {
     #[test]
     fn old_object_only_purge_journal_defaults_to_no_prefix_intents() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let path = state_path(&repo).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3105,9 +3086,7 @@ mod tests {
             pending: Vec<ObjectVersion>,
         }
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let unmapped = archive_version("task", "new", "concurrent-marker");
         let state = PurgeState {
@@ -3132,9 +3111,7 @@ mod tests {
     #[test]
     fn legacy_retry_is_fenced_before_even_a_failed_remote_preflight() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let path = state_path(&repo).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3163,9 +3140,7 @@ mod tests {
     #[test]
     fn unknown_purge_schema_is_rejected_without_rewriting() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let path = state_path(&repo).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3213,9 +3188,7 @@ mod tests {
         assert_eq!(report.warning().unwrap().0, "s3-cleanup-blocked-unmapped");
 
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         write_state(&repo, &state).unwrap();
         assert_eq!(read_state(&repo).unwrap().pending, state.pending);
@@ -3338,9 +3311,7 @@ mod tests {
     #[test]
     fn published_receipts_queue_complete_history_without_private_journals_or_pointers() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "Fresh archive consumer"])
             .unwrap();
@@ -3454,7 +3425,7 @@ mod tests {
         let remote = fixture.path().join("remote.git");
         let checkout = fixture.path().join("checkout");
         fs::create_dir(&checkout).unwrap();
-        let repo = GitRepo { root: checkout };
+        let repo = GitRepo::at(checkout);
         repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
             .unwrap();
         repo.run(["init", "-q", "-b", "main"]).unwrap();
@@ -3697,7 +3668,7 @@ mod tests {
         let remote = directory.path().join("remote.git");
         let checkout = directory.path().join("checkout");
         fs::create_dir(&checkout).unwrap();
-        let repo = GitRepo { root: checkout };
+        let repo = GitRepo::at(checkout);
         repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
             .unwrap();
         repo.run(["init", "-q", "-b", "main"]).unwrap();
@@ -3947,9 +3918,7 @@ mod tests {
         const ORIGINAL: &str = "20261008-120000-original";
         const RENAMED: &str = "20261008-120000-renamed";
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().join("checkout"),
-        };
+        let repo = GitRepo::at(directory.path().join("checkout"));
         fs::create_dir(&repo.root).unwrap();
         let remote = directory.path().join("remote.git");
         repo.run(["init", "-q", "-b", "main"]).unwrap();

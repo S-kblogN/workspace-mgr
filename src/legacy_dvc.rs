@@ -796,9 +796,7 @@ pub(crate) fn existing_cache(root: &Path, digest: &str, algorithm: &str) -> Opti
     .validate()
     .ok()?;
     let layouts = cas_key_candidates(digest, algorithm).ok()?;
-    let repo = crate::git::GitRepo {
-        root: root.to_path_buf(),
-    };
+    let repo = crate::git::GitRepo::at(root.to_path_buf());
     let native = crate::local_state::directory_unmigrated(&repo)
         .map(|local| local.join("cache"))
         .unwrap_or_else(|_| root.join(".workspace-mgr/local/cache"));

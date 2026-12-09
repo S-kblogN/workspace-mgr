@@ -728,9 +728,7 @@ mod tests {
 
     fn repository() -> (tempfile::TempDir, GitRepo) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         (temp, repo)
     }

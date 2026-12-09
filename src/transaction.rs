@@ -3120,17 +3120,14 @@ fn fork_point(repo: &GitRepo, tip: &str, base: &str) -> Result<String> {
     if tip == base {
         return Ok(tip.to_owned());
     }
-    let output = repo.run_unchecked(["merge-base", tip, base])?;
-    match output.code {
-        0 => Ok(output.stdout.trim().to_owned()),
-        // Unrelated histories share no fork point; the task branch is then
-        // the only reference.
-        1 => Ok(tip.to_owned()),
-        _ => Err(Error::message(format!(
-            "failed to find where the task branch left the base branch: {}",
-            output.stderr.trim()
-        ))),
-    }
+    let shared = repo.merge_base(tip, base).map_err(|error| {
+        Error::message(format!(
+            "failed to find where the task branch left the base branch: {error}"
+        ))
+    })?;
+    // Unrelated histories share no fork point; the task branch is then the
+    // only reference.
+    Ok(shared.unwrap_or_else(|| tip.to_owned()))
 }
 
 fn staged_config(repo: &GitRepo, index: &Path) -> Result<Option<IndexEntry>> {
@@ -3498,7 +3495,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("repo");
             fs::create_dir(&root).unwrap();
-            let repo = GitRepo { root };
+            let repo = GitRepo::at(root);
             repo.run(["init", "-q", "-b", "main"]).unwrap();
             repo.run(["config", "user.name", "workspace-mgr test"])
                 .unwrap();

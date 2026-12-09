@@ -531,9 +531,7 @@ pub(crate) mod tests {
 
     fn fixture() -> (tempfile::TempDir, GitRepo, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().join("repo"),
-        };
+        let repo = GitRepo::at(temp.path().join("repo"));
         let remote = temp.path().join("remote.git");
         fs::create_dir(&repo.root).unwrap();
         repo.run(["init", "-q", "-b", "main"]).unwrap();
@@ -979,9 +977,7 @@ pub(crate) mod tests {
         run.advance(&repo, &first).unwrap();
         assert_eq!(round_trips(&log), 1);
         // Another checkout publishes a revision this one has never seen.
-        let other = GitRepo {
-            root: temp.path().join("other"),
-        };
+        let other = GitRepo::at(temp.path().join("other"));
         repo.run([
             "clone",
             "-q",

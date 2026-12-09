@@ -1223,9 +1223,7 @@ mod tests {
 
     fn copied_receipt_fixture() -> (tempfile::TempDir, GitRepo, Attempt, Value, Value) {
         let temporary = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temporary.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         let source = "20260712-120000-completed";
         let destination = "2026/07/20260712-120000-completed";

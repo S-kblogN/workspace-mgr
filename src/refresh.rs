@@ -97,21 +97,10 @@ pub fn execute(options: &RefreshOptions) -> Result<RefreshReport> {
     // Refuse an incoming revision that requires a newer workspace-mgr before
     // anything in the checkout changes.
     crate::config::require_supported_cli_at(&repo, &new_oid, &format!("{remote}/{branch}"))?;
-    if old_oid != new_oid {
-        let ancestor = repo.run_unchecked(["merge-base", "--is-ancestor", &old_oid, &new_oid])?;
-        if ancestor.code == 1 {
-            return Err(Error::message(format!(
-                "{branch} cannot fast-forward from {old_oid} to {new_oid}"
-            )));
-        }
-        if !ancestor.success() {
-            let detail = ancestor.stderr.trim();
-            return Err(Error::message(if detail.is_empty() {
-                "failed to verify fast-forward ancestry".to_owned()
-            } else {
-                detail.to_owned()
-            }));
-        }
+    if old_oid != new_oid && !repo.is_ancestor(&old_oid, &new_oid)? {
+        return Err(Error::message(format!(
+            "{branch} cannot fast-forward from {old_oid} to {new_oid}"
+        )));
     }
     let incoming_paths = if old_oid == new_oid {
         Vec::new()

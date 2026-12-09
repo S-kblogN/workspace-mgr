@@ -18,6 +18,15 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   errors are therefore always English, and a locked ref is recognized whatever
   the user's language is. Programs Git starts (ssh, credential helpers, hooks,
   filters) inherit this.
+- A local ref that Git cannot read is reported as an error instead of being
+  read as a ref that does not exist. A broken ref file or a symbolic ref
+  without a target fails the commands that look that ref up, and
+  `branch cleanup`, the archive destination protection listing and the S3
+  purge protection listing fail when Git leaves such a ref out of a listing
+  with a warning. A failing `git symbolic-ref` is likewise an error, not
+  "symbolic" (`branch cleanup`) or "no remote default branch" (`init`).
+- `doctor` reports why a configured remote name is refused in
+  `publication-remote`, instead of saying that the remote does not exist.
 
 ## [0.8.14] - 2026-12-08
 

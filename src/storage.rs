@@ -2264,9 +2264,7 @@ mod tests {
 
     fn private_state_fixture() -> (tempfile::TempDir, GitRepo) {
         let temporary = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temporary.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         fs::create_dir_all(repo.root.join(".workspace-mgr/local/state")).unwrap();
         fs::write(
@@ -2709,9 +2707,7 @@ mod tests {
     #[test]
     fn placement_boundaries_may_not_be_symlinks() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         fs::create_dir(temp.path().join("task")).unwrap();
         fs::write(temp.path().join("task/data.bin"), [1_u8; 12]).unwrap();
         std::os::unix::fs::symlink("data.bin", temp.path().join("task/latest.bin")).unwrap();

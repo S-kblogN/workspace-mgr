@@ -570,7 +570,7 @@ fn task_review_state(repo: &GitRepo, host: &str, task: &ResolvedTask) -> Result<
             .as_ref()
             .filter(|hint| hint["task_id"].as_str() == Some(task.task_id.as_str()))
             .and_then(|hint| hint["branch"].as_str())
-            .filter(|branch| repo.validate_branch(branch).is_ok())
+            && repo.is_valid_branch(branch)?
         {
             branches.insert(branch.to_owned());
         }
@@ -699,14 +699,11 @@ pub(crate) fn ensure_review_head(
 }
 
 pub(crate) fn ancestor(repo: &GitRepo, commit: &str, descendant: &str) -> Result<bool> {
-    let output = repo.run_unchecked(["merge-base", "--is-ancestor", commit, descendant])?;
-    match output.code {
-        0 => Ok(true),
-        1 => Ok(false),
-        _ => Err(Error::message(
+    repo.is_ancestor(commit, descendant).map_err(|_| {
+        Error::message(
             "archive cannot verify commit ancestry; fetch the immutable review history before archiving",
-        )),
-    }
+        )
+    })
 }
 
 fn reject_overlapping_moves(sources: &[String], destination: &str) -> Result<()> {
@@ -915,9 +912,7 @@ mod tests {
     #[test]
     fn failed_archive_restores_all_directories_and_metadata() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         let mut prepared = Vec::new();
         for (index, name) in ["first", "second"].into_iter().enumerate() {
             let source = format!("20260712-120000-{name}");
@@ -1020,9 +1015,7 @@ mod tests {
         const ORIGINAL: &str = "20261008-120000-original";
         const CURRENT: &str = "20261008-120000-renamed";
         let temporary = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temporary.path().join("checkout"),
-        };
+        let repo = GitRepo::at(temporary.path().join("checkout"));
         fs::create_dir(&repo.root).unwrap();
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "Prior retirement fixture"])
@@ -1176,9 +1169,7 @@ mod tests {
     #[test]
     fn prior_source_retirement_keeps_local_only_rearchives_offline() {
         let temporary = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temporary.path().to_owned(),
-        };
+        let repo = GitRepo::at(temporary.path().to_owned());
         let task = "20261008-120000-task";
         let source = format!("2026/10/{task}");
         let receipt = serde_json::json!({

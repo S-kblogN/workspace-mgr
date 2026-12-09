@@ -171,23 +171,20 @@ pub fn inspect(path: &Path, selector: Option<&str>) -> Result<DoctorReport> {
                 "publication author name or email is not configured".to_owned()
             },
         });
-        let remote_name_ok = repo.validate_remote_name(&config.git.remote).is_ok();
-        let remote = if remote_name_ok {
-            repo.run_unchecked(["remote", "get-url", "--", &config.git.remote])?
-        } else {
-            crate::process::CommandOutput {
-                code: 1,
-                stdout: String::new(),
-                stderr: "invalid configured remote name".to_owned(),
-            }
+        let remote = match repo.validate_remote_name(&config.git.remote) {
+            Ok(()) => repo
+                .run_unchecked(["remote", "get-url", "--", &config.git.remote])?
+                .success()
+                .then_some(())
+                .ok_or_else(|| format!("configured remote {:?} does not exist", config.git.remote)),
+            Err(error) => Err(error.to_string()),
         };
         checks.push(DoctorCheck {
             name: "publication-remote".to_owned(),
-            status: if remote.success() { "ok" } else { "error" }.to_owned(),
-            detail: if remote.success() {
-                format!("configured remote {:?} exists", config.git.remote)
-            } else {
-                format!("configured remote {:?} does not exist", config.git.remote)
+            status: if remote.is_ok() { "ok" } else { "error" }.to_owned(),
+            detail: match remote {
+                Ok(()) => format!("configured remote {:?} exists", config.git.remote),
+                Err(detail) => detail,
             },
         });
 
@@ -636,9 +633,7 @@ mod tests {
     impl Fixture {
         fn new(config: Option<&str>) -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let repo = GitRepo {
-                root: temp.path().to_path_buf(),
-            };
+            let repo = GitRepo::at(temp.path().to_path_buf());
             repo.run(["init", "-q", "-b", "main"]).unwrap();
             repo.run(["config", "user.name", "workspace-mgr test"])
                 .unwrap();

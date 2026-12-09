@@ -7,9 +7,7 @@ const LAST: &str = "20261008-120000-final";
 
 fn fixture() -> (tempfile::TempDir, GitRepo, ResolvedTask, Value, String) {
     let temporary = tempfile::tempdir().unwrap();
-    let repo = GitRepo {
-        root: temporary.path().canonicalize().unwrap(),
-    };
+    let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
     repo.run(["init", "-q", "-b", "main"]).unwrap();
     repo.run(["config", "user.name", "Rename fixture"]).unwrap();
     repo.run(["config", "user.email", "rename@example.invalid"])
