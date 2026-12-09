@@ -67,12 +67,13 @@ and each of them tells "no" and "absent" from a Git failure.
     `- `, and a tab starting a line inside a block scalar; a byte order mark
     before a document of more than one line (skipped, as it already was
     before a one-line document) or at the start of a later line (part of the
-    text); a document that is only `...` (empty); a directive other than
-    `%YAML` and `%TAG` (ignored); `:` without a key in a block mapping
-    (`: v`, the key is null); in a flow collection, an entry that is only `:`
-    or `?`, a key without a value before the closing bracket (`{a:}`,
-    `[a:]`), a plain scalar starting with `?` or `:` (`{a: ?b}`, `[:a]`), and
-    a tag without a value (`[!a]`).
+    text); a document that is only `...` (empty), and content after a leading
+    `...` line; a directive other than `%YAML` and `%TAG` (ignored); `:`
+    without a key in a block mapping (`: v`, the key is null); in a flow
+    collection, an entry that is only `:` or `?`, a key without a value
+    before the closing bracket (`{a:}`, `[a:]`), a key whose `:` is on the
+    next line, a plain scalar starting with `?` or `:` (`{a: ?b}`, `[:a]`),
+    and a tag without a value (`[!a]`).
   - Read otherwise: `[?a]` is the string `?a`, before a mapping with the key
     `a`; in `&a: v` the anchor is named `a:` and the document is the string
     `v`, before a mapping from null to `v`.
