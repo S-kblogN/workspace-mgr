@@ -909,7 +909,7 @@ fn check_storage_import_projection(repo: &GitRepo, index: &Path, base_oid: &str)
     }
     let public_route = staged_config(repo, index)?
         .filter(IndexEntry::is_regular_file)
-        .map(|entry| blob_text(repo, &entry.oid))
+        .map(|entry| repo.blob_text(&entry.oid))
         .transpose()?
         .is_some_and(|raw| {
             Config::parse(&raw, &repo.root.join(CONFIG_NAME))
@@ -920,7 +920,7 @@ fn check_storage_import_projection(repo: &GitRepo, index: &Path, base_oid: &str)
         .into_iter()
         .find(IndexEntry::is_regular_file);
     if legacy
-        .map(|entry| blob_text(repo, &entry.oid))
+        .map(|entry| repo.blob_text(&entry.oid))
         .transpose()?
         .is_some_and(|raw| {
             crate::native_s3::is_legacy_cas_configuration_with_public_route(&raw, public_route)
@@ -1469,9 +1469,7 @@ impl TaskProjection {
                 let Some(oid) = attributes.split_whitespace().nth(1) else {
                     continue;
                 };
-                let content = repo
-                    .run_with_index(index, ["cat-file", "blob", oid], None, true)?
-                    .stdout;
+                let content = repo.blob_text(oid)?;
                 if is_scaffold_readme(&content) {
                     continue;
                 }
@@ -2484,11 +2482,11 @@ fn reconcile_from_fork_point(
     needs: &ManifestNeeds,
 ) -> Result<Option<RepositoryRequirement>> {
     let previous = match staged {
-        Some(entry) => declared_minimum_cli_version(&blob_text(repo, &entry.oid)?),
+        Some(entry) => declared_minimum_cli_version(&repo.blob_text(&entry.oid)?),
         None => None,
     };
     let fork = match fork_config {
-        Some(entry) => Some((entry, blob_text(repo, &entry.oid)?)),
+        Some(entry) => Some((entry, repo.blob_text(&entry.oid)?)),
         None => None,
     };
     let fork_declared = fork
@@ -2579,7 +2577,7 @@ fn raise_staged_requirement(
             "{CONFIG_NAME} must be a regular file in the publication"
         )));
     }
-    let raw = blob_text(repo, &entry.oid)?;
+    let raw = repo.blob_text(&entry.oid)?;
     let declared = declared_minimum_cli_version(&raw);
     let target = [
         required.as_ref().map(|(version, _)| version),
@@ -3063,31 +3061,15 @@ fn archived_git_lfs_requirement(
         .stdout
         .trim()
         .to_owned();
-    let mut args = vec![
-        "ls-tree".to_owned(),
-        "-r".to_owned(),
-        "-l".to_owned(),
-        "-z".to_owned(),
-        tree,
-        "--".to_owned(),
-    ];
-    args.extend(destinations);
-    let listed = repo.run(args)?;
+    let destinations = destinations.into_iter().collect::<Vec<_>>();
     let mut candidates = BTreeMap::new();
-    for entry in listed.stdout.split('\0').filter(|entry| !entry.is_empty()) {
-        let Some((header, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let fields = header.split_whitespace().collect::<Vec<_>>();
-        let [mode, "blob", oid, size] = fields.as_slice() else {
-            continue;
-        };
-        if matches!(*mode, "100644" | "100755")
-            && size.parse::<u64>().is_ok_and(|size| size <= 1024)
+    for record in repo.list_tree(&tree, &destinations, false, true)? {
+        if record.kind == "blob"
+            && matches!(record.mode.as_str(), "100644" | "100755")
+            && record.size.is_some_and(|size| size <= 1024)
         {
-            candidates
-                .entry(oid.to_string())
-                .or_insert_with(|| path.to_owned());
+            let path = record.path_lossy();
+            candidates.entry(record.oid).or_insert(path);
         }
     }
     let oids = candidates.keys().cloned().collect::<Vec<_>>();
@@ -3120,17 +3102,14 @@ fn fork_point(repo: &GitRepo, tip: &str, base: &str) -> Result<String> {
     if tip == base {
         return Ok(tip.to_owned());
     }
-    let output = repo.run_unchecked(["merge-base", tip, base])?;
-    match output.code {
-        0 => Ok(output.stdout.trim().to_owned()),
-        // Unrelated histories share no fork point; the task branch is then
-        // the only reference.
-        1 => Ok(tip.to_owned()),
-        _ => Err(Error::message(format!(
-            "failed to find where the task branch left the base branch: {}",
-            output.stderr.trim()
-        ))),
-    }
+    let shared = repo.merge_base(tip, base).map_err(|error| {
+        Error::message(format!(
+            "failed to find where the task branch left the base branch: {error}"
+        ))
+    })?;
+    // Unrelated histories share no fork point; the task branch is then the
+    // only reference.
+    Ok(shared.unwrap_or_else(|| tip.to_owned()))
 }
 
 fn staged_config(repo: &GitRepo, index: &Path) -> Result<Option<IndexEntry>> {
@@ -3142,29 +3121,13 @@ fn staged_config(repo: &GitRepo, index: &Path) -> Result<Option<IndexEntry>> {
 }
 
 fn tree_config(repo: &GitRepo, revision: &str) -> Result<Option<IndexEntry>> {
-    let listed = repo.run(["ls-tree", "-z", revision, "--", CONFIG_NAME])?;
-    for record in listed
-        .stdout
-        .split('\0')
-        .filter(|record| !record.is_empty())
-    {
-        let parsed = record.split_once('\t').and_then(|(metadata, path)| {
-            let mut fields = metadata.split(' ');
-            let mode = fields.next()?.to_owned();
-            let _kind = fields.next()?;
-            Some(IndexEntry {
-                mode,
-                oid: fields.next()?.to_owned(),
-                path: path.to_owned(),
-            })
-        });
-        let entry =
-            parsed.ok_or_else(|| Error::message(format!("unexpected tree entry {record:?}")))?;
-        if entry.path == CONFIG_NAME {
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
+    Ok(repo
+        .tree_entry(revision, CONFIG_NAME)?
+        .map(|entry| IndexEntry {
+            mode: entry.mode,
+            oid: entry.oid,
+            path: CONFIG_NAME.to_owned(),
+        }))
 }
 
 /// Whether the task branch's configuration is exactly what workspace-mgr
@@ -3187,21 +3150,17 @@ fn managed_since_fork_point(
     if staged.oid == fork.oid {
         return Ok(true);
     }
-    let staged_raw = blob_text(repo, &staged.oid)?;
+    let staged_raw = repo.blob_text(&staged.oid)?;
     let Some(declared) = declared_minimum_cli_version(&staged_raw) else {
         return Ok(false);
     };
-    let fork_raw = blob_text(repo, &fork.oid)?;
+    let fork_raw = repo.blob_text(&fork.oid)?;
     // workspace-mgr only ever renders a declaration higher than the fork
     // point's, so a canonical copy at or below it is the user's own change.
     if declared_minimum_cli_version(&fork_raw).is_some_and(|forked| declared <= forked) {
         return Ok(false);
     }
     Ok(render_declaring(&fork_raw, &declared).is_ok_and(|rendered| rendered == staged_raw))
-}
-
-fn blob_text(repo: &GitRepo, oid: &str) -> Result<String> {
-    Ok(repo.run(["cat-file", "blob", oid])?.stdout)
 }
 
 fn stage_config_content(repo: &GitRepo, index: &Path, mode: &str, content: &str) -> Result<()> {
@@ -3498,7 +3457,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("repo");
             fs::create_dir(&root).unwrap();
-            let repo = GitRepo { root };
+            let repo = GitRepo::at(root);
             repo.run(["init", "-q", "-b", "main"]).unwrap();
             repo.run(["config", "user.name", "workspace-mgr test"])
                 .unwrap();
@@ -3603,7 +3562,7 @@ mod tests {
         fn staged_config(&self) -> Option<String> {
             staged_config(&self.repo, &self.index)
                 .unwrap()
-                .map(|entry| blob_text(&self.repo, &entry.oid).unwrap())
+                .map(|entry| self.repo.blob_text(&entry.oid).unwrap())
         }
 
         fn staged_config_oid(&self) -> Option<String> {

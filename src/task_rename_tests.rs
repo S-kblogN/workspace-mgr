@@ -7,9 +7,7 @@ const LAST: &str = "20261008-120000-final";
 
 fn fixture() -> (tempfile::TempDir, GitRepo, ResolvedTask, Value, String) {
     let temporary = tempfile::tempdir().unwrap();
-    let repo = GitRepo {
-        root: temporary.path().canonicalize().unwrap(),
-    };
+    let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
     repo.run(["init", "-q", "-b", "main"]).unwrap();
     repo.run(["config", "user.name", "Rename fixture"]).unwrap();
     repo.run(["config", "user.email", "rename@example.invalid"])
@@ -698,4 +696,22 @@ fn copied_rename_reuses_unchanged_version_and_only_modified_payload_loses_bindin
     let retried: Value =
         serde_json::from_slice(&fs::read(repo.root.join(&pointer)).unwrap()).unwrap();
     assert!(retried.get("version").is_none());
+}
+
+#[test]
+fn unreadable_shared_revision_is_not_an_unpublished_path() {
+    let (_temporary, repo, task, _receipt, _raw) = fixture();
+    let base = repo.optional_oid("HEAD").unwrap().unwrap();
+    let unreadable = "1".repeat(40);
+
+    assert!(tree_path_exists(&repo, &base, SOURCE).unwrap());
+    assert!(!tree_path_exists(&repo, &base, DESTINATION).unwrap());
+    assert!(tree_path_exists(&repo, &unreadable, SOURCE).is_err());
+    assert!(tree_path_exists(&repo, "refs/heads/absent", SOURCE).is_err());
+
+    assert_eq!(
+        crate::archive_migration::pending_rename_source(&repo, &task, &base).unwrap(),
+        None
+    );
+    assert!(crate::archive_migration::pending_rename_source(&repo, &task, &unreadable).is_err());
 }

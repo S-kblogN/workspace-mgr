@@ -712,15 +712,13 @@ fn detect_git_defaults(repo: &GitRepo, config: &mut Config) -> Result<()> {
         config.git.remote = (*remote).to_owned();
     }
     let remote_head = format!("refs/remotes/{}/HEAD", config.git.remote);
-    let symbolic = repo.run_unchecked(["symbolic-ref", "--quiet", "--short", &remote_head])?;
-    let branch = if symbolic.success() {
-        symbolic
-            .stdout
-            .trim()
-            .split_once('/')
-            .map(|(_, branch)| branch.to_owned())
-    } else {
-        repo.current_branch()?
+    let tracked = format!("refs/remotes/{}/", config.git.remote);
+    let branch = match repo
+        .symbolic_target(&remote_head)?
+        .and_then(|target| target.strip_prefix(&tracked).map(str::to_owned))
+    {
+        Some(branch) => Some(branch),
+        None => repo.current_branch()?,
     };
     if let Some(branch) = branch {
         config.git.branch = branch;
@@ -797,11 +795,9 @@ fn committed_s3_location(repo: &GitRepo) -> Result<Option<(String, Option<String
     let Some(head) = repo.optional_oid("HEAD")? else {
         return Ok(None);
     };
-    let object = format!("{head}:{CONFIG_NAME}");
-    if !repo.run_unchecked(["cat-file", "-e", &object])?.success() {
+    let Some(raw) = repo.file_text_at(&head, CONFIG_NAME)? else {
         return Ok(None);
-    }
-    let raw = repo.run(["show", &object])?.stdout;
+    };
     let source = PathBuf::from(format!("HEAD:{CONFIG_NAME}"));
     let config = Config::parse(&raw, &source)?;
     Ok(config.s3.map(|s3| (s3.url, s3.endpoint_url)))
@@ -1302,9 +1298,7 @@ mod tests {
         // would append the module's block again on every reconciliation, so
         // the file would grow without bound and never reach `no_changes`.
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         let module = temp.path().join(REPOSITORY_IGNORE_MODULE);
         fs::create_dir_all(module.parent().unwrap()).unwrap();
         fs::write(

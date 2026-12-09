@@ -484,3 +484,52 @@ fn doctor_refuses_orphan_storage_metadata_without_s3_and_preserves_task_isolatio
     assert_eq!(tasks(&other).len(), 1);
     assert_eq!(tasks(&other)[0]["id"], SECOND);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_git_older_than_the_minimum_is_one_reported_check_and_one_clear_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let tools = temp.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let marker = temp.path().join("git-was-used");
+    let old_git = tools.join("git");
+    std::fs::write(
+        &old_git,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'git version 2.35.9'; exit 0; fi\n: > '{}'\nexit 91\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&old_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = tools.to_str().unwrap();
+    let refusal = "workspace-mgr requires Git 2.36.0 or newer; found Git 2.35.9 at ";
+
+    let doctor = workspace_env_unchecked(temp.path(), ["doctor"], &[("PATH", path)]);
+    assert!(!doctor.status.success());
+    let report = json(&doctor);
+    assert_eq!(report["status"], "error");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1, "{report}");
+    assert_eq!(checks[0]["name"], "repository-runtime");
+    assert_eq!(checks[0]["status"], "error");
+    let detail = checks[0]["detail"].as_str().unwrap();
+    assert!(
+        detail.ends_with("/git: Git 2.35.9 is older than the required 2.36.0"),
+        "{detail}"
+    );
+
+    for args in [&["setup"][..], &["task", "list"][..]] {
+        let output = workspace_env_unchecked(temp.path(), args, &[("PATH", path)]);
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("Upgrade Git and retry."),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!marker.exists(), "an unsupported Git was asked to work");
+}

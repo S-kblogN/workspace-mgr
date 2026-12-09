@@ -1493,9 +1493,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let repo = GitRepo {
-                root: temp.path().to_path_buf(),
-            };
+            let repo = GitRepo::at(temp.path().to_path_buf());
             repo.run(["init", "-q", "-b", "main"]).unwrap();
             Self { _temp: temp, repo }
         }

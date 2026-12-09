@@ -712,7 +712,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("checkout");
         fs::create_dir(&root).unwrap();
-        let repo = GitRepo { root };
+        let repo = GitRepo::at(root);
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let remote = temp.path().join("remote.git").to_str().unwrap().to_owned();
         repo.run(["init", "-q", "--bare", &remote]).unwrap();

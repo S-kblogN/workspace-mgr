@@ -1385,9 +1385,7 @@ pub fn prepare_revision(
         oid,
     ])?;
     let result = (|| {
-        let checkout_repo = GitRepo {
-            root: checkout.clone(),
-        };
+        let checkout_repo = GitRepo::at(checkout.clone());
         materialize_preparation_controls(&checkout_repo, oid, pointers)?;
         link_private_worktree_state(repo, &checkout_repo)?;
         let revision_config = checkout_repo.root.join(".workspace-mgr.toml");
@@ -1522,6 +1520,17 @@ fn prefetch_error(oid: &str, source: Error) -> Error {
     ))
 }
 
+/// A step that failed leaves the cleanup unverified, whatever the other
+/// steps saw: a listing that could not be read says nothing about
+/// registration.
+fn preparation_worktree_is_gone(
+    registered: bool,
+    checkout_exists: bool,
+    failures: &[&Option<String>],
+) -> bool {
+    !registered && !checkout_exists && failures.iter().all(|failure| failure.is_none())
+}
+
 fn cleanup_preparation_worktree(
     repo: &GitRepo,
     checkout: &Path,
@@ -1546,11 +1555,15 @@ fn cleanup_preparation_worktree(
         Ok(output) => Some(output.stderr.trim().to_owned()),
         Err(error) => Some(error.to_string()),
     };
-    let listing = repo.run_unchecked(["worktree", "list", "--porcelain"]);
-    let marker = format!("worktree {}", checkout.display());
-    let (registered, listing_error) = match listing {
-        Ok(output) if output.success() => (output.stdout.lines().any(|line| line == marker), None),
-        Ok(output) => (false, Some(output.stderr.trim().to_owned())),
+    // The path is compared as Git printed it, so a checkout Git recorded
+    // under another spelling of the same directory is not seen as registered.
+    let (registered, listing_error) = match repo.worktrees() {
+        Ok(worktrees) => (
+            worktrees
+                .iter()
+                .any(|worktree| worktree.path.as_os_str() == checkout.as_os_str()),
+            None,
+        ),
         Err(error) => (false, Some(error.to_string())),
     };
     let checkout_exists = match fs::symlink_metadata(checkout) {
@@ -1563,7 +1576,11 @@ fn cleanup_preparation_worktree(
             )));
         }
     };
-    if !registered && !checkout_exists && close_error.is_none() && prune_error.is_none() {
+    if preparation_worktree_is_gone(
+        registered,
+        checkout_exists,
+        &[&close_error, &prune_error, &listing_error],
+    ) {
         return Ok(());
     }
 
@@ -1656,9 +1673,7 @@ mod tests {
     #[test]
     fn legacy_normalized_hash_verifies_crlf_payload_without_losing_change_detection() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_owned(),
-        };
+        let repo = GitRepo::at(temp.path().to_owned());
         for pointer in [
             "outs:\n- path: data.bin\n  size: 7\n  hash: md5-dos2unix\n  md5: b1946ac92492d2347c6235b4d2611184\n",
             "outs:\n- path: data.bin\n  size: 7\n  md5: b1946ac92492d2347c6235b4d2611184\n",
@@ -1698,11 +1713,46 @@ mod tests {
     }
 
     #[test]
+    fn failed_worktree_listing_leaves_preparation_cleanup_unverified() {
+        assert!(preparation_worktree_is_gone(
+            false,
+            false,
+            &[&None, &None, &None]
+        ));
+        let failed = Some("fatal: cannot list".to_owned());
+        assert!(!preparation_worktree_is_gone(
+            false,
+            false,
+            &[&None, &None, &failed]
+        ));
+        assert!(!preparation_worktree_is_gone(
+            true,
+            false,
+            &[&None, &None, &None]
+        ));
+        assert!(!preparation_worktree_is_gone(
+            false,
+            true,
+            &[&None, &None, &None]
+        ));
+
+        let outside = tempfile::tempdir().unwrap();
+        let container = tempfile::tempdir().unwrap();
+        let checkout = container.path().join("checkout");
+        let error = cleanup_preparation_worktree(
+            &GitRepo::at(outside.path().to_path_buf()),
+            &checkout,
+            container,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Git verification: "), "{error}");
+    }
+
+    #[test]
     fn temporary_preparation_worktree_is_removed_and_unregistered() {
         let repository = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: repository.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(repository.path().to_path_buf());
         repo.run(["init", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "workspace-mgr test"])
             .unwrap();
@@ -1743,9 +1793,7 @@ mod tests {
     #[test]
     fn preparation_materializes_filtered_literal_controls_without_git_payload() {
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(directory.path().to_path_buf());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "Preparation test"])
             .unwrap();
@@ -1806,9 +1854,7 @@ mod tests {
             &old,
         ])
         .unwrap();
-        let prepared = GitRepo {
-            root: checkout.clone(),
-        };
+        let prepared = GitRepo::at(checkout.clone());
         materialize_preparation_controls(&prepared, &old, std::slice::from_ref(&pointer)).unwrap();
         assert_eq!(
             fs::read_to_string(checkout.join(&pointer)).unwrap(),
@@ -1870,9 +1916,7 @@ mod tests {
             entries: Some(entries),
         };
         fs::write(&pointer, manifest.serialize().unwrap()).unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         reset_moved_cloud_metadata(&repo, "task/moved").unwrap();
         let parsed = Manifest::parse(
             &fs::read_to_string(pointer).unwrap(),
@@ -1890,9 +1934,7 @@ mod tests {
         let task = temp.path().join("task");
         fs::create_dir(&task).unwrap();
         let pointer = task.join("data.dvc");
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
 
         fs::write(&pointer, "outs:\n- path: other\n").unwrap();
         assert!(output_paths(&repo, &["task/data.dvc".to_owned()]).is_err());
@@ -1951,9 +1993,7 @@ mod tests {
             "outs:\n- path: bundle\n  files:\n  - relpath: x\\y.txt\n    md5: 9f9f90dbe3e5ee1218c86b8839db1995\n    size: 6\n  - relpath: x/y.txt\n    md5: 9f9f90dbe3e5ee1218c86b8839db1995\n    size: 6\n",
         )
         .unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
 
         let pointers = ["task/top\\level.bin.dvc", "task/d\\x/big.bin.dvc"].map(str::to_owned);
         let outputs = output_paths(&repo, &pointers).unwrap();
@@ -1983,9 +2023,7 @@ mod tests {
             "outs:\n- path: bundle\n  files:\n  - relpath: alpha.txt\n    md5: 9f9f90dbe3e5ee1218c86b8839db1995\n    size: 6\n",
         )
         .unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
 
         assert!(pointer_matches_worktree(&repo, "task/data.bin.dvc").unwrap());
         assert!(pointer_matches_worktree(&repo, "task/bundle.dvc").unwrap());
@@ -2001,9 +2039,7 @@ mod tests {
         use crate::storage_format::{Checksum, Kind, Manifest, Verification, Version};
 
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         let payload = temp.path().join("data");
         fs::write(&payload, b"alpha\r\nbeta\n").unwrap();
         let mut hashes = crate::native_engine::HashInventory::new();
@@ -2248,9 +2284,7 @@ mod tests {
             "outs:\n- md5: aaa\n  size: 1\n  path: data\n  cloud:\n    workspace-mgr:\n      version_id: v1\n",
         )
         .unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         let outputs = output_paths(&repo, &["task/data.dvc".to_owned()]).unwrap();
         assert_eq!(outputs["task/data.dvc"], vec!["task/data".to_owned()]);
         let document = read_pointer_document(&repo, "task/data.dvc").unwrap();
@@ -2349,9 +2383,7 @@ mod tests {
     #[test]
     fn object_stores_include_native_and_historical_configuration() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         repo.run(["init", "-q"]).unwrap();
         let native_cache = crate::native_engine::cache_root(&repo).unwrap();
         let engine = temp.path().join(".dvc");

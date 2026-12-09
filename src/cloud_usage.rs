@@ -1046,53 +1046,30 @@ fn object_info<'a>(
     repo: &GitRepo,
     oids: impl Iterator<Item = &'a str>,
 ) -> Result<BTreeMap<String, ObjectInfo>> {
-    let unique = oids.collect::<BTreeSet<_>>();
-    if unique.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let input = unique
-        .iter()
-        .map(|oid| format!("{oid}\n"))
-        .collect::<String>();
-    let output = repo.run_bytes(
-        [
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)",
-        ],
-        Some(input.as_bytes()),
-    )?;
-    let mut info = BTreeMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        match fields.as_slice() {
-            [oid, kind, size, disk_size] => {
-                let parse = |value: &str| {
-                    value.parse::<u64>().map_err(|_| {
-                        Error::message(format!("unexpected Git object size in {line:?}"))
-                    })
-                };
-                info.insert(
-                    (*oid).to_owned(),
-                    ObjectInfo {
-                        kind: (*kind).to_owned(),
-                        size: parse(size)?,
-                        disk_size: parse(disk_size)?,
-                    },
-                );
-            }
-            [oid, "missing"] => {
-                return Err(Error::message(format!(
-                    "Git object {oid} is missing locally; cloud usage cannot be measured"
-                )));
-            }
-            _ => {
-                return Err(Error::message(format!(
-                    "unexpected Git object size entry {line:?}"
-                )));
-            }
+    let unique = oids
+        .map(ToOwned::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let sizes = repo.object_sizes(&unique).map_err(|error| match error {
+        Error::Message(detail) => {
+            Error::message(format!("{detail}; cloud usage cannot be measured"))
         }
-    }
-    Ok(info)
+        other => other,
+    })?;
+    Ok(sizes
+        .into_iter()
+        .map(|object| {
+            (
+                object.oid,
+                ObjectInfo {
+                    kind: object.kind,
+                    size: object.size,
+                    disk_size: object.disk_size,
+                },
+            )
+        })
+        .collect())
 }
 
 /// Streams blob contents through `visit` without decoding them as text.
@@ -1982,12 +1959,11 @@ fn archive_receipt_documents(
     repo: &GitRepo,
     tree: &str,
 ) -> Result<BTreeMap<String, serde_json::Value>> {
-    let names = repo.run(["ls-tree", "-r", "-z", "--name-only", tree, "--"])?;
-    let paths = names
-        .stdout
-        .split('\0')
+    let paths = repo
+        .list_tree(tree, &[], false, false)?
+        .iter()
+        .map(crate::git::TreeRecord::path_lossy)
         .filter(|path| path.ends_with("/.workspace-mgr-archive.json"))
-        .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
     repo.show_files(tree, &paths)?
         .into_iter()
@@ -3638,7 +3614,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("repo");
             fs::create_dir(&root).unwrap();
-            let repo = GitRepo { root };
+            let repo = GitRepo::at(root);
             repo.run(["init", "-q", "-b", "main"]).unwrap();
             repo.run(["config", "user.name", "workspace-mgr test"])
                 .unwrap();

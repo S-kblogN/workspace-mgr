@@ -146,9 +146,7 @@ pub(crate) fn import_manifest(
     raw: &str,
     origin: &str,
 ) -> Result<(Manifest, Vec<RemoteObject>, Vec<SourceIdentity>)> {
-    let saved = read_journal(&GitRepo {
-        root: root.to_owned(),
-    })?;
+    let saved = read_journal(&GitRepo::at(root.to_owned()))?;
     if saved
         .as_ref()
         .is_some_and(|journal| journal.bucket != client.bucket || journal.prefix != client.prefix)
@@ -869,9 +867,7 @@ mod tests {
 
     fn repository() -> (tempfile::TempDir, GitRepo) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         (temp, repo)
     }

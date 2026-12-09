@@ -315,7 +315,7 @@ mod tests {
 
     fn checkout(root: PathBuf, remote: &Path) -> GitRepo {
         fs::create_dir(&root).unwrap();
-        let repo = GitRepo { root };
+        let repo = GitRepo::at(root);
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["remote", "add", "origin", remote.to_str().unwrap()])
             .unwrap();

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use crate::git::GitRepo;
 use crate::process::run_bytes;
 
 pub(crate) const FILE_NAME: &str = "workspace-mgr-control.json";
@@ -79,16 +80,15 @@ pub(crate) fn object_ids(repo_path: &Path, body: &str, write: bool) -> Result<Co
     })
 }
 
-fn object(repo_path: &Path, kind: &str, oid: &str) -> Result<Vec<u8>> {
-    Ok(run_bytes(
-        "git",
-        ["--no-replace-objects", "cat-file", kind, oid],
-        repo_path,
-        &BTreeMap::new(),
-        None,
-        true,
-    )?
-    .stdout)
+/// The body of an object that must be of the given kind, replace refs ignored.
+fn stored(repo: &GitRepo, kind: &str, oid: &str) -> Result<Vec<u8>> {
+    let (found, body) = repo.unreplaced_object(oid)?;
+    if found != kind {
+        return Err(Error::message(format!(
+            "archive Git control object {oid} is a {found}, not a {kind}"
+        )));
+    }
+    Ok(body)
 }
 
 /// Read old blob claims or the exact canonical envelope, never a task commit.
@@ -98,12 +98,12 @@ pub(crate) fn read_body(repo_path: &Path, oid: &str) -> Result<String> {
             "invalid archive Git control object identity",
         ));
     }
-    let kind = object(repo_path, "-t", oid)?;
-    let body = match kind.as_slice() {
-        b"blob\n" => object(repo_path, "blob", oid)?,
-        b"commit\n" => {
-            let commit = object(repo_path, "commit", oid)?;
-            let first = commit
+    let repo = GitRepo::at(repo_path);
+    let (kind, object) = repo.unreplaced_object(oid)?;
+    let body = match kind.as_str() {
+        "blob" => object,
+        "commit" => {
+            let first = object
                 .split(|byte| *byte == b'\n')
                 .next()
                 .unwrap_or_default();
@@ -112,7 +112,7 @@ pub(crate) fn read_body(repo_path: &Path, oid: &str) -> Result<String> {
                 .and_then(|header| header.strip_prefix("tree "))
                 .filter(|tree| valid_oid(tree))
                 .ok_or_else(|| Error::message("archive Git control has no canonical tree"))?;
-            let tree = object(repo_path, "tree", tree_oid)?;
+            let tree = stored(&repo, "tree", tree_oid)?;
             let prefix = format!("100644 {FILE_NAME}\0");
             let blob = tree
                 .strip_prefix(prefix.as_bytes())
@@ -123,7 +123,7 @@ pub(crate) fn read_body(repo_path: &Path, oid: &str) -> Result<String> {
                     )
                 })?;
             let blob_oid = crate::hex::encode_lower(blob);
-            let body = object(repo_path, "blob", &blob_oid)?;
+            let body = stored(&repo, "blob", &blob_oid)?;
             let text = std::str::from_utf8(&body)
                 .map_err(|_| Error::message("archive Git control body is not UTF-8"))?;
             if object_ids(repo_path, text, false)?.commit != oid {
@@ -220,7 +220,7 @@ done
     fn noncanonical_metadata_parents_modes_paths_and_extra_files_are_refused() {
         let repo = repository("sha1");
         let ids = object_ids(repo.path(), "{}", true).unwrap();
-        let raw = object(repo.path(), "commit", &ids.commit).unwrap();
+        let raw = stored(&GitRepo::at(repo.path()), "commit", &ids.commit).unwrap();
         let tree_line = std::str::from_utf8(&raw).unwrap().lines().next().unwrap();
         for forged in [
             String::from_utf8(raw.clone())

@@ -727,9 +727,7 @@ pub(crate) fn execute(cwd: &Path, operation: &Operation) -> Result<CommandOutput
             .ok_or_else(|| Error::message("storage test hook is not UTF-8"))?;
         crate::process::run(hook, operation.test_arguments(), cwd)?;
     }
-    let repo = GitRepo {
-        root: cwd.canonicalize().at(cwd)?,
-    };
+    let repo = GitRepo::at(cwd.canonicalize().at(cwd)?);
     match execute_inner(&repo, operation) {
         Ok((code, stdout)) => Ok(CommandOutput {
             code,
@@ -3893,9 +3891,7 @@ mod tests {
 
     fn repository() -> (tempfile::TempDir, GitRepo) {
         let temporary = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temporary.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
         repo.run(["init", "-q"]).unwrap();
         initialize(&repo).unwrap();
         (temporary, repo)

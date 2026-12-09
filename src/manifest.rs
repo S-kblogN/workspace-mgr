@@ -448,14 +448,13 @@ pub(crate) fn published_task_paths(
     if task.kind != TaskKind::Deliverable {
         return Ok(Vec::new());
     }
-    let listed = repo.run(["ls-tree", "-r", "-z", "--name-only", oid, "--"])?;
     let suffix = format!("/{TASK_MANIFEST_NAME}");
     let mut matches = Vec::new();
-    let paths = listed
-        .stdout
-        .split('\0')
+    let paths = repo
+        .list_tree(oid, &[], false, false)?
+        .iter()
+        .map(crate::git::TreeRecord::path_lossy)
         .filter(|path| path.ends_with(&suffix))
-        .map(str::to_owned)
         .collect::<Vec<_>>();
     for (manifest_path, raw) in repo.show_files(oid, &paths)? {
         let manifest: PublishedTaskIdentity = toml::from_str(&raw).map_err(|error| {
@@ -703,9 +702,7 @@ mod tests {
     #[test]
     fn published_manifests_of_other_tasks_may_carry_unknown_fields() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_path_buf(),
-        };
+        let repo = GitRepo::at(temp.path().to_path_buf());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let task_id = "20260829-170000-sample-task";
         let write = |path: &str, raw: &str| {
@@ -759,9 +756,7 @@ mod tests {
 
     fn load_manifest_at(raw: &str, directory: &str) -> Result<ResolvedTask> {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         let path = repo.root.join(directory).join(TASK_MANIFEST_NAME);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, raw).unwrap();
@@ -771,9 +766,7 @@ mod tests {
     #[test]
     fn infrastructure_manifests_are_per_task_and_require_explicit_selection() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let raw = |slug: &str| {
             format!(

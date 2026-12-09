@@ -184,14 +184,10 @@ fn coordinate_with_authority(
     } else {
         let base = repo.fetch_branch(&config.git.remote, &config.git.branch)?;
         let path = format!("{}/{RECEIPT_NAME}", text(receipt, "destination")?);
-        let actual = repo.run_unchecked(["show", &format!("{base}:{path}")])?;
-        let shown = if actual.success() {
-            Ok(actual.stdout)
-        } else {
-            Err(format!(
-                "git show {base}:{path} failed: {}",
-                actual.stderr.trim()
-            ))
+        let shown = match repo.file_text_at(&base, &path) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => Err(crate::purge_run::show_absent(&base, &path)),
+            Err(error) => Err(crate::purge_run::show_failed(&base, &path, &error)),
         };
         if let Some(reason) = unpublished(shown, receipt) {
             return Err(requires_publication(&reason));
@@ -283,7 +279,7 @@ mod tests {
         let root = temp.path().join("repo");
         let remote = temp.path().join("remote.git");
         fs::create_dir(&root).unwrap();
-        let repo = GitRepo { root };
+        let repo = GitRepo::at(root);
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
             .unwrap();
@@ -308,7 +304,7 @@ mod tests {
         let (temp, repo, receipt) = fixture();
         let clone_root = temp.path().join("second");
         fs::create_dir(&clone_root).unwrap();
-        let second = GitRepo { root: clone_root };
+        let second = GitRepo::at(clone_root);
         second.run(["init", "-q"]).unwrap();
         second
             .run([
@@ -485,9 +481,7 @@ mod tests {
         assert!(error.contains("does not exist"), "{error}");
         assert_eq!(round_trips(&log), 2, "one fetch and one answer: no move");
         // Another checkout publishes the receipt after this run's fetch.
-        let other = GitRepo {
-            root: temp.path().join("publisher"),
-        };
+        let other = GitRepo::at(temp.path().join("publisher"));
         repo.run([
             "clone",
             "-q",

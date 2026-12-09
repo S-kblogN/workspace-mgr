@@ -169,24 +169,24 @@ fn normalize_remote_row(row: &mut Value, selected: &str, origin: &str) -> Result
     Ok(())
 }
 
+fn is_regular_file(entry: &crate::git::TreeEntry) -> bool {
+    entry.kind == "blob" && matches!(entry.mode.as_str(), "100644" | "100755")
+}
+
 pub(crate) fn selected_remote(
     repo: &crate::git::GitRepo,
     revision: Option<&str>,
 ) -> Result<Option<String>> {
     let raw = if let Some(revision) = revision {
-        let listing = repo.run(["ls-tree", "-z", revision, "--", ".dvc/config"])?;
-        if listing.stdout.is_empty() {
+        let Some(entry) = repo.tree_entry(revision, ".dvc/config")? else {
             return Ok(None);
-        }
-        if !listing.stdout.starts_with("100644 blob ")
-            && !listing.stdout.starts_with("100755 blob ")
-        {
+        };
+        if !is_regular_file(&entry) {
             return Err(Error::message(
                 "historical legacy storage configuration is not a regular file",
             ));
         }
-        repo.run(["show", &format!("{revision}:.dvc/config")])?
-            .stdout
+        repo.blob_text(&entry.oid)?
     } else {
         crate::path::reject_symlink_traversal(
             &repo.root,
@@ -473,26 +473,20 @@ pub(crate) fn is_content_addressed_revision(
     repo: &crate::git::GitRepo,
     revision: &str,
 ) -> Result<bool> {
-    let listing = repo.run(["ls-tree", "-z", revision, "--", ".dvc/config"])?;
-    if !listing.stdout.starts_with("100644 blob ") && !listing.stdout.starts_with("100755 blob ") {
+    let regular = |path: &str| -> Result<Option<String>> {
+        match repo.tree_entry(revision, path)? {
+            Some(entry) if is_regular_file(&entry) => repo.blob_text(&entry.oid).map(Some),
+            _ => Ok(None),
+        }
+    };
+    let Some(raw) = regular(".dvc/config")? else {
         return Ok(false);
-    }
-    let raw = repo
-        .run(["show", &format!("{revision}:.dvc/config")])?
-        .stdout;
-    let public_listing = repo.run(["ls-tree", "-z", revision, "--", ".workspace-mgr.toml"])?;
-    let public_route = if public_listing.stdout.starts_with("100644 blob ")
-        || public_listing.stdout.starts_with("100755 blob ")
-    {
-        let public_raw = repo
-            .run(["show", &format!("{revision}:.workspace-mgr.toml")])?
-            .stdout;
+    };
+    let public_route = regular(".workspace-mgr.toml")?.is_some_and(|public_raw| {
         crate::config::Config::parse(&public_raw, &repo.root.join(".workspace-mgr.toml"))
             .ok()
             .is_some_and(|config| config.requires_object_versioning())
-    } else {
-        false
-    };
+    });
     Ok(crate::native_s3::is_legacy_cas_configuration_with_public_route(&raw, public_route))
 }
 
@@ -796,9 +790,7 @@ pub(crate) fn existing_cache(root: &Path, digest: &str, algorithm: &str) -> Opti
     .validate()
     .ok()?;
     let layouts = cas_key_candidates(digest, algorithm).ok()?;
-    let repo = crate::git::GitRepo {
-        root: root.to_path_buf(),
-    };
+    let repo = crate::git::GitRepo::at(root.to_path_buf());
     let native = crate::local_state::directory_unmigrated(&repo)
         .map(|local| local.join("cache"))
         .unwrap_or_else(|_| root.join(".workspace-mgr/local/cache"));

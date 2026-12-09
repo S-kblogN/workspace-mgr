@@ -2836,8 +2836,11 @@ fn verify_coordination_shared(
                 "archive registry publication proof is not the current configured shared branch",
             ));
         }
-        let object = format!("{revision}:{}", text(proof, "receipt_path")?);
-        let published: Value = serde_json::from_slice(&git(repo, &["show", &object])?)
+        let path = text(proof, "receipt_path")?;
+        let shown = repo
+            .file_bytes_at(revision, path)?
+            .ok_or_else(|| message(crate::purge_run::show_absent(revision, path)))?;
+        let published: Value = serde_json::from_slice(&shown)
             .map_err(|_| message("archive registry Git publication receipt is invalid"))?;
         if canonical(&published)? != body {
             return Err(message(

@@ -5,6 +5,87 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.15] - 2026-12-08
+
+This release prepares the replacement of the `git` executable by a Git
+library for local read-only queries. No library is used yet: every Git
+operation still runs the `git` executable. The local queries (refs, ancestry,
+trees, file content at a revision, object kinds and sizes, repository
+discovery, the worktree listing) now go through one set of typed functions,
+and each of them tells "no" and "absent" from a Git failure.
+
+### Changed
+
+- Git older than 2.36.0 is refused with one error that names the version found
+  and where it is, instead of failing at the first Git option that version
+  does not know (`worktree list -z`, `checkout-index
+  --ignore-skip-worktree-bits`). `setup` checks the version, and `doctor`
+  reports it in `repository-runtime`; with Git missing or too old, `doctor`
+  reports that one check and stops.
+- Git runs with `LC_MESSAGES=C`, with `LC_ALL` and `LANGUAGE` removed and the
+  character type of `LC_ALL` kept as `LC_CTYPE`. Git's messages quoted in
+  errors are therefore always English, and a locked ref is recognized whatever
+  the user's language is. Programs Git starts (ssh, credential helpers, hooks,
+  filters) inherit this.
+- Git runs without `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`,
+  `GIT_NOGLOB_PATHSPECS` and `GIT_ICASE_PATHSPECS`. Git sets these for the
+  hooks and aliases of `git --literal-pathspecs` and its sibling options;
+  with the first one inherited, every path that this program marks as literal
+  matched nothing, so tree, index and work-tree checks read existing paths as
+  absent, and with the last one Git refused those commands.
+- A local ref that Git cannot read is reported as an error instead of being
+  read as a ref that does not exist. A broken ref file or a symbolic ref
+  without a target fails the commands that look that ref up, and
+  `branch cleanup`, the archive destination protection listing and the S3
+  purge protection listing (so every command that cleans up S3) fail when Git
+  leaves such a ref out of a listing with a warning. A ref that does not exist
+  is still read as absent whatever else Git prints (a configuration warning,
+  `GIT_TRACE` output). A failing `git symbolic-ref` is likewise an error, not
+  "symbolic" (`branch cleanup`) or "no remote default branch" (`manage`).
+- `doctor` reports why a configured remote name is refused in
+  `publication-remote`, instead of saying that the remote does not exist.
+- A repository that Git finds but cannot open (an unsupported repository
+  format, a `.git` file Git cannot parse, an ownership Git does not trust) is
+  reported as `cannot open the Git repository at <path>` with Git's reason,
+  instead of `not inside a Git repository`. A `.git` file that points to a Git
+  directory that no longer exists is still reported as `not inside a Git
+  repository`, in both of Git's wordings for it (`not a git repository` in
+  Git 2.54, `gitfile does not point to a valid repository` in Git 2.56).
+- A failed worktree listing after a temporary preparation worktree is removed
+  is reported as a cleanup failure instead of being read as "not registered".
+  A worktree path that is not UTF-8 is an error wherever worktrees are listed.
+- A shared-branch revision that Git cannot read is an error instead of being
+  read as "the path is not there". `archive` (destination check),
+  `archive cancel` (published receipt check), `task discard` and `task rename`
+  (published task path checks) stop instead of proceeding, the
+  `minimum_cli_version` gate of a fetched revision is no longer skipped, and
+  the archive completion and pending-rename checks no longer treat the receipt
+  as unpublished. `task upgrade` reports Git's failure instead of asking for a
+  task manifest on the shared branch, and `refresh`, like every command that
+  fetches a revision, applies the `minimum_cli_version` gate or stops. A path
+  whose tree entry exists but whose object is missing now counts as present in
+  these checks.
+- A Git failure while checking that a commit is held locally is reported as
+  that failure, instead of starting a fetch that ends in "changed while it was
+  being inspected". An object of another kind under the expected commit ID is
+  an error.
+- A directory at the path of an archive receipt or task manifest on the shared
+  branch is an error, instead of being read as an unpublished or invalid file.
+- The S3 purge protection of archive sources keeps a source directory that
+  contains another archive source. The directory listing used before left the
+  outer one out when both were asked for together, so only the inner source
+  was protected while a live branch or tag still held both.
+- The scans for small Git LFS pointers below archive sources and destinations
+  match those directories literally. A top-level directory whose name starts
+  with `:` was read as Git pathspec magic before, so another directory was
+  scanned or the command failed.
+- A record Git prints for a tree entry or an object size that does not have
+  the expected shape is an error wherever trees are listed, and the cloud
+  usage measurement fails when Git answers for fewer objects than were asked.
+  A blob whose size Git cannot read (`BAD` in the listing: the object is not
+  in the local object store) is skipped by the Git LFS pointer scans, as
+  before.
+
 ## [0.8.14] - 2026-12-08
 
 ### Fixed

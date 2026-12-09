@@ -115,6 +115,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The failure texts of a publication read keep the form `git show` gave
+/// them, which users and the registry's refusals already quote.
+pub(crate) fn show_absent(revision: &str, path: &str) -> String {
+    format!("git show {revision}:{path} failed: path '{path}' does not exist in '{revision}'")
+}
+
+pub(crate) fn show_failed(revision: &str, path: &str, error: &Error) -> String {
+    format!("git show {revision}:{path} failed: {error}")
+}
+
 fn valid_oid(oid: &str) -> bool {
     [40, 64].contains(&oid.len()) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -392,14 +402,10 @@ impl PurgeRun {
         if base.as_deref() == Some(tip) {
             return Ok(());
         }
-        let commit = format!("{tip}^{{commit}}");
-        let held = |repo: &GitRepo| -> Result<bool> {
-            Ok(repo.run_unchecked(["cat-file", "-e", &commit])?.success())
-        };
-        if !held(repo)? {
+        if !repo.has_commit(tip)? {
             self.fetches.fetch_add(1, Ordering::SeqCst);
             self.fetch_base(repo)?;
-            if !held(repo)? {
+            if !repo.has_commit(tip)? {
                 return Err(Error::message(format!(
                     "{}/{} changed while it was being inspected; retry",
                     self.remote, self.branch
@@ -410,9 +416,9 @@ impl PurgeRun {
         Ok(())
     }
 
-    /// `git show <revision>:<path>`. The revision is a full object identity,
-    /// so a file once read never changes; a failure is never remembered and
-    /// is returned with Git's own words.
+    /// The file at `<revision>:<path>`. The revision is a full object identity,
+    /// so a file once read never changes; an absent path or a failure is
+    /// never remembered and is returned as text.
     pub(crate) fn shown(
         &self,
         repo: &GitRepo,
@@ -426,15 +432,13 @@ impl PurgeRun {
         if let Some(known) = lock(&self.shown).get(&key) {
             return Ok(Ok(known.clone()));
         }
-        let output = repo.run_unchecked(["show", &format!("{revision}:{path}")])?;
-        if !output.success() {
-            return Ok(Err(format!(
-                "git show {revision}:{path} failed: {}",
-                output.stderr.trim()
-            )));
-        }
-        lock(&self.shown).insert(key, output.stdout.clone());
-        Ok(Ok(output.stdout))
+        let text = match repo.file_text_at(revision, path) {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(Err(show_absent(revision, path))),
+            Err(error) => return Ok(Err(show_failed(revision, path, &error))),
+        };
+        lock(&self.shown).insert(key, text.clone());
+        Ok(Ok(text))
     }
 
     /// The control body a full Git object identity names.
@@ -531,17 +535,22 @@ pub(crate) mod tests {
 
     fn fixture() -> (tempfile::TempDir, GitRepo, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().join("repo"),
-        };
+        let root = temp.path().join("repo");
         let remote = temp.path().join("remote.git");
-        fs::create_dir(&repo.root).unwrap();
-        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        fs::create_dir(&root).unwrap();
+        // One test locks a ref by writing its lock file.
+        let repo = GitRepo::init_with_ref_files(&root);
         repo.run(["config", "user.name", "Fixture"]).unwrap();
         repo.run(["config", "user.email", "fixture@example.invalid"])
             .unwrap();
-        repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
-            .unwrap();
+        repo.run([
+            "init",
+            "-q",
+            "--bare",
+            "--object-format=sha1",
+            remote.to_str().unwrap(),
+        ])
+        .unwrap();
         repo.run(["remote", "add", "origin", remote.to_str().unwrap()])
             .unwrap();
         fs::write(
@@ -953,8 +962,14 @@ pub(crate) mod tests {
         run.fresh_refs(&repo).unwrap();
         let asked = round_trips(&log);
         let foreign = temp.path().join("foreign.git");
-        repo.run(["init", "-q", "--bare", foreign.to_str().unwrap()])
-            .unwrap();
+        repo.run([
+            "init",
+            "-q",
+            "--bare",
+            "--object-format=sha1",
+            foreign.to_str().unwrap(),
+        ])
+        .unwrap();
         repo.run([
             "remote",
             "set-url",
@@ -979,9 +994,7 @@ pub(crate) mod tests {
         run.advance(&repo, &first).unwrap();
         assert_eq!(round_trips(&log), 1);
         // Another checkout publishes a revision this one has never seen.
-        let other = GitRepo {
-            root: temp.path().join("other"),
-        };
+        let other = GitRepo::at(temp.path().join("other"));
         repo.run([
             "clone",
             "-q",

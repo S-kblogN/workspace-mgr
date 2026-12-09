@@ -28,8 +28,8 @@ Native archives include `install.sh`, which installs the executable and runs
 workspace-mgr setup
 ```
 
-Setup checks that Git is available and reports the built-in Rust storage engine.
-It creates no separate runtime or user data directory. `workspace-mgr setup
+Setup checks that Git 2.36.0 or newer is available and reports the built-in
+Rust storage engine. It creates no separate runtime or user data directory. `workspace-mgr setup
 --dry-run` performs the same check without changes. The legacy `--runtime-dir`
 flag remains accepted for older installers; setup does not inspect or modify
 that directory.

@@ -101,9 +101,7 @@ pub(crate) fn validate_move(repo: &GitRepo, source: &str, destination: &str) -> 
         }
         future_roots.push(crate::path::to_slash(&future_root));
     }
-    let shadow_repo = GitRepo {
-        root: shadow.path().to_path_buf(),
-    };
+    let shadow_repo = GitRepo::at(shadow.path().to_path_buf());
     let rules = shared_ignore_rules(&shadow_repo, &future_roots, Some(&git_dir))?;
     for (root, future_root) in roots.iter().zip(&future_roots) {
         let (source, pattern) = &rules[future_root];

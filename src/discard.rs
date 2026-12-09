@@ -277,39 +277,34 @@ fn snapshot(repo: &GitRepo, task: &ResolvedTask) -> Result<DiscardSnapshot> {
     })
 }
 
-fn reject_merged_task(repo: &GitRepo, task: &ResolvedTask, state: &DiscardSnapshot) -> Result<()> {
-    if let Some(remote) = &state.remote_branch_oid {
-        let ancestor = repo.run_unchecked([
-            "merge-base",
-            "--is-ancestor",
-            remote,
-            &state.remote_base_oid,
-        ])?;
-        match ancestor.code {
-            0 => {
-                return Err(Error::message(
-                    "task branch is already contained in the remote shared branch; merged tasks cannot be discarded",
-                ));
-            }
-            1 => {}
-            _ => {
-                return Err(Error::message(
-                    "failed to determine whether the task branch was merged",
-                ));
-            }
+fn in_shared_tree(repo: &GitRepo, state: &DiscardSnapshot, path: &str) -> Result<bool> {
+    for oid in [&state.local_base_oid, &state.remote_base_oid] {
+        if repo.tree_entry(oid, path)?.is_some() {
+            return Ok(true);
         }
     }
-    if let Some(path) = &task.task_path {
-        for oid in [&state.local_base_oid, &state.remote_base_oid] {
-            if repo
-                .run_unchecked(["cat-file", "-e", &format!("{oid}:{path}")])?
-                .success()
-            {
-                return Err(Error::message(format!(
-                    "task path {path:?} already exists in a shared-branch tree; merged tasks cannot be discarded"
-                )));
-            }
+    Ok(false)
+}
+
+fn reject_merged_task(repo: &GitRepo, task: &ResolvedTask, state: &DiscardSnapshot) -> Result<()> {
+    if let Some(remote) = &state.remote_branch_oid {
+        let merged = repo
+            .is_ancestor(remote, &state.remote_base_oid)
+            .map_err(|_| {
+                Error::message("failed to determine whether the task branch was merged")
+            })?;
+        if merged {
+            return Err(Error::message(
+                "task branch is already contained in the remote shared branch; merged tasks cannot be discarded",
+            ));
         }
+    }
+    if let Some(path) = &task.task_path
+        && in_shared_tree(repo, state, path)?
+    {
+        return Err(Error::message(format!(
+            "task path {path:?} already exists in a shared-branch tree; merged tasks cannot be discarded"
+        )));
     }
     Ok(())
 }
@@ -880,5 +875,46 @@ fn combine_rollback(cause: Error, rollback: Option<Error>) -> Error {
             "{cause}; an additional rollback step failed: {rollback}"
         )),
         None => cause,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_shared_revision_is_not_an_unpublished_task_path() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Discard fixture"),
+            ("user.email", "discard@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            repo.run(["config", key, value]).unwrap();
+        }
+        fs::create_dir(repo.root.join("task")).unwrap();
+        fs::write(repo.root.join("task/file"), "content\n").unwrap();
+        repo.run(["add", "-A"]).unwrap();
+        repo.run(["commit", "-q", "-m", "published"]).unwrap();
+        let base = repo.optional_oid("HEAD").unwrap().unwrap();
+        let state = |local: &str, remote: &str| DiscardSnapshot {
+            task_id: "task".to_owned(),
+            slug: "task".to_owned(),
+            task_path: Some("task".to_owned()),
+            branch: "codex/task".to_owned(),
+            local_branch_oid: None,
+            remote_branch_oid: None,
+            remote_tracking_oid: None,
+            local_base_oid: local.to_owned(),
+            remote_base_oid: remote.to_owned(),
+        };
+        let unreadable = "1".repeat(40);
+
+        assert!(in_shared_tree(&repo, &state(&base, &base), "task").unwrap());
+        assert!(!in_shared_tree(&repo, &state(&base, &base), "other").unwrap());
+        assert!(in_shared_tree(&repo, &state(&unreadable, &base), "other").is_err());
+        assert!(in_shared_tree(&repo, &state(&base, &unreadable), "other").is_err());
     }
 }

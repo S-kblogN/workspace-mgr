@@ -210,6 +210,41 @@ release, a repository declares the oldest compatible release in
   placement history needs, so its newer optional fields never break a
   repository-wide scan.
 
+## Git access
+
+Every Git operation runs the `git` executable; no Git library is linked.
+
+- Git 2.36.0 or newer is required. The version is asked once per process,
+  before the first Git command, and an older Git is refused with one error.
+  2.36.0 is the release that has every option the commands use: `worktree list
+  -z` and `checkout-index --ignore-skip-worktree-bits` came with it, and no
+  option of a later release is used.
+- Git runs with `LC_MESSAGES=C` and without `LC_ALL` and `LANGUAGE`; the
+  character type of `LC_ALL` is kept as `LC_CTYPE`. The few decisions that read
+  Git's wording (a locked ref, a ref Git skips with a warning, "not a git
+  repository") therefore do not depend on the user's language.
+- Git runs without the four `GIT_*_PATHSPECS` variables. Every pathspec is
+  passed with explicit magic, mostly `:(literal)`, and a mode inherited from
+  the caller would change what it matches.
+- Local read-only queries are functions of `GitRepo` in `src/git.rs`: refs
+  (`optional_oid`, `symbolic_target`, `refs_under`, `current_branch`), ancestry
+  (`is_ancestor`, `merge_base`), paths at a revision (`tree_entry`,
+  `tree_entries`, `list_tree`, `file_bytes_at`, `file_text_at`), objects
+  (`has_commit`, `object_types`, `object_sizes`, `peel`, `read_blobs`), and
+  repository discovery and the worktree listing. Their signatures carry no Git
+  argument lists and no raw output, so their bodies can be replaced without
+  touching callers. A test scans the other source files for raw query commands
+  and fails when one appears; the two exceptions (a read of a private index
+  and a commit-message read) are pinned to their call.
+- Each query has three outcomes: a value, absent (or "no"), and an error. A
+  Git failure, a ref Git cannot read, or a revision that is not a tree is an
+  error and is never read as absent, because several of these answers decide
+  whether S3 data may be deleted. Tests run each function and the Git command
+  it stands for on the same temporary repository and require equal answers,
+  including the absent and error cases.
+- Writes, index and work-tree operations, and network operations (`fetch`,
+  `push`, `ls-remote`) call Git with their argument lists as before.
+
 ## Update observation boundary
 
 Update discovery is advisory and user-scoped, not repository configuration.

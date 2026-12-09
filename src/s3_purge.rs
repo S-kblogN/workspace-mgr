@@ -1281,25 +1281,12 @@ fn objects_at(
 }
 
 fn paths_at(repo: &GitRepo, revision: &str, scopes: &[String]) -> Result<Vec<String>> {
-    let mut args = vec![
-        "ls-tree".to_owned(),
-        "-r".to_owned(),
-        "--name-only".to_owned(),
-        "-z".to_owned(),
-        revision.to_owned(),
-        "--".to_owned(),
-    ];
-    if scopes.is_empty() {
-        args.push(".".to_owned());
-    } else {
-        args.extend(scopes.iter().map(|scope| format!(":(literal){scope}")));
-    }
+    // Lossy names, never skipped ones: a pointer left out here would lose
+    // its protection.
     let mut paths = repo
-        .run(args)?
-        .stdout
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
+        .list_tree(revision, scopes, false, false)?
+        .iter()
+        .map(crate::git::TreeRecord::path_lossy)
         .collect::<Vec<_>>();
     paths.sort();
     paths.dedup();
@@ -1580,62 +1567,34 @@ fn remote_trees(repo: &GitRepo, revisions: &[String]) -> Result<BTreeSet<String>
     if revisions.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let peeled = revisions
-        .iter()
-        .map(|revision| format!("{revision}^{{}}\n"))
-        .collect::<String>();
-    let output = repo.run_bytes(
-        ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        Some(peeled.as_bytes()),
-    )?;
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| Error::message("Git object types are not UTF-8"))?;
-    let records = text.lines().collect::<Vec<_>>();
-    if records.len() != revisions.len() {
-        return Err(Error::message(
-            "Git object type batch omitted remote references",
-        ));
-    }
-    let mut tree_requests = String::new();
-    let mut expected = 0;
-    for (revision, record) in revisions.iter().zip(records) {
-        let Some((_, kind)) = record.split_once(' ') else {
-            return Err(Error::message("unexpected Git object type entry"));
-        };
-        match kind {
-            "blob" => {}
-            "commit" | "tree" => {
-                tree_requests.push_str(&format!("{revision}^{{tree}}\n"));
-                expected += 1;
-            }
-            _ => {
+    let mut with_trees = Vec::new();
+    for (revision, peeled) in revisions.iter().zip(repo.peel(revisions, false)?) {
+        match peeled.as_ref().map(|(_, kind)| kind.as_str()) {
+            Some("blob") => {}
+            Some("commit" | "tree") => with_trees.push(revision.clone()),
+            other => {
                 return Err(Error::message(format!(
-                    "remote Git reference {revision} has unexpected type {kind:?}"
+                    "remote Git reference {revision} has unexpected type {:?}",
+                    other.unwrap_or("missing")
                 )));
             }
         }
     }
-    if expected == 0 {
+    if with_trees.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let output = repo.run_bytes(
-        ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
-        Some(tree_requests.as_bytes()),
-    )?;
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| Error::message("Git trees are not UTF-8"))?;
-    if text.lines().count() != expected {
-        return Err(Error::message("Git tree batch omitted remote references"));
-    }
-    text.lines()
-        .map(|line| match line.split_once(' ') {
-            Some((oid, "tree"))
-                if matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                Ok(oid.to_owned())
-            }
-            _ => Err(Error::message(format!(
-                "unexpected Git tree entry {line:?}"
+    with_trees
+        .iter()
+        .zip(repo.peel(&with_trees, true)?)
+        .map(|(revision, peeled)| match peeled {
+            Some((oid, kind)) if kind == "tree" => Ok(oid),
+            Some((oid, kind)) => Err(Error::message(format!(
+                "unexpected Git tree entry {:?}",
+                format!("{oid} {kind}")
+            ))),
+            None => Err(Error::message(format!(
+                "unexpected Git tree entry {:?}",
+                format!("{revision}^{{tree}} missing")
             ))),
         })
         .collect()
@@ -1646,41 +1605,12 @@ fn archive_source_trees(
     revision: &str,
     sources: &[String],
 ) -> Result<BTreeSet<String>> {
-    let requested = sources.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    let literal = sources
-        .iter()
-        .map(|source| format!(":(literal){source}"))
-        .collect::<Vec<_>>();
-    let mut candidates = BTreeMap::new();
-    for batch in crate::git::pathspec_batches(&literal) {
-        let mut args = vec![
-            "ls-tree".to_owned(),
-            "-d".to_owned(),
-            "-z".to_owned(),
-            revision.to_owned(),
-            "--".to_owned(),
-        ];
-        args.extend(batch.iter().cloned());
-        let output = repo.run_bytes(args, None)?;
-        for record in output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty())
-        {
-            let record = std::str::from_utf8(record)
-                .map_err(|_| Error::message("archive source tree path is not UTF-8"))?;
-            let Some((header, path)) = record.split_once('\t') else {
-                return Err(Error::message("unexpected archive source tree entry"));
-            };
-            let fields = header.split(' ').collect::<Vec<_>>();
-            if fields.get(1) == Some(&"tree") && requested.contains(path) {
-                let oid = fields
-                    .get(2)
-                    .ok_or_else(|| Error::message("archive source tree entry has no object ID"))?;
-                candidates.insert(path.to_owned(), (*oid).to_owned());
-            }
-        }
-    }
+    let candidates = repo
+        .tree_entries(revision, sources)?
+        .into_iter()
+        .filter(|(_, entry)| entry.kind == "tree")
+        .map(|(path, entry)| (path, entry.oid))
+        .collect::<BTreeMap<_, _>>();
     let ids = candidates.values().cloned().collect::<Vec<_>>();
     let types = repo.object_types(&ids)?;
     Ok(candidates
@@ -1708,19 +1638,10 @@ fn fetch_current_remote_tips(repo: &GitRepo, remote: &str) -> Result<Vec<String>
         &heads,
         &tags,
     ])?;
-    let listing = repo.run([
-        "for-each-ref",
-        "--format=%(objectname) %(*objectname)",
-        &namespace,
-    ])?;
-    let mut revisions = listing
-        .stdout
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let object = fields.next()?;
-            Some(fields.next().unwrap_or(object).to_owned())
-        })
+    let mut revisions = repo
+        .refs_under(&namespace, true)?
+        .into_iter()
+        .map(|entry| entry.peeled.unwrap_or(entry.oid))
         .collect::<Vec<_>>();
     revisions.sort();
     revisions.dedup();
@@ -2364,9 +2285,7 @@ mod tests {
     #[test]
     fn a_receipt_verified_clean_is_not_queued_again_until_it_changes() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let clean = receipt_with_version("clean", "v1");
         let busy = receipt_with_version("busy", "v2");
@@ -2858,12 +2777,184 @@ mod tests {
         assert_eq!(find("a"), None);
     }
 
+    fn tree_fixture() -> (tempfile::TempDir, GitRepo) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = GitRepo::at(temp.path().to_owned());
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Purge fixture"),
+            ("user.email", "fixture@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("tag.gpgsign", "false"),
+        ] {
+            repo.run(["config", key, value]).unwrap();
+        }
+        for path in [
+            "task/data.bin.s3",
+            "task/nested/more.bin.s3",
+            "task2/other.bin.s3",
+            "task/[odd] name*.s3",
+            "top.txt",
+        ] {
+            let file = repo.root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, path).unwrap();
+        }
+        repo.run(["add", "-A"]).unwrap();
+        repo.run(["commit", "-qm", "trees"]).unwrap();
+        (temp, repo)
+    }
+
+    fn rev(repo: &GitRepo, revision: &str) -> String {
+        repo.run(["rev-parse", revision])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn paths_at_equals_the_recursive_name_listing() {
+        let (_temp, repo) = tree_fixture();
+        let listed = |scopes: &[&str]| {
+            let mut args = vec!["ls-tree", "-r", "--name-only", "-z", "HEAD", "--"];
+            let literal = scopes
+                .iter()
+                .map(|scope| format!(":(literal){scope}"))
+                .collect::<Vec<_>>();
+            if scopes.is_empty() {
+                args.push(".");
+            } else {
+                args.extend(literal.iter().map(String::as_str));
+            }
+            let mut paths = repo
+                .run(args)
+                .unwrap()
+                .stdout
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths.dedup();
+            paths
+        };
+        for scopes in [
+            &[][..],
+            &["task"][..],
+            &["task", "task/nested", "task2"][..],
+            &["task/nested", "top.txt", "absent"][..],
+            &["task/[odd] name*.s3"][..],
+        ] {
+            let owned = scopes.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            assert_eq!(paths_at(&repo, "HEAD", &owned).unwrap(), listed(scopes));
+        }
+        assert_eq!(
+            paths_at(&repo, "HEAD", &["task".to_owned()]).unwrap(),
+            [
+                "task/[odd] name*.s3",
+                "task/data.bin.s3",
+                "task/nested/more.bin.s3"
+            ]
+        );
+        assert_eq!(paths_at(&repo, "HEAD", &[]).unwrap().len(), 5);
+        assert!(paths_at(&repo, "refs/heads/absent", &[]).is_err());
+    }
+
+    #[test]
+    fn remote_trees_peel_nested_tags_and_skip_coordination_blobs() {
+        let (_temp, repo) = tree_fixture();
+        repo.run(["tag", "-a", "-m", "v1", "v1", "HEAD"]).unwrap();
+        repo.run(["tag", "-a", "-m", "v2", "v2", "refs/tags/v1"])
+            .unwrap();
+        repo.run(["tag", "-a", "-m", "blob", "note", "HEAD:top.txt"])
+            .unwrap();
+        let tree = rev(&repo, "HEAD^{tree}");
+        let subtree = rev(&repo, "HEAD:task");
+        let revisions = [
+            rev(&repo, "refs/tags/v2"),
+            rev(&repo, "refs/tags/v1"),
+            rev(&repo, "HEAD"),
+            rev(&repo, "HEAD:top.txt"),
+            rev(&repo, "refs/tags/note"),
+            subtree.clone(),
+        ];
+        assert_eq!(
+            remote_trees(&repo, &revisions).unwrap(),
+            BTreeSet::from([tree, subtree])
+        );
+        assert!(remote_trees(&repo, &[]).unwrap().is_empty());
+        assert!(remote_trees(&repo, &revisions[3..5]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remote_trees_fail_for_a_missing_object_instead_of_listing_fewer_trees() {
+        let (_temp, repo) = tree_fixture();
+        let head = rev(&repo, "HEAD");
+        let absent = "1".repeat(40);
+        let error = remote_trees(&repo, &[head.clone(), absent.clone()])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!("remote Git reference {absent} has unexpected type \"missing\"")
+        );
+
+        // The commit is present but its tree is gone.
+        let tree = rev(&repo, "HEAD^{tree}");
+        fs::remove_file(
+            repo.git_dir()
+                .unwrap()
+                .join("objects")
+                .join(&tree[..2])
+                .join(&tree[2..]),
+        )
+        .unwrap();
+        let error = remote_trees(&repo, std::slice::from_ref(&head))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("unexpected Git tree entry"), "{error}");
+    }
+
+    #[test]
+    fn archive_source_trees_keep_a_source_that_contains_another_source() {
+        let (_temp, repo) = tree_fixture();
+        let sources = [
+            "task".to_owned(),
+            "task/nested".to_owned(),
+            "task2".to_owned(),
+            "top.txt".to_owned(),
+            "absent".to_owned(),
+        ];
+        assert_eq!(
+            archive_source_trees(&repo, "HEAD", &sources).unwrap(),
+            BTreeSet::from([
+                "task".to_owned(),
+                "task/nested".to_owned(),
+                "task2".to_owned()
+            ])
+        );
+        // The directory-only listing this replaced left out `task` here.
+        let old = repo
+            .run([
+                "ls-tree",
+                "-d",
+                "--name-only",
+                "HEAD",
+                "--",
+                ":(literal)task",
+                ":(literal)task/nested",
+            ])
+            .unwrap()
+            .stdout;
+        assert_eq!(old, "task/nested\n");
+        assert!(archive_source_trees(&repo, "refs/heads/absent", &sources).is_err());
+    }
+
     #[test]
     fn archive_source_tree_batch_rejects_missing_referenced_tree_objects() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: temp.path().to_owned(),
-        };
+        let repo = GitRepo::at(temp.path().to_owned());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "Purge fixture"]).unwrap();
         repo.run(["config", "user.email", "fixture@example.invalid"])
@@ -2906,9 +2997,7 @@ mod tests {
     #[test]
     fn read_only_pending_inspection_does_not_adopt_legacy_private_state() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let legacy = repo.common_dir().unwrap().join("workspace-mgr");
         fs::create_dir_all(&legacy).unwrap();
@@ -3030,9 +3119,7 @@ mod tests {
     #[test]
     fn prefix_intents_survive_disk_and_cancel_restores_only_the_current_attempt() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let prior = archive_prefixes(&repo).unwrap();
         let current = empty_receipt("empty-task");
@@ -3078,9 +3165,7 @@ mod tests {
     #[test]
     fn old_object_only_purge_journal_defaults_to_no_prefix_intents() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let path = state_path(&repo).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3105,9 +3190,7 @@ mod tests {
             pending: Vec<ObjectVersion>,
         }
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let unmapped = archive_version("task", "new", "concurrent-marker");
         let state = PurgeState {
@@ -3132,9 +3215,7 @@ mod tests {
     #[test]
     fn legacy_retry_is_fenced_before_even_a_failed_remote_preflight() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let path = state_path(&repo).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3163,9 +3244,7 @@ mod tests {
     #[test]
     fn unknown_purge_schema_is_rejected_without_rewriting() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         let path = state_path(&repo).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3213,9 +3292,7 @@ mod tests {
         assert_eq!(report.warning().unwrap().0, "s3-cleanup-blocked-unmapped");
 
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-b", "main"]).unwrap();
         write_state(&repo, &state).unwrap();
         assert_eq!(read_state(&repo).unwrap().pending, state.pending);
@@ -3338,9 +3415,7 @@ mod tests {
     #[test]
     fn published_receipts_queue_complete_history_without_private_journals_or_pointers() {
         let fixture = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: fixture.path().canonicalize().unwrap(),
-        };
+        let repo = GitRepo::at(fixture.path().canonicalize().unwrap());
         repo.run(["init", "-q", "-b", "main"]).unwrap();
         repo.run(["config", "user.name", "Fresh archive consumer"])
             .unwrap();
@@ -3454,7 +3529,7 @@ mod tests {
         let remote = fixture.path().join("remote.git");
         let checkout = fixture.path().join("checkout");
         fs::create_dir(&checkout).unwrap();
-        let repo = GitRepo { root: checkout };
+        let repo = GitRepo::at(checkout);
         repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
             .unwrap();
         repo.run(["init", "-q", "-b", "main"]).unwrap();
@@ -3697,7 +3772,7 @@ mod tests {
         let remote = directory.path().join("remote.git");
         let checkout = directory.path().join("checkout");
         fs::create_dir(&checkout).unwrap();
-        let repo = GitRepo { root: checkout };
+        let repo = GitRepo::at(checkout);
         repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
             .unwrap();
         repo.run(["init", "-q", "-b", "main"]).unwrap();
@@ -3947,9 +4022,7 @@ mod tests {
         const ORIGINAL: &str = "20261008-120000-original";
         const RENAMED: &str = "20261008-120000-renamed";
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo {
-            root: directory.path().join("checkout"),
-        };
+        let repo = GitRepo::at(directory.path().join("checkout"));
         fs::create_dir(&repo.root).unwrap();
         let remote = directory.path().join("remote.git");
         repo.run(["init", "-q", "-b", "main"]).unwrap();
