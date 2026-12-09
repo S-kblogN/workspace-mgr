@@ -15,6 +15,9 @@ run independent computation or network requests concurrently.
   conflicts remain checked. Temporary historical worktrees load their exact
   index and check out only storage controls, avoiding unrelated payloads and
   their smudge filters.
+- Git's version is asked once per process, with one `git version` before the
+  first Git command; a command that runs no Git, such as a help page, does not
+  ask. Every other Git process count is as before.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.
