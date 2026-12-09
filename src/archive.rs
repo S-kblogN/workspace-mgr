@@ -649,14 +649,7 @@ pub(crate) fn ensure_review_head(
     remote: &str,
     proof: &MergedPullRequest,
 ) -> Result<()> {
-    if repo
-        .run_unchecked([
-            "cat-file",
-            "-e",
-            &format!("{}^{{commit}}", proof.head_commit),
-        ])?
-        .success()
-    {
+    if repo.has_commit(&proof.head_commit)? {
         return Ok(());
     }
     let reference = format!("refs/pull/{}/head", proof.number);
@@ -683,14 +676,7 @@ pub(crate) fn ensure_review_head(
         remote,
         &reference,
     ])?;
-    if !repo
-        .run_unchecked([
-            "cat-file",
-            "-e",
-            &format!("{}^{{commit}}", proof.head_commit),
-        ])?
-        .success()
-    {
+    if !repo.has_commit(&proof.head_commit)? {
         return Err(Error::message(
             "archive immutable review head changed while it was fetched; retry verification",
         ));
@@ -731,10 +717,7 @@ fn validate_destination(repo: &GitRepo, base: &str, destination: &str) -> Result
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(source) => return Err(Error::Io { path, source }),
     }
-    if repo
-        .run_unchecked(["cat-file", "-e", &format!("{base}:{destination}")])?
-        .success()
-    {
+    if repo.tree_entry(base, destination)?.is_some() {
         return Err(Error::message(format!(
             "archive destination already exists on the fetched shared branch: {destination}"
         )));
@@ -908,6 +891,38 @@ fn atomic_write(path: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_shared_revision_does_not_free_the_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = GitRepo::at(temp.path().canonicalize().unwrap());
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Archive fixture"),
+            ("user.email", "archive@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            repo.run(["config", key, value]).unwrap();
+        }
+        fs::create_dir_all(repo.root.join("2026/07/taken")).unwrap();
+        fs::write(repo.root.join("2026/07/taken/file"), "content\n").unwrap();
+        repo.run(["add", "-A"]).unwrap();
+        repo.run(["commit", "-q", "-m", "published"]).unwrap();
+        let base = repo.optional_oid("HEAD").unwrap().unwrap();
+        fs::remove_dir_all(repo.root.join("2026")).unwrap();
+
+        validate_destination(&repo, &base, "2026/07/free").unwrap();
+        assert_eq!(
+            validate_destination(&repo, &base, "2026/07/taken")
+                .unwrap_err()
+                .to_string(),
+            "archive destination already exists on the fetched shared branch: 2026/07/taken"
+        );
+        let error = validate_destination(&repo, &"1".repeat(40), "2026/07/free")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("already exists"), "{error}");
+    }
 
     #[test]
     fn failed_archive_restores_all_directories_and_metadata() {

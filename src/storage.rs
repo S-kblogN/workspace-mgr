@@ -1475,6 +1475,8 @@ pub(crate) fn reconcile_archived_lfs_index(
                 .stdout
                 .trim()
                 .to_owned();
+            // The size is asked first so that a payload staged without its
+            // LFS filter is refused without being read into memory.
             let size = repo
                 .run(["cat-file", "-s", &blob])?
                 .stdout
@@ -1482,7 +1484,10 @@ pub(crate) fn reconcile_archived_lfs_index(
                 .parse::<u64>()
                 .unwrap_or(u64::MAX);
             let valid = size <= 1024
-                && archived_lfs_pointer(&repo.run_bytes(["cat-file", "blob", &blob], None)?.stdout)
+                && repo
+                    .read_blobs(std::slice::from_ref(&blob))?
+                    .get(&blob)
+                    .and_then(|content| archived_lfs_pointer(content))
                     .as_ref()
                     == Some(&entry.pointer);
             if !valid {

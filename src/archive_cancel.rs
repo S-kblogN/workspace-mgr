@@ -661,15 +661,7 @@ pub fn cancel(
             || (journal.exists() && read::<Value>(&journal)?["status"] == "cancelled");
         // Once our remote cancellation completed, this path can belong to a
         // later reviewed attempt. Local metadata/ref checks above still apply.
-        if !remote_cancelled
-            && repo
-                .run_unchecked([
-                    "cat-file",
-                    "-e",
-                    &format!("{base}:{}/{}", attempt.destination, RECEIPT_NAME),
-                ])?
-                .success()
-        {
+        if !remote_cancelled && receipt_published(&repo, &base, &attempt.destination)? {
             return Err(Error::message(
                 "archive cancel refuses an archive already present on the shared branch",
             ));
@@ -1217,9 +1209,40 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::File::open(parent).at(parent)?.sync_all().at(parent)
 }
 
+fn receipt_published(repo: &GitRepo, base: &str, destination: &str) -> Result<bool> {
+    Ok(repo
+        .tree_entry(base, &format!("{destination}/{RECEIPT_NAME}"))?
+        .is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_shared_revision_is_not_an_unpublished_receipt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = GitRepo::at(temporary.path().canonicalize().unwrap());
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Cancel fixture"),
+            ("user.email", "cancel@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            repo.run(["config", key, value]).unwrap();
+        }
+        let destination = "2026/07/20260712-120000-completed";
+        let receipt = repo.root.join(destination).join(RECEIPT_NAME);
+        fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        fs::write(&receipt, "{}\n").unwrap();
+        repo.run(["add", "-A"]).unwrap();
+        repo.run(["commit", "-q", "-m", "published"]).unwrap();
+        let base = repo.optional_oid("HEAD").unwrap().unwrap();
+
+        assert!(receipt_published(&repo, &base, destination).unwrap());
+        assert!(!receipt_published(&repo, &base, "2026/07/another").unwrap());
+        assert!(receipt_published(&repo, &"1".repeat(40), destination).is_err());
+    }
 
     fn copied_receipt_fixture() -> (tempfile::TempDir, GitRepo, Attempt, Value, Value) {
         let temporary = tempfile::tempdir().unwrap();

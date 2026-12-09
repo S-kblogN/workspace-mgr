@@ -795,11 +795,9 @@ fn committed_s3_location(repo: &GitRepo) -> Result<Option<(String, Option<String
     let Some(head) = repo.optional_oid("HEAD")? else {
         return Ok(None);
     };
-    let object = format!("{head}:{CONFIG_NAME}");
-    if !repo.run_unchecked(["cat-file", "-e", &object])?.success() {
+    let Some(raw) = repo.file_text_at(&head, CONFIG_NAME)? else {
         return Ok(None);
-    }
-    let raw = repo.run(["show", &object])?.stdout;
+    };
     let source = PathBuf::from(format!("HEAD:{CONFIG_NAME}"));
     let config = Config::parse(&raw, &source)?;
     Ok(config.s3.map(|s3| (s3.url, s3.endpoint_url)))

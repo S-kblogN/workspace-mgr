@@ -159,11 +159,9 @@ pub(crate) fn pending_rename_source(
     };
     let path = format!("{destination}/{RECEIPT_NAME}");
     let absolute = resolved_under(&repo.root, &path);
-    let published = repo.run_unchecked(["show", &format!("{base}:{path}")])?;
-    let published_receipt = published
-        .success()
-        .then(|| serde_json::from_str::<Value>(&published.stdout).ok())
-        .flatten();
+    let published_receipt = repo
+        .file_text_at(base, &path)?
+        .and_then(|published| serde_json::from_str::<Value>(&published).ok());
     if let Some(original) = published_receipt
         .as_ref()
         .filter(|receipt| is_task_rename(receipt) && receipt["status"] == "copied")
@@ -229,12 +227,11 @@ pub fn prepare(
         progress.tick(completed.len());
         let source = text(&receipt, "source")?.to_owned();
         let destination = text(&receipt, "destination")?.to_owned();
-        let existing = repo.run_unchecked(["show", &format!("{base}:{path}")])?;
-        let published = existing.success()
-            && serde_json::from_str::<Value>(&existing.stdout)
-                .ok()
-                .as_ref()
-                == Some(&receipt);
+        let published = repo
+            .file_text_at(base, &path)?
+            .and_then(|existing| serde_json::from_str::<Value>(&existing).ok())
+            .as_ref()
+            == Some(&receipt);
         if published && is_task_rename(&receipt) {
             completed.push(receipt);
             continue;

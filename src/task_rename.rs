@@ -685,14 +685,7 @@ fn rollback_deliverable(
 }
 
 fn tree_path_exists(repo: &GitRepo, oid: &str, path: &str) -> Result<bool> {
-    let checked = repo.run_unchecked(["cat-file", "-e", &format!("{oid}:{path}")])?;
-    match checked.code {
-        0 => Ok(true),
-        1 | 128 => Ok(false),
-        _ => Err(Error::message(format!(
-            "failed to inspect published task path {path:?}"
-        ))),
-    }
+    Ok(repo.tree_entry(oid, path)?.is_some())
 }
 
 fn path_exists(path: &Path) -> Result<bool> {

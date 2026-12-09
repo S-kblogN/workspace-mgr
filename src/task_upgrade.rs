@@ -62,13 +62,12 @@ pub fn upgrade(options: &TaskUpgradeOptions) -> Result<TaskUpgradeReport> {
             task.task_path.as_deref().expect("deliverable task path"),
             TASK_MANIFEST_NAME
         );
-        let published = repo.run_unchecked(["show", &format!("{base}:{path}")])?;
-        if !published.success() {
+        let Some(published) = repo.file_text_at(&base, &path)? else {
             return Err(Error::message(
                 "task upgrade requires the task manifest on the fetched shared branch; publish or refresh it first",
             ));
-        }
-        let published: TaskManifest = toml::from_str(&published.stdout).map_err(|error| {
+        };
+        let published: TaskManifest = toml::from_str(&published).map_err(|error| {
             Error::message(format!("invalid current published task manifest: {error}"))
         })?;
         // Permit an idempotent retry of a local upgrade, but no independent

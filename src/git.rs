@@ -409,6 +409,7 @@ impl GitRepo {
 
     /// Reads exact literal entries, including trees and symlinks, in bounded
     /// batches. NUL framing keeps Git's filename quoting out of comparisons.
+    /// A revision that is not a tree-ish is an error; an absent path is omitted.
     pub(crate) fn tree_entries(
         &self,
         revision: &str,
@@ -421,7 +422,10 @@ impl GitRepo {
             .collect::<Vec<_>>();
         let mut found = BTreeMap::new();
         for batch in pathspec_batches(&literal) {
-            let mut args = vec!["ls-tree", "-r", "-t", "-z", revision, "--"]
+            // Without `-r` Git descends only as far as a requested path
+            // needs. `-t` keeps a requested tree that Git descends into
+            // because a path below it was requested too.
+            let mut args = vec!["ls-tree", "-t", "-z", revision, "--"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
@@ -458,6 +462,60 @@ impl GitRepo {
             }
         }
         Ok(found)
+    }
+
+    /// The entry at one literal path, or `None` when the tree has no such path.
+    pub(crate) fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
+        Ok(self
+            .tree_entries(revision, &[path.to_owned()])?
+            .remove(path))
+    }
+
+    /// Whether the commit is in the object store. An object of another kind
+    /// under the same ID is an error, not an absent commit.
+    pub(crate) fn has_commit(&self, oid: &str) -> Result<bool> {
+        let oid = oid.to_owned();
+        match self
+            .object_types(std::slice::from_ref(&oid))?
+            .remove(&oid)
+            .flatten()
+            .as_deref()
+        {
+            Some("commit") => Ok(true),
+            None => Ok(false),
+            Some(kind) => Err(Error::message(format!(
+                "Git object {oid} is a {kind}, not a commit"
+            ))),
+        }
+    }
+
+    /// The content `git show <revision>:<path>` prints for a file or symlink,
+    /// or `None` when the tree has no such path.
+    pub(crate) fn file_bytes_at(&self, revision: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = self.tree_entry(revision, path)? else {
+            return Ok(None);
+        };
+        if entry.kind != "blob" {
+            return Err(Error::message(format!("{revision}:{path} is not a file")));
+        }
+        self.blob_bytes(&entry.oid).map(Some)
+    }
+
+    pub(crate) fn file_text_at(&self, revision: &str, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .file_bytes_at(revision, path)?
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    pub(crate) fn blob_text(&self, oid: &str) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.blob_bytes(oid)?).into_owned())
+    }
+
+    fn blob_bytes(&self, oid: &str) -> Result<Vec<u8>> {
+        let oid = oid.to_owned();
+        self.read_blobs(std::slice::from_ref(&oid))?
+            .remove(&oid)
+            .ok_or_else(|| Error::message(format!("Git blob {oid} was absent from batch output")))
     }
 
     /// Hashes files using their own paths for attributes and clean filters.
@@ -971,8 +1029,7 @@ impl GitRepo {
     /// locally without updating any ref, fetching the branch only when the
     /// object is missing.
     pub fn fetch_branch_objects(&self, remote: &str, branch: &str, oid: &str) -> Result<()> {
-        let commit = format!("{oid}^{{commit}}");
-        if self.run_unchecked(["cat-file", "-e", &commit])?.success() {
+        if self.has_commit(oid)? {
             return Ok(());
         }
         self.run([
@@ -984,7 +1041,7 @@ impl GitRepo {
             remote,
             &format!("refs/heads/{branch}"),
         ])?;
-        if self.run_unchecked(["cat-file", "-e", &commit])?.success() {
+        if self.has_commit(oid)? {
             return Ok(());
         }
         Err(Error::message(format!(
@@ -1916,6 +1973,435 @@ mod tests {
 
     /// Discovery, repository paths and the worktree listing against the Git
     /// commands they stand for.
+    mod objects {
+        use super::*;
+
+        const ABSENT_OID: &str = "1234567890123456789012345678901234567890";
+        const INVALID_UTF8: &[u8] = b"caf\xe9 \xff\xfe\n";
+
+        struct Fixture {
+            _directory: tempfile::TempDir,
+            repo: GitRepo,
+            first: String,
+            second: String,
+            tree: String,
+            tag: String,
+            file: String,
+            doomed: String,
+        }
+
+        /// Files that `git show` prints: path, mode and content.
+        const FILES: &[(&str, &str, &[u8])] = &[
+            ("a.txt", "100644", b"alpha\n"),
+            ("d/f.txt", "100644", b"nested\n"),
+            ("d/e/g.txt", "100644", b"deeper\n"),
+            ("run.sh", "100755", b"#!/bin/sh\n"),
+            ("link", "120000", b"d/f.txt"),
+            ("crlf.txt", "100644", b"one\r\ntwo\r\n"),
+            ("invalid.bin", "100644", INVALID_UTF8),
+            ("with space.txt", "100644", b"space\n"),
+            ("star*.txt", "100644", b"star\n"),
+            (":colon", "100644", b"colon\n"),
+        ];
+
+        fn text(repo: &GitRepo, args: &[&str]) -> String {
+            repo.run(args).unwrap().stdout.trim().to_owned()
+        }
+
+        fn stage(repo: &GitRepo, mode: &str, path: &str, content: &[u8]) -> String {
+            let oid = String::from_utf8(
+                repo.run_bytes(["hash-object", "-w", "--stdin"], Some(content))
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned();
+            entry(repo, mode, path, &oid);
+            oid
+        }
+
+        fn entry(repo: &GitRepo, mode: &str, path: &str, oid: &str) {
+            repo.run([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("{mode},{oid},{path}"),
+            ])
+            .unwrap();
+        }
+
+        /// A first commit with `FILES`, the gitlink `sub` and `gone.txt`,
+        /// whose blob is then removed from the object store; a second commit
+        /// adding `later.txt`; the annotated tag `v1` of the first commit.
+        fn fixture() -> Fixture {
+            let directory = tempfile::tempdir().unwrap();
+            let repo = GitRepo::at(directory.path().to_path_buf());
+            repo.run(["init", "-q", "-b", "main"]).unwrap();
+            for (key, value) in [
+                ("user.name", "Object fixture"),
+                ("user.email", "fixture@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("tag.gpgsign", "false"),
+                ("gc.auto", "0"),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            let mut file = String::new();
+            for (path, mode, content) in FILES {
+                let oid = stage(&repo, mode, path, content);
+                if *path == "a.txt" {
+                    file = oid;
+                }
+            }
+            let doomed = stage(&repo, "100644", "gone.txt", b"doomed\n");
+            entry(&repo, "160000", "sub", ABSENT_OID);
+            repo.run(["commit", "-q", "-m", "first"]).unwrap();
+            let first = text(&repo, &["rev-parse", "HEAD"]);
+            repo.run(["tag", "-a", "-m", "v1", "v1", &first]).unwrap();
+            stage(&repo, "100644", "later.txt", b"later\n");
+            repo.run(["commit", "-q", "-m", "second"]).unwrap();
+            fs::remove_file(
+                repo.root
+                    .join(".git/objects")
+                    .join(&doomed[..2])
+                    .join(&doomed[2..]),
+            )
+            .unwrap();
+            Fixture {
+                second: text(&repo, &["rev-parse", "HEAD"]),
+                tree: text(&repo, &["rev-parse", "HEAD^{tree}"]),
+                tag: text(&repo, &["rev-parse", "refs/tags/v1"]),
+                _directory: directory,
+                repo,
+                first,
+                file,
+                doomed,
+            }
+        }
+
+        /// What `tree_entries` ran before: a recursive listing with parent
+        /// trees, reduced to the requested paths.
+        fn recursive(
+            repo: &GitRepo,
+            revision: &str,
+            paths: &[&str],
+        ) -> BTreeMap<String, TreeEntry> {
+            let mut args = vec![
+                "ls-tree".to_owned(),
+                "-r".to_owned(),
+                "-t".to_owned(),
+                "-z".to_owned(),
+                revision.to_owned(),
+                "--".to_owned(),
+            ];
+            args.extend(paths.iter().map(|path| format!(":(literal){path}")));
+            let output = repo.run_bytes(args, None).unwrap().stdout;
+            output
+                .split(|byte| *byte == 0)
+                .filter(|record| !record.is_empty())
+                .filter_map(|record| {
+                    let record = std::str::from_utf8(record).unwrap();
+                    let (attributes, path) = record.split_once('\t').unwrap();
+                    let fields = attributes.split(' ').collect::<Vec<_>>();
+                    paths.contains(&path).then(|| {
+                        (
+                            path.to_owned(),
+                            TreeEntry {
+                                mode: fields[0].to_owned(),
+                                kind: fields[1].to_owned(),
+                                oid: fields[2].to_owned(),
+                            },
+                        )
+                    })
+                })
+                .collect()
+        }
+
+        fn owned(paths: &[&str]) -> Vec<String> {
+            paths.iter().map(|path| (*path).to_owned()).collect()
+        }
+
+        #[test]
+        fn tree_entries_without_recursion_equal_the_recursive_listing() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            let paths = [
+                "a.txt",
+                "d",
+                "d/f.txt",
+                "d/e",
+                "d/e/g.txt",
+                "d/",
+                "absent",
+                "d/f.txt/x",
+                "*.txt",
+                "star*.txt",
+                ":colon",
+                "with space.txt",
+                "link",
+                "sub",
+                "gone.txt",
+            ];
+            for revision in [&fixture.first, &fixture.second, "v1", "HEAD"] {
+                for path in paths {
+                    assert_eq!(
+                        repo.tree_entries(revision, &owned(&[path])).unwrap(),
+                        recursive(repo, revision, &[path]),
+                        "{revision}:{path}"
+                    );
+                }
+                assert_eq!(
+                    repo.tree_entries(revision, &owned(&paths)).unwrap(),
+                    recursive(repo, revision, &paths)
+                );
+            }
+            let found = repo.tree_entries("HEAD", &owned(&paths)).unwrap();
+            assert_eq!(
+                found.keys().map(String::as_str).collect::<Vec<_>>(),
+                [
+                    ":colon",
+                    "a.txt",
+                    "d",
+                    "d/e",
+                    "d/e/g.txt",
+                    "d/f.txt",
+                    "gone.txt",
+                    "link",
+                    "star*.txt",
+                    "sub",
+                    "with space.txt"
+                ]
+            );
+            for pair in [
+                ["d", "d/f.txt"],
+                ["d/f.txt", "d"],
+                ["d", "d/"],
+                ["d", "d/absent"],
+                ["d", "d/e/g.txt"],
+                ["d/e", "d/f.txt"],
+                ["d/e/g.txt", "d/e"],
+            ] {
+                assert_eq!(
+                    repo.tree_entries("HEAD", &owned(&pair)).unwrap(),
+                    recursive(repo, "HEAD", &pair),
+                    "{pair:?}"
+                );
+            }
+            assert_eq!(found["d"].kind, "tree");
+            assert_eq!(found["sub"].kind, "commit");
+            assert_eq!(found["sub"].mode, "160000");
+            assert_eq!(found["link"].mode, "120000");
+        }
+
+        #[test]
+        fn tree_entry_agrees_with_rev_parse_and_cat_file() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            let present = FILES
+                .iter()
+                .map(|(path, _, _)| *path)
+                .chain(["d"])
+                .collect::<Vec<_>>();
+            for revision in [&fixture.first, "v1", "HEAD"] {
+                for path in &present {
+                    let object = format!("{revision}:{path}");
+                    let oid = repo
+                        .run_unchecked(["rev-parse", "--verify", "--quiet", &object])
+                        .unwrap();
+                    assert!(oid.success(), "{object}");
+                    assert_eq!(
+                        repo.run_unchecked(["cat-file", "-e", &object])
+                            .unwrap()
+                            .code,
+                        0,
+                        "{object}"
+                    );
+                    assert_eq!(
+                        repo.tree_entry(revision, path).unwrap().unwrap().oid,
+                        oid.stdout.trim(),
+                        "{object}"
+                    );
+                }
+                for path in ["absent", "d/absent", "a.txt/x", "d/"] {
+                    let object = format!("{revision}:{path}");
+                    assert_eq!(repo.tree_entry(revision, path).unwrap(), None, "{object}");
+                    if path != "d/" {
+                        assert_ne!(
+                            repo.run_unchecked(["cat-file", "-e", &object])
+                                .unwrap()
+                                .code,
+                            0,
+                            "{object}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(repo.tree_entry(&fixture.first, "later.txt").unwrap(), None);
+            assert!(
+                repo.tree_entry(&fixture.second, "later.txt")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        /// `cat-file -e` reads this as exit 1; the entry is in the tree, so
+        /// a caller asking whether the path is published must hear yes.
+        #[test]
+        fn tree_entry_reports_an_entry_whose_object_is_missing() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            assert_eq!(
+                repo.run_unchecked(["cat-file", "-e", "HEAD:gone.txt"])
+                    .unwrap()
+                    .code,
+                1
+            );
+            assert_eq!(
+                repo.tree_entry("HEAD", "gone.txt").unwrap().unwrap().oid,
+                fixture.doomed
+            );
+        }
+
+        #[test]
+        fn tree_entry_fails_for_a_revision_git_cannot_read_as_a_tree() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            for revision in ["refs/heads/absent", "absent", ABSENT_OID, &fixture.file] {
+                for path in ["a.txt", "absent"] {
+                    assert_ne!(
+                        repo.run_unchecked(["ls-tree", revision, "--", path])
+                            .unwrap()
+                            .code,
+                        0
+                    );
+                    assert!(repo.tree_entry(revision, path).is_err(), "{revision}");
+                    assert!(repo.file_bytes_at(revision, path).is_err(), "{revision}");
+                    assert!(repo.file_text_at(revision, path).is_err(), "{revision}");
+                }
+            }
+        }
+
+        #[test]
+        fn has_commit_agrees_with_cat_file() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            for oid in [&fixture.first, &fixture.second] {
+                assert_eq!(
+                    repo.run_unchecked(["cat-file", "-e", &format!("{oid}^{{commit}}")])
+                        .unwrap()
+                        .code,
+                    0
+                );
+                assert!(repo.has_commit(oid).unwrap());
+            }
+            for oid in [ABSENT_OID, &fixture.doomed] {
+                assert_eq!(repo.run_unchecked(["cat-file", "-e", oid]).unwrap().code, 1);
+                assert!(!repo.has_commit(oid).unwrap());
+            }
+            for (oid, kind) in [
+                (&fixture.file, "blob"),
+                (&fixture.tree, "tree"),
+                (&fixture.tag, "tag"),
+            ] {
+                assert_eq!(text(repo, &["cat-file", "-t", oid]), kind);
+                assert_eq!(
+                    repo.has_commit(oid).unwrap_err().to_string(),
+                    format!("Git object {oid} is a {kind}, not a commit")
+                );
+            }
+            for garbage in ["", "HEAD", "v1", "1234", "refs/heads/main"] {
+                assert!(repo.has_commit(garbage).is_err(), "{garbage:?}");
+            }
+        }
+
+        #[test]
+        fn file_content_agrees_with_git_show() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            for revision in [&fixture.first, &fixture.second, "v1", "HEAD"] {
+                for (path, _, content) in FILES {
+                    let object = format!("{revision}:{path}");
+                    let shown = repo.run_bytes(["show", &object], None).unwrap().stdout;
+                    assert_eq!(&shown, content, "{object}");
+                    assert_eq!(
+                        repo.file_bytes_at(revision, path).unwrap().unwrap(),
+                        shown,
+                        "{object}"
+                    );
+                    assert_eq!(
+                        repo.file_text_at(revision, path).unwrap().unwrap(),
+                        repo.run(["show", &object]).unwrap().stdout,
+                        "{object}"
+                    );
+                }
+                for path in ["absent", "d/absent", "a.txt/x"] {
+                    let object = format!("{revision}:{path}");
+                    assert!(!repo.run_unchecked(["show", &object]).unwrap().success());
+                    assert_eq!(repo.file_bytes_at(revision, path).unwrap(), None);
+                    assert_eq!(repo.file_text_at(revision, path).unwrap(), None);
+                }
+            }
+            assert_eq!(
+                repo.file_text_at("HEAD", "invalid.bin").unwrap().unwrap(),
+                "caf\u{fffd} \u{fffd}\u{fffd}\n"
+            );
+        }
+
+        /// `git show` prints a listing for a directory and fails for a
+        /// gitlink; neither is the content of a file.
+        #[test]
+        fn file_content_refuses_a_directory_and_a_gitlink() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            for path in ["d", "sub"] {
+                assert_eq!(
+                    repo.file_bytes_at("HEAD", path).unwrap_err().to_string(),
+                    format!("HEAD:{path} is not a file")
+                );
+                assert!(repo.file_text_at("HEAD", path).is_err());
+            }
+        }
+
+        #[test]
+        fn file_content_fails_when_the_blob_is_not_in_the_object_store() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            assert!(
+                !repo
+                    .run_unchecked(["show", "HEAD:gone.txt"])
+                    .unwrap()
+                    .success()
+            );
+            assert!(repo.file_bytes_at("HEAD", "gone.txt").is_err());
+            assert!(repo.file_text_at("HEAD", "gone.txt").is_err());
+        }
+
+        #[test]
+        fn blob_text_agrees_with_cat_file() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            for (path, _, _) in FILES {
+                let oid = repo.tree_entry("HEAD", path).unwrap().unwrap().oid;
+                assert_eq!(
+                    repo.blob_text(&oid).unwrap(),
+                    repo.run(["cat-file", "blob", &oid]).unwrap().stdout,
+                    "{path}"
+                );
+            }
+            for oid in [ABSENT_OID, &fixture.doomed, &fixture.tree, &fixture.first] {
+                assert!(
+                    !repo
+                        .run_unchecked(["cat-file", "blob", oid])
+                        .unwrap()
+                        .success()
+                );
+                assert!(repo.blob_text(oid).is_err(), "{oid}");
+            }
+            assert!(repo.blob_text("HEAD").is_err());
+        }
+    }
+
     mod checkouts {
         use super::*;
 

@@ -909,7 +909,7 @@ fn check_storage_import_projection(repo: &GitRepo, index: &Path, base_oid: &str)
     }
     let public_route = staged_config(repo, index)?
         .filter(IndexEntry::is_regular_file)
-        .map(|entry| blob_text(repo, &entry.oid))
+        .map(|entry| repo.blob_text(&entry.oid))
         .transpose()?
         .is_some_and(|raw| {
             Config::parse(&raw, &repo.root.join(CONFIG_NAME))
@@ -920,7 +920,7 @@ fn check_storage_import_projection(repo: &GitRepo, index: &Path, base_oid: &str)
         .into_iter()
         .find(IndexEntry::is_regular_file);
     if legacy
-        .map(|entry| blob_text(repo, &entry.oid))
+        .map(|entry| repo.blob_text(&entry.oid))
         .transpose()?
         .is_some_and(|raw| {
             crate::native_s3::is_legacy_cas_configuration_with_public_route(&raw, public_route)
@@ -1469,9 +1469,7 @@ impl TaskProjection {
                 let Some(oid) = attributes.split_whitespace().nth(1) else {
                     continue;
                 };
-                let content = repo
-                    .run_with_index(index, ["cat-file", "blob", oid], None, true)?
-                    .stdout;
+                let content = repo.blob_text(oid)?;
                 if is_scaffold_readme(&content) {
                     continue;
                 }
@@ -2484,11 +2482,11 @@ fn reconcile_from_fork_point(
     needs: &ManifestNeeds,
 ) -> Result<Option<RepositoryRequirement>> {
     let previous = match staged {
-        Some(entry) => declared_minimum_cli_version(&blob_text(repo, &entry.oid)?),
+        Some(entry) => declared_minimum_cli_version(&repo.blob_text(&entry.oid)?),
         None => None,
     };
     let fork = match fork_config {
-        Some(entry) => Some((entry, blob_text(repo, &entry.oid)?)),
+        Some(entry) => Some((entry, repo.blob_text(&entry.oid)?)),
         None => None,
     };
     let fork_declared = fork
@@ -2579,7 +2577,7 @@ fn raise_staged_requirement(
             "{CONFIG_NAME} must be a regular file in the publication"
         )));
     }
-    let raw = blob_text(repo, &entry.oid)?;
+    let raw = repo.blob_text(&entry.oid)?;
     let declared = declared_minimum_cli_version(&raw);
     let target = [
         required.as_ref().map(|(version, _)| version),
@@ -3184,21 +3182,17 @@ fn managed_since_fork_point(
     if staged.oid == fork.oid {
         return Ok(true);
     }
-    let staged_raw = blob_text(repo, &staged.oid)?;
+    let staged_raw = repo.blob_text(&staged.oid)?;
     let Some(declared) = declared_minimum_cli_version(&staged_raw) else {
         return Ok(false);
     };
-    let fork_raw = blob_text(repo, &fork.oid)?;
+    let fork_raw = repo.blob_text(&fork.oid)?;
     // workspace-mgr only ever renders a declaration higher than the fork
     // point's, so a canonical copy at or below it is the user's own change.
     if declared_minimum_cli_version(&fork_raw).is_some_and(|forked| declared <= forked) {
         return Ok(false);
     }
     Ok(render_declaring(&fork_raw, &declared).is_ok_and(|rendered| rendered == staged_raw))
-}
-
-fn blob_text(repo: &GitRepo, oid: &str) -> Result<String> {
-    Ok(repo.run(["cat-file", "blob", oid])?.stdout)
 }
 
 fn stage_config_content(repo: &GitRepo, index: &Path, mode: &str, content: &str) -> Result<()> {
@@ -3600,7 +3594,7 @@ mod tests {
         fn staged_config(&self) -> Option<String> {
             staged_config(&self.repo, &self.index)
                 .unwrap()
-                .map(|entry| blob_text(&self.repo, &entry.oid).unwrap())
+                .map(|entry| self.repo.blob_text(&entry.oid).unwrap())
         }
 
         fn staged_config_oid(&self) -> Option<String> {

@@ -184,14 +184,10 @@ fn coordinate_with_authority(
     } else {
         let base = repo.fetch_branch(&config.git.remote, &config.git.branch)?;
         let path = format!("{}/{RECEIPT_NAME}", text(receipt, "destination")?);
-        let actual = repo.run_unchecked(["show", &format!("{base}:{path}")])?;
-        let shown = if actual.success() {
-            Ok(actual.stdout)
-        } else {
-            Err(format!(
-                "git show {base}:{path} failed: {}",
-                actual.stderr.trim()
-            ))
+        let shown = match repo.file_text_at(&base, &path) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => Err(crate::purge_run::show_absent(&base, &path)),
+            Err(error) => Err(crate::purge_run::show_failed(&base, &path, &error)),
         };
         if let Some(reason) = unpublished(shown, receipt) {
             return Err(requires_publication(&reason));

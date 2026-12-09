@@ -240,14 +240,13 @@ fn unsupported_cli_error(installed: &Version, required: &Version, location: &str
     ))
 }
 
-/// The configuration file committed at `revision`, if it is a readable blob.
+/// The configuration file committed at `revision`, if it is a blob. A
+/// revision Git cannot read is an error, not a missing configuration.
 pub(crate) fn config_at(repo: &GitRepo, revision: &str) -> Result<Option<String>> {
-    let object = format!("{revision}:{CONFIG_NAME}");
-    let kind = repo.run_unchecked(["cat-file", "-t", &object])?;
-    if !kind.success() || kind.stdout.trim() != "blob" {
-        return Ok(None);
+    match repo.tree_entry(revision, CONFIG_NAME)? {
+        Some(entry) if entry.kind == "blob" => repo.blob_text(&entry.oid).map(Some),
+        _ => Ok(None),
     }
-    Ok(Some(repo.run(["cat-file", "blob", &object])?.stdout))
 }
 
 /// The `minimum_cli_version` committed at `revision`, read leniently.
@@ -578,6 +577,23 @@ mod tests {
             require_supported_cli_at_by(&repo, "HEAD~1", "origin/main", &installed).unwrap(),
             None
         );
+        assert_eq!(config_at(&repo, "HEAD~1").unwrap(), None);
+        assert_eq!(config_at(&repo, "HEAD").unwrap(), Some(declaring("99.0.0")));
+    }
+
+    #[test]
+    fn unreadable_revision_does_not_skip_the_committed_requirement() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = GitRepo::at(temp.path().to_path_buf());
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        let installed = version("0.4.0");
+        for revision in ["1".repeat(40), "refs/heads/absent".to_owned()] {
+            assert!(config_at(&repo, &revision).is_err());
+            assert!(minimum_cli_version_at(&repo, &revision).is_err());
+            assert!(
+                require_supported_cli_at_by(&repo, &revision, "origin/main", &installed).is_err()
+            );
+        }
     }
 
     #[cfg(feature = "test-storage")]

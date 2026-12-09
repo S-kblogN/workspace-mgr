@@ -612,28 +612,15 @@ fn tree_changed_paths(repo: &GitRepo, old: &str, new: &str) -> Result<Vec<String
 }
 
 fn file_at(repo: &GitRepo, oid: &str, path: &str) -> Result<Option<String>> {
-    let tree = repo.run(["ls-tree", "-z", oid, "--", path])?;
-    let mut exact = tree
-        .stdout
-        .split('\0')
-        .filter(|entry| !entry.is_empty())
-        .filter_map(|entry| entry.split_once('\t'));
-    let Some((metadata, actual_path)) = exact.find(|(_, actual_path)| *actual_path == path) else {
+    let Some(entry) = repo.tree_entry(oid, path)? else {
         return Ok(None);
     };
-    if exact.any(|(_, duplicate)| duplicate == path) {
-        return Err(Error::message(format!(
-            "repository tree repeats path {path:?} at {oid}"
-        )));
-    }
-    if metadata.split_whitespace().nth(1) != Some("blob") {
+    if entry.kind != "blob" {
         return Err(Error::message(format!(
             "expected a file at {path:?} in {oid}"
         )));
     }
-    Ok(Some(
-        repo.run(["show", &format!("{oid}:{actual_path}")])?.stdout,
-    ))
+    repo.blob_text(&entry.oid).map(Some)
 }
 
 fn existing_at(repo: &GitRepo, oid: &str, paths: &[String]) -> Result<Vec<String>> {

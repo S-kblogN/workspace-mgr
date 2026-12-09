@@ -34,6 +34,20 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 - A failed worktree listing after a temporary preparation worktree is removed
   is reported as a cleanup failure instead of being read as "not registered".
   A worktree path that is not UTF-8 is an error wherever worktrees are listed.
+- A shared-branch revision that Git cannot read is an error instead of being
+  read as "the path is not there". `archive` (destination check),
+  `archive cancel` (published receipt check), `task discard` and `task rename`
+  (published task path checks) stop instead of proceeding, the
+  `minimum_cli_version` gate of a fetched revision is no longer skipped, and
+  the archive completion and pending-rename checks no longer treat the receipt
+  as unpublished. A path whose tree entry exists but whose object is missing
+  now counts as present in these checks.
+- A Git failure while checking that a commit is held locally is reported as
+  that failure, instead of starting a fetch that ends in "changed while it was
+  being inspected". An object of another kind under the expected commit ID is
+  an error.
+- A directory at the path of an archive receipt or task manifest on the shared
+  branch is an error, instead of being read as an unpublished or invalid file.
 
 ## [0.8.14] - 2026-12-08
 
