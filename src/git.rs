@@ -501,7 +501,6 @@ impl GitRepo {
 
     /// [`Self::decide`] for a query that reads the repository, which the
     /// library opens for this call alone.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn route<T>(
         &self,
         helper: Helper,
@@ -905,6 +904,21 @@ impl GitRepo {
         if !is_oid(oid) {
             return Err(Error::message(format!("invalid Git object ID {oid:?}")));
         }
+        self.route(
+            Helper::UnreplacedObject,
+            library::Purpose::Unreplaced,
+            |repo| {
+                let (kind, body) = repo.object(oid)?;
+                Ok((kind.to_owned(), body))
+            },
+            || self.unreplaced_object_git(oid),
+        )
+    }
+
+    fn unreplaced_object_git(&self, oid: &str) -> Result<(String, Vec<u8>)> {
+        if !is_oid(oid) {
+            return Err(Error::message(format!("invalid Git object ID {oid:?}")));
+        }
         // One batch record answers kind and body together; the body equals
         // what `cat-file <kind> <oid>` prints.
         let output = self
@@ -1063,6 +1077,31 @@ impl GitRepo {
                 return Err(Error::message(format!("invalid Git object ID {oid:?}")));
             }
         }
+        // The library knows the kind of an object it has read. That an
+        // object is missing is for `git` to say, for all of them at once.
+        self.route(
+            Helper::ObjectTypes,
+            library::Purpose::Replaced,
+            |repo| {
+                unique
+                    .iter()
+                    .map(|oid| Ok(((*oid).clone(), Some(repo.object_kind(oid)?.to_owned()))))
+                    .collect()
+            },
+            || self.object_types_git(oids),
+        )
+    }
+
+    fn object_types_git(&self, oids: &[String]) -> Result<BTreeMap<String, Option<String>>> {
+        let unique = oids.iter().collect::<BTreeSet<_>>();
+        if unique.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        for oid in &unique {
+            if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(Error::message(format!("invalid Git object ID {oid:?}")));
+            }
+        }
         let input = unique
             .iter()
             .map(|oid| format!("{oid}\n"))
@@ -1124,11 +1163,33 @@ impl GitRepo {
                 )));
             }
         }
+        // The library delivers blobs until one it cannot vouch for; `git`
+        // then reads that one and the rest, so that a missing object or one
+        // of another kind is reported in its words and no blob comes twice.
+        let mut visited = 0;
+        let answered = self.route(
+            Helper::Blobs,
+            library::Purpose::Replaced,
+            |repo| repo.visit_blobs(&oids, &mut visited, &mut visit).map(Some),
+            || Ok(None),
+        )?;
+        match answered {
+            Some(result) => result,
+            None => self.visit_blobs_git(&oids[visited..], visit),
+        }
+    }
+
+    /// `oids` are unique, valid and not empty.
+    fn visit_blobs_git(
+        &self,
+        oids: &[&String],
+        mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let input = oids
             .iter()
             .map(|oid| format!("{oid}\n"))
             .collect::<String>();
-        let mut decoder = BlobBatchDecoder::new(&oids);
+        let mut decoder = BlobBatchDecoder::new(oids);
         self.stream(["cat-file", "--batch"], Some(input.as_bytes()), |chunk| {
             decoder.feed(chunk, &mut visit)
         })?;

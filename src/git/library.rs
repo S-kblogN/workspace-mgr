@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -43,6 +44,8 @@ pub(super) enum Purpose {
 pub(super) struct Repo {
     inner: gix::Repository,
     root: PathBuf,
+    /// Why a pack did not pass [`packs_are_sound`], once that was asked.
+    packs_unsound: OnceCell<Option<&'static str>>,
 }
 
 /// Variables that cannot change what a read answers. Any other `GIT_` name,
@@ -152,6 +155,7 @@ impl Repo {
         Ok(Self {
             inner,
             root: root.to_path_buf(),
+            packs_unsound: OnceCell::new(),
         })
     }
 
@@ -162,6 +166,205 @@ impl Repo {
             _ => doubt("object format"),
         }
     }
+}
+
+const MISSING: &str = "the library does not find the object";
+const UNSOUND_PACK: &str = "a pack does not match its index";
+
+fn kind_name(kind: gix::objs::Kind) -> &'static str {
+    match kind {
+        gix::objs::Kind::Blob => "blob",
+        gix::objs::Kind::Tree => "tree",
+        gix::objs::Kind::Commit => "commit",
+        gix::objs::Kind::Tag => "tag",
+    }
+}
+
+impl Repo {
+    /// The library panics when it is asked for an id of the other length;
+    /// `git` reports such an object as missing.
+    fn id(&self, hex: &str) -> Answer<gix::ObjectId> {
+        let id = gix::ObjectId::from_hex(hex.as_bytes())?;
+        if id.kind() != self.inner.object_hash() {
+            return doubt("object id of the other format");
+        }
+        Ok(id)
+    }
+
+    pub(super) fn object_kind(&self, hex: &str) -> Answer<&'static str> {
+        let id = self.id(hex)?;
+        match self.inner.try_find_header(id)? {
+            Some(header) => {
+                self.vouch(&id, header.kind(), header.size(), None)?;
+                Ok(kind_name(header.kind()))
+            }
+            None => doubt(MISSING),
+        }
+    }
+
+    /// The kind and the body of an object.
+    pub(super) fn object(&self, hex: &str) -> Answer<(&'static str, Vec<u8>)> {
+        let id = self.id(hex)?;
+        match self.inner.try_find_object(id)? {
+            Some(object) => {
+                self.vouch_content(&id, object.kind, &object.data)?;
+                Ok((kind_name(object.kind), object.detach().data))
+            }
+            None => doubt(MISSING),
+        }
+    }
+
+    /// Hands each blob to `visit` in order, under its id in lower case, and
+    /// returns the first error of `visit`. `visited` counts the blobs handed
+    /// over, also when a doubt ends the call early.
+    pub(super) fn visit_blobs(
+        &self,
+        ids: &[&String],
+        visited: &mut usize,
+        visit: &mut impl FnMut(&str, &[u8]) -> crate::error::Result<()>,
+    ) -> Answer<crate::error::Result<()>> {
+        for hex in ids {
+            let id = self.id(hex)?;
+            let Some(object) = self.inner.try_find_object(id)? else {
+                return doubt(MISSING);
+            };
+            if object.kind != gix::objs::Kind::Blob {
+                return doubt("the object is not a blob");
+            }
+            self.vouch_content(&id, object.kind, &object.data)?;
+            let outcome = visit(&id.to_hex().to_string(), &object.data);
+            *visited += 1;
+            if outcome.is_err() {
+                return Ok(outcome);
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn vouch_content(&self, id: &gix::oid, kind: gix::objs::Kind, data: &[u8]) -> Answer<()> {
+        self.vouch(id, kind, data.len() as u64, Some(data))
+    }
+
+    /// Whether `git` would say of this object what the library has read.
+    /// The library is less strict than `git` with a damaged store: it reads
+    /// a pack that `git` refuses, and from a loose object it takes as many
+    /// bytes as the header announces without looking at the checksum that
+    /// ends the stream or at what follows. So every pack has to pass the
+    /// checks `git` makes when it opens one, a loose file of the object has
+    /// to be one whole stream that hashes to the id, and content the library
+    /// hands out has to hash to the id wherever it came from.
+    fn vouch(
+        &self,
+        id: &gix::oid,
+        kind: gix::objs::Kind,
+        size: u64,
+        data: Option<&[u8]>,
+    ) -> Answer<()> {
+        let store = self.inner.objects.store_ref();
+        let mut directories = vec![store.path().to_path_buf()];
+        directories.extend(store.alternate_db_paths()?);
+        let unsound = self.packs_unsound.get_or_init(|| {
+            directories
+                .iter()
+                .find_map(|directory| packs_are_sound(&directory.join("pack"), id.kind()).err())
+                .map(|doubt| doubt.0)
+        });
+        if let Some(reason) = unsound {
+            return doubt(reason);
+        }
+        let hex = id.to_hex().to_string();
+        let header = format!("{} {size}\0", kind_name(kind));
+        let Some(length) = usize::try_from(size)
+            .ok()
+            .and_then(|size| size.checked_add(header.len()))
+        else {
+            return doubt("object size");
+        };
+        let mut hashed = false;
+        for directory in directories {
+            let file = match std::fs::read(directory.join(&hex[..2]).join(&hex[2..])) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return doubt("a loose object cannot be read"),
+            };
+            // One byte more than the object needs shows a longer stream.
+            let mut inflated = vec![0; length + 1];
+            let (status, consumed, written) =
+                gix::zlib::Inflate::default().once(&file, &mut inflated)?;
+            inflated.truncate(written);
+            let mut hasher = gix::hash::hasher(id.kind());
+            hasher.update(&inflated);
+            if status != gix::zlib::Status::StreamEnd
+                || consumed != file.len()
+                || written != length
+                || !inflated.starts_with(header.as_bytes())
+                || data.is_some_and(|data| data != &inflated[header.len()..])
+                || hasher.try_finalize()? != id
+            {
+                return doubt("a damaged loose object");
+            }
+            hashed = true;
+        }
+        if let Some(data) = data
+            && !hashed
+            && gix::objs::compute_hash(id.kind(), kind, data)? != id
+        {
+            return doubt("the content does not hash to the id");
+        }
+        Ok(())
+    }
+}
+
+/// The checks `git` makes before it uses a pack: the pack and its index
+/// name the same number of objects, and the index was written for this
+/// pack. A multi-pack index is left to `git` altogether.
+fn packs_are_sound(directory: &Path, hash: gix::hash::Kind) -> Answer<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let hash = hash.len_in_bytes() as u64;
+    let read = |file: &mut std::fs::File, at: SeekFrom, length: u64| -> Answer<Vec<u8>> {
+        file.seek(at)?;
+        let mut bytes = vec![0; length as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("multi-pack-index") {
+            return doubt("multi-pack index");
+        }
+        if !name.ends_with(".idx") {
+            continue;
+        }
+        let parts = || -> Answer<[Vec<u8>; 5]> {
+            let mut index = std::fs::File::open(&path)?;
+            let mut pack = std::fs::File::open(path.with_extension("pack"))?;
+            Ok([
+                read(&mut index, SeekFrom::Start(0), 8)?,
+                read(&mut index, SeekFrom::Start(8 + 255 * 4), 4)?,
+                read(&mut index, SeekFrom::End(-2 * hash as i64), hash)?,
+                read(&mut pack, SeekFrom::Start(0), 12)?,
+                read(&mut pack, SeekFrom::End(-(hash as i64)), hash)?,
+            ])
+        };
+        let Ok([index_start, index_count, index_pack, pack_start, pack_end]) = parts() else {
+            return doubt(UNSOUND_PACK);
+        };
+        if index_start != b"\xfftOc\0\0\0\x02"
+            || !matches!(&pack_start[..8], b"PACK\0\0\0\x02" | b"PACK\0\0\0\x03")
+            || pack_start[8..] != index_count[..]
+            || pack_end != index_pack
+        {
+            return doubt(UNSOUND_PACK);
+        }
+    }
+    Ok(())
 }
 
 fn is_root(workdir: Option<&Path>, root: &Path) -> bool {

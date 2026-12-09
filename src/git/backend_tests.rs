@@ -13,6 +13,8 @@ use super::tests::{rerun_apart_with, rerun_with, untraced};
 use super::{BACKEND_VARIABLE, Choice, GitRepo, Helper, Route, routes, with_backend};
 use crate::error::Result;
 
+mod objects;
+
 pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];
 
 /// Who has to answer when the library is asked first.
