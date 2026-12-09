@@ -1167,6 +1167,40 @@ mod tests {
     }
 
     #[test]
+    fn a_checksum_written_plain_with_an_overflowing_exponent_stays_text() {
+        // Releases up to 0.8.15 wrote such a string without quotes.
+        const EXPONENT: &str = "1234567890123456e789012345678901";
+        let raw = format!(
+            "outs:\n- md5: {EXPONENT}\n  size: 1\n  hash: md5\n  path: a.bin\n  note: 1e400\n  remote: research-data\n  cloud:\n    research-data:\n      etag: {EXPONENT}\n      version_id: 12345678e12345678901234567890123\n"
+        );
+        let written = normalize_remote_binding(&raw, "pointer.dvc", Some("research-data")).unwrap();
+        assert_eq!(
+            written,
+            format!(
+                "outs:\n- md5: \"{EXPONENT}\"\n  size: 1\n  hash: md5\n  path: a.bin\n  note: \"1e400\"\n  remote: workspace-mgr\n  cloud:\n    workspace-mgr:\n      etag: \"{EXPONENT}\"\n      version_id: \"12345678e12345678901234567890123\"\n"
+            )
+        );
+        for pointer in [raw.replace("research-data", "workspace-mgr"), written] {
+            assert_eq!(
+                parse_document(&pointer, "pointer.dvc").unwrap(),
+                PointerDocument {
+                    outs: vec![output(
+                        "a.bin",
+                        EXPONENT,
+                        Some(1),
+                        Some(("12345678e12345678901234567890123", EXPONENT))
+                    )]
+                }
+            );
+            let known: String = pointer
+                .split_inclusive('\n')
+                .filter(|line| !line.contains("note:"))
+                .collect();
+            import_manifest(&known, "pointer.dvc").unwrap();
+        }
+    }
+
+    #[test]
     fn normalized_text_cache_resolves_algorithm_specific_file_and_directory_objects() {
         let fixture = tempfile::tempdir().unwrap();
         let digest = "0cc175b9c0f1b6a831c399e269772661";

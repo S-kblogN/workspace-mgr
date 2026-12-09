@@ -16,7 +16,42 @@ pub(crate) type Error = serde_saphyr::Error;
 /// leading zero or an underscore is a string, a string field takes any scalar
 /// as its text, and `<<` is an ordinary key.
 pub(crate) fn from_str<T: DeserializeOwned>(raw: &str) -> Result<T, Error> {
-    let options = serde_saphyr::options! {
+    let mut raw = std::borrow::Cow::Borrowed(raw);
+    // Each pass quotes one such number; a document made of them is refused.
+    for _ in 0..64 {
+        match serde_saphyr::from_str_with_options(&raw, read_options()) {
+            Err(Error::NonFiniteFloat { value, location }) => {
+                // Earlier releases wrote a string such as the checksum
+                // `1234567890123456e789012345678901` without quotes and read
+                // it back as a string. Quote it in the text and read again.
+                let Some(range) = overflowing_number(&raw, &value, &location) else {
+                    return Err(Error::NonFiniteFloat { value, location });
+                };
+                raw.to_mut().replace_range(range, &format!("'{value}'"));
+            }
+            result => return result,
+        }
+    }
+    serde_saphyr::from_str_with_options(&raw, read_options())
+}
+
+/// Where in `raw` the plain scalar `value` stands, when it is a number too
+/// large for a float rather than `.inf` or `.nan`.
+fn overflowing_number(
+    raw: &str,
+    value: &str,
+    location: &serde_saphyr::Location,
+) -> Option<std::ops::Range<usize>> {
+    let start = usize::try_from(location.span().byte_offset()?).ok()?;
+    let range = start..start.checked_add(value.len())?;
+    let digits = value.trim_start_matches(['+', '-']);
+    (digits.starts_with(|first: char| first.is_ascii_digit())
+        && raw.get(range.clone()) == Some(value))
+    .then_some(range)
+}
+
+fn read_options() -> serde_saphyr::Options {
+    serde_saphyr::options! {
         // A directory pointer lists every file, so the size limits meant for
         // small configuration files do not apply. The input is already in
         // memory; nesting depth and alias expansion stay limited.
@@ -32,12 +67,13 @@ pub(crate) fn from_str<T: DeserializeOwned>(raw: &str) -> Result<T, Error> {
         null_as_string: true,
         ignore_binary_tag_for_string: true,
         merge_keys: serde_saphyr::options::MergeKeyPolicy::AsOrdinary,
-        non_finite_float_policy: serde_saphyr::options::NonFiniteFloatPolicy::PassThrough,
+        // `.inf` and `.nan` are refused where any value is accepted: no
+        // pointer has them, and a checksum must never be rewritten as one.
+        non_finite_float_policy: serde_saphyr::options::NonFiniteFloatPolicy::Reject,
         reject_tagged_field_names: false,
         // One-line messages: they are embedded in this program's own errors.
         with_snippet: false,
-    };
-    serde_saphyr::from_str_with_options(raw, options)
+    }
 }
 
 /// Writes one YAML document for a file. A string that a YAML 1.1 or 1.2
@@ -332,7 +368,12 @@ mod tests {
             ("1.5", Float(1.5)),
             ("1e3", Float(1000.0)),
             (".5", Float(0.5)),
-            (".inf", Float(f64::INFINITY)),
+            ("1e400", text("1e400")),
+            ("-1.5e999", text("-1.5e999")),
+            (
+                "1234567890123456e789012345678901",
+                text("1234567890123456e789012345678901"),
+            ),
             ("1.2.3", text("1.2.3")),
             ("12:30:45", text("12:30:45")),
             ("2026-12-08", text("2026-12-08")),
@@ -369,7 +410,23 @@ mod tests {
             assert_eq!(read(&format!("k: {scalar}\n"))["k"], expected, "{scalar:?}");
             assert_eq!(read(&format!("- {scalar}\n"))[0], expected, "{scalar:?}");
         }
-        assert!(matches!(read("k: .nan\n")["k"], Float(value) if value.is_nan()));
+        assert_eq!(
+            read("[1e400, &a 2e400, *a, '3e400', 1e5]  # 4e400\n"),
+            Sequence(vec![
+                text("1e400"),
+                text("2e400"),
+                text("2e400"),
+                text("3e400"),
+                Float(1e5)
+            ])
+        );
+        // Infinity and not-a-number are refused rather than kept.
+        for scalar in [".inf", "-.inf", "+.Inf", ".nan", ".NaN", "!!float 1e400"] {
+            assert!(
+                from_str::<Value>(&format!("k: {scalar}\n")).is_err(),
+                "{scalar:?}"
+            );
+        }
         // An integer beyond 64 bits has no exact value here, and an MD5 of 32
         // digits must not be rewritten as a rounded number.
         assert!(from_str::<Value>("md5: 12345678901234567890123456789012\n").is_err());
@@ -638,6 +695,8 @@ mod tests {
             "k: &a [*a]\n".to_owned(),
             "a: 1\n---\nb: 2\n".to_owned(),
             "k: @at\n".to_owned(),
+            "k: .inf\n".to_owned(),
+            "- 1e400\n".repeat(100),
             "\0".to_owned(),
             "[".repeat(100_000),
             "{a: ".repeat(100_000),

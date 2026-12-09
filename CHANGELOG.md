@@ -23,20 +23,26 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   line with escapes. Values, unknown keys and the order of keys are kept, and
   human-readable reports keep their structure.
 - Legacy pointers as DVC and earlier releases write them are read to the same
-  values. Some forms that neither writes are now read differently:
-  - Refused: a value whose explicit tag contradicts it (`!!int yes`), a
-    repeated key that the reader does not use, a byte order mark inside the
-    document, a comment that follows a quoted value without a space (`'a'#b`),
-    collections nested more than 64 deep, and a document in which one anchor
-    is referenced hundreds of times.
+  values, with one exception: a path or other string with the line separator
+  U+2028 or U+2029 that a release up to 0.8.15 rewrote is read with two extra
+  spaces after that character, because these are now ordinary characters
+  instead of line breaks. A checksum, ETag or version ID that an earlier
+  release wrote without quotes and that looks like a number too large for a
+  float (`1234567890123456e789012345678901`) is still read as text.
+- Some forms that neither DVC nor an earlier release writes are now read
+  differently:
+  - Refused: `.inf` and `.nan` without quotes where any value is accepted, a
+    value whose explicit tag contradicts it (`!!int yes`), a repeated key that
+    the reader does not use, a byte order mark inside the document, a comment
+    that follows a quoted value without a space (`'a'#b`), collections nested
+    more than 64 deep, and a document in which one anchor is referenced
+    hundreds of times.
   - Accepted: a tab before a value, an empty key (`: value`), an unknown
     directive.
   - Read differently in fields this program does not use but keeps when it
     rewrites a pointer: an application tag (`!custom value`) is dropped, a
     block of lines that ends the file without a line break gains the final
-    line break, U+0085 and U+2028 are ordinary characters instead of line
-    breaks, and a number too large for a float (`1e400`) is infinity instead
-    of a string.
+    line break, and U+0085 is an ordinary character instead of a line break.
 
 ## [0.8.15] - 2026-12-08
 
