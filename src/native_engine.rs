@@ -355,13 +355,13 @@ pub(crate) fn historical_cas_pointers(repo: &GitRepo, pointers: &[String]) -> Re
         }
         reject_symlink_traversal(&repo.root, pointer, "legacy CAS metadata")?;
         let raw = fs::read_to_string(repo.root.join(pointer)).at(repo.root.join(pointer))?;
-        let yaml: serde_yaml::Value =
-            serde_yaml::from_str(&raw).map_err(|error| Error::message(error.to_string()))?;
+        let yaml: crate::yaml::Value =
+            crate::yaml::from_str(&raw).map_err(|error| Error::message(error.to_string()))?;
         let has_bindings = yaml["outs"].as_sequence().into_iter().flatten().any(|out| {
             out.get("cloud").is_some()
                 || out
                     .get("files")
-                    .and_then(serde_yaml::Value::as_sequence)
+                    .and_then(crate::yaml::Value::as_sequence)
                     .is_some_and(|files| files.iter().any(|file| file.get("cloud").is_some()))
         });
         if !has_bindings {

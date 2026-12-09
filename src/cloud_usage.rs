@@ -1293,7 +1293,7 @@ fn control_file_charge(
 /// using its remote name as authority to read, write or retire an S3 object.
 /// Operational readers resolve the selected remote from repository controls.
 fn parse_accounting_document(raw: &str, origin: &str) -> Result<storage_metadata::PointerDocument> {
-    let value: serde_yaml::Value = serde_yaml::from_str(raw).map_err(|error| {
+    let value: crate::yaml::Value = crate::yaml::from_str(raw).map_err(|error| {
         Error::message(format!(
             "invalid storage accounting metadata {origin}: {error}"
         ))
@@ -1311,7 +1311,7 @@ fn parse_accounting_document(raw: &str, origin: &str) -> Result<storage_metadata
                         .ok_or_else(|| {
                             Error::message("invalid cloud binding in storage accounting metadata")
                         })?;
-                    for name in bindings.keys() {
+                    for (name, _) in bindings {
                         let name =
                             name.as_str()
                                 .filter(|name| !name.is_empty())
