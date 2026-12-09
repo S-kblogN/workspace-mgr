@@ -164,9 +164,23 @@ fn command(program: &str) -> Command {
     let mut command = Command::new(program);
     if program == "git" {
         pin_git_locale(&mut command, std::env::var_os("LC_ALL"));
+        // Every pathspec this program passes says how it is to be read; a
+        // mode inherited from the caller (Git exports these to the hooks and
+        // aliases of `git --literal-pathspecs`) would make `:(literal)path`
+        // match nothing or be refused.
+        for mode in GIT_PATHSPEC_MODES {
+            command.env_remove(mode);
+        }
     }
     command
 }
+
+const GIT_PATHSPEC_MODES: [&str; 4] = [
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
 
 /// Makes Git print its messages in English whatever the user's language is:
 /// `Error::is_local_ref_lock` recognizes a locked ref by Git's wording. The
@@ -638,6 +652,9 @@ mod tests {
         assert_eq!(git.get("LC_MESSAGES"), Some(&Some("C".to_owned())));
         assert_eq!(git.get("LC_ALL"), Some(&None));
         assert_eq!(git.get("LANGUAGE"), Some(&None));
+        for mode in GIT_PATHSPEC_MODES {
+            assert_eq!(git.get(mode), Some(&None), "{mode}");
+        }
         for program in ["sh", "gh", "kill"] {
             assert!(environment(&command(program)).is_empty(), "{program}");
         }

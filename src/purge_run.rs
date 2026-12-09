@@ -535,15 +535,22 @@ pub(crate) mod tests {
 
     fn fixture() -> (tempfile::TempDir, GitRepo, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        let repo = GitRepo::at(temp.path().join("repo"));
+        let root = temp.path().join("repo");
         let remote = temp.path().join("remote.git");
-        fs::create_dir(&repo.root).unwrap();
-        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        fs::create_dir(&root).unwrap();
+        // One test locks a ref by writing its lock file.
+        let repo = GitRepo::init_with_ref_files(&root);
         repo.run(["config", "user.name", "Fixture"]).unwrap();
         repo.run(["config", "user.email", "fixture@example.invalid"])
             .unwrap();
-        repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
-            .unwrap();
+        repo.run([
+            "init",
+            "-q",
+            "--bare",
+            "--object-format=sha1",
+            remote.to_str().unwrap(),
+        ])
+        .unwrap();
         repo.run(["remote", "add", "origin", remote.to_str().unwrap()])
             .unwrap();
         fs::write(
@@ -955,8 +962,14 @@ pub(crate) mod tests {
         run.fresh_refs(&repo).unwrap();
         let asked = round_trips(&log);
         let foreign = temp.path().join("foreign.git");
-        repo.run(["init", "-q", "--bare", foreign.to_str().unwrap()])
-            .unwrap();
+        repo.run([
+            "init",
+            "-q",
+            "--bare",
+            "--object-format=sha1",
+            foreign.to_str().unwrap(),
+        ])
+        .unwrap();
         repo.run([
             "remote",
             "set-url",

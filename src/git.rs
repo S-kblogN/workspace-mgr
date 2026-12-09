@@ -550,8 +550,8 @@ impl GitRepo {
 
     /// Lists every entry below a revision's tree, or below the given literal
     /// path prefixes, in Git's order. A prefix matches whole path components,
-    /// and a file path lists that file. `size` is filled only for blobs, and
-    /// only when sizes were asked for.
+    /// and a file path lists that file. `size` is filled only when sizes were
+    /// asked for, and only for blobs that Git can read from the object store.
     pub(crate) fn list_tree(
         &self,
         revision: &str,
@@ -1075,6 +1075,23 @@ impl GitRepo {
             .collect())
     }
 
+    /// A new SHA-1 repository on `main` that keeps its refs as files,
+    /// whatever Git's defaults are: fixtures write ref files by hand to get
+    /// refs that no Git command agrees to create.
+    #[cfg(test)]
+    pub(crate) fn init_with_ref_files(root: &Path) -> Self {
+        let repo = Self::at(root);
+        let init = ["init", "-q", "-b", "main", "--object-format=sha1"];
+        // Before `--ref-format` (Git 2.45) files were the only format.
+        let chosen = repo
+            .run_unchecked(init.into_iter().chain(["--ref-format=files"]))
+            .unwrap();
+        if !chosen.success() {
+            repo.run(init).unwrap();
+        }
+        repo
+    }
+
     pub fn current_branch(&self) -> Result<Option<String>> {
         let output = self.run_unchecked(["symbolic-ref", "--quiet", "--short", "HEAD"])?;
         match output.code {
@@ -1100,12 +1117,14 @@ impl GitRepo {
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),
             // Git also exits 1 for a ref it found and could not use, and
-            // says so only on stderr.
-            1 if output.stderr.trim().is_empty() => Ok(None),
-            1 => Err(Error::message(format!(
-                "failed to resolve {reference}: {}",
-                output.stderr.trim()
-            ))),
+            // says so only in a warning. Other text on stderr (a config
+            // deprecation, `GIT_TRACE`) says nothing about the ref.
+            1 => match skipped_ref_warning(&output.stderr) {
+                Some(warning) => Err(Error::message(format!(
+                    "failed to resolve {reference}: {warning}"
+                ))),
+                None => Ok(None),
+            },
             _ => Err(Error::message(command_detail(
                 &output.stderr,
                 &format!("failed to resolve {reference}"),
@@ -1144,11 +1163,7 @@ impl GitRepo {
                 &format!("failed to list refs under {prefix}"),
             )));
         }
-        if let Some(skipped) = output
-            .stderr
-            .lines()
-            .find(|line| line.starts_with("warning: ignoring "))
-        {
+        if let Some(skipped) = skipped_ref_warning(&output.stderr) {
             return Err(Error::message(format!(
                 "failed to list refs under {prefix}: {skipped}"
             )));
@@ -1484,8 +1499,18 @@ fn command_detail(stderr: &str, fallback: &str) -> String {
     }
 }
 
+/// The line in which Git says that it left out a ref it could not use
+/// (`ignoring broken ref`, `ignoring dangling symref`, `ignoring ref with
+/// broken name`). The wording is stable because Git runs with `LC_MESSAGES=C`.
+fn skipped_ref_warning(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .find(|line| line.starts_with("warning: ignoring "))
+}
+
 /// Read one `ls-tree` record: `<mode> <kind> <oid>[ <size>]\t<path>`. With
-/// sizes the column is padded, and is `-` for trees and gitlinks.
+/// sizes the column is padded, is `-` for trees and gitlinks, and is `BAD`
+/// for a blob Git cannot read from the object store.
 fn parse_tree_record(raw: &[u8], with_sizes: bool) -> Result<TreeRecord> {
     let malformed = || Error::message("unexpected Git tree entry");
     let separator = raw
@@ -1496,7 +1521,7 @@ fn parse_tree_record(raw: &[u8], with_sizes: bool) -> Result<TreeRecord> {
     let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
     let (mode, kind, oid, size) = match (fields.as_slice(), with_sizes) {
         ([mode, kind, oid], false) => (mode, kind, oid, None),
-        ([mode, kind, oid, "-"], true) => (mode, kind, oid, None),
+        ([mode, kind, oid, "-" | "BAD"], true) => (mode, kind, oid, None),
         ([mode, kind, oid, size], true) => (
             mode,
             kind,
@@ -1766,6 +1791,41 @@ mod tests {
         assert_eq!(visited, 1_001);
     }
 
+    /// Runs the test `module::name` once more in a process of its own for
+    /// each environment, so that the Git processes of that run inherit it;
+    /// the variables cannot be set here, where other tests run in parallel.
+    /// True in such a process: the caller then runs its body.
+    fn rerun_with(module: &str, name: &str, environments: &[&[(&str, &str)]]) -> bool {
+        const MARK: &str = "WORKSPACE_MGR_TEST_RERUN";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let (_, module) = module.split_once("::").unwrap();
+        for environment in environments {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+                .env(MARK, "1")
+                .envs(environment.iter().copied())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{environment:?}\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        false
+    }
+
+    /// Git's output without the lines `GIT_TRACE` adds, which carry the time.
+    fn untraced(text: &str) -> String {
+        text.lines()
+            .filter(|line| !line.contains(" trace: "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// The ref and ancestry helpers against the Git commands they stand for.
     mod refs {
         use super::*;
@@ -1797,8 +1857,7 @@ mod tests {
 
         fn init(root: &Path) -> GitRepo {
             fs::create_dir_all(root).unwrap();
-            let repo = GitRepo::at(root);
-            repo.run(["init", "-q", "-b", "main"]).unwrap();
+            let repo = GitRepo::init_with_ref_files(root);
             for (key, value) in [
                 ("user.name", "Ref fixture"),
                 ("user.email", "fixture@example.invalid"),
@@ -1990,6 +2049,111 @@ mod tests {
                     );
                 }
             }
+        }
+
+        /// An absent ref and an unborn `HEAD` are absent, and the two kinds
+        /// of ref Git warns about are errors, whatever else is on stderr.
+        fn absent_and_unusable_refs(expect_stderr: bool) {
+            let fixture = fixture();
+            let unborn = init(&fixture._directory.path().join("unborn"));
+            for (repo, reference) in [
+                (&fixture.repo, "refs/heads/absent"),
+                (&fixture.linked, "refs/heads/absent"),
+                (&unborn, "HEAD"),
+                (&unborn, "refs/heads/main"),
+            ] {
+                let raw = repo
+                    .run_unchecked(["rev-parse", "--verify", "--quiet", reference])
+                    .unwrap();
+                assert_eq!(raw.code, 1, "{reference}");
+                if expect_stderr {
+                    assert!(!raw.stderr.trim().is_empty(), "{reference}");
+                }
+                assert_eq!(repo.optional_oid(reference).unwrap(), None, "{reference}");
+            }
+            dangling_symref(&fixture.repo);
+            garbage_ref(&fixture.repo, "refs/heads/garbage");
+            for repo in fixture.checkouts() {
+                for (reference, warning) in [
+                    (
+                        "refs/heads/garbage",
+                        "warning: ignoring broken ref refs/heads/garbage",
+                    ),
+                    (
+                        "refs/heads/dangling",
+                        "warning: ignoring dangling symref refs/heads/dangling",
+                    ),
+                ] {
+                    assert_eq!(
+                        repo.optional_oid(reference).unwrap_err().to_string(),
+                        format!("failed to resolve {reference}: {warning}")
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn optional_oid_reads_an_absent_ref_as_absent_when_git_warns_about_its_config() {
+            let fixture = fixture();
+            // Deprecated since Git 2.36: every command warns about it.
+            fixture
+                .repo
+                .run(["config", "core.fsyncObjectFiles", "true"])
+                .unwrap();
+            assert_eq!(
+                fixture.repo.optional_oid("refs/heads/absent").unwrap(),
+                None
+            );
+            garbage_ref(&fixture.repo, "refs/heads/garbage");
+            dangling_symref(&fixture.repo);
+            for reference in ["refs/heads/garbage", "refs/heads/dangling"] {
+                let error = fixture.repo.optional_oid(reference).unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("warning: ignoring "), "{error}");
+                assert!(!error.contains("fsyncObjectFiles"), "{error}");
+            }
+        }
+
+        #[test]
+        fn optional_oid_reads_an_absent_ref_as_absent_when_git_traces() {
+            let name = "optional_oid_reads_an_absent_ref_as_absent_when_git_traces";
+            if rerun_with(module_path!(), name, &[&[("GIT_TRACE", "1")]]) {
+                absent_and_unusable_refs(std::env::var_os("GIT_TRACE").is_some());
+            }
+        }
+
+        #[test]
+        fn absent_and_unusable_refs_are_told_apart() {
+            absent_and_unusable_refs(false);
+        }
+
+        #[test]
+        fn current_branch_agrees_with_symbolic_ref() {
+            let fixture = fixture();
+            let unborn = init(&fixture._directory.path().join("unborn"));
+            unborn
+                .run(["symbolic-ref", "HEAD", "refs/heads/not-yet"])
+                .unwrap();
+            for (repo, expected) in [
+                (&fixture.repo, Some("main")),
+                (&unborn, Some("not-yet")),
+                (&fixture.linked, None),
+            ] {
+                let found = repo.current_branch().unwrap();
+                assert_eq!(found.as_deref(), expected);
+                assert_eq!(
+                    Some(found),
+                    answer(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                );
+            }
+            // Git does not take a directory with such a HEAD for a repository.
+            let unreadable = init(&fixture._directory.path().join("unreadable"));
+            fs::write(unreadable.root.join(".git/HEAD"), "garbage\n").unwrap();
+            assert_eq!(
+                answer(&unreadable, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
+                None
+            );
+            assert!(unreadable.current_branch().is_err());
         }
 
         #[test]
@@ -2184,8 +2348,11 @@ mod tests {
                             .run_unchecked(["merge-base", "--is-ancestor", one, two])
                             .unwrap()
                             .stderr;
-                        assert_eq!(is_ancestor.unwrap_err().to_string(), stderr.trim());
-                        assert!(!stderr.trim().is_empty());
+                        assert_eq!(
+                            untraced(&is_ancestor.unwrap_err().to_string()),
+                            untraced(stderr.trim())
+                        );
+                        assert!(!untraced(&stderr).is_empty());
                     }
                 }
                 assert!(repo.is_ancestor("refs/tags/v2", "refs/heads/sym").unwrap());
@@ -2306,7 +2473,8 @@ mod tests {
         fn fixture() -> Fixture {
             let directory = tempfile::tempdir().unwrap();
             let repo = GitRepo::at(directory.path().to_path_buf());
-            repo.run(["init", "-q", "-b", "main"]).unwrap();
+            repo.run(["init", "-q", "-b", "main", "--object-format=sha1"])
+                .unwrap();
             for (key, value) in [
                 ("user.name", "Object fixture"),
                 ("user.email", "fixture@example.invalid"),
@@ -2615,6 +2783,89 @@ mod tests {
                 repo.file_text_at("HEAD", "invalid.bin").unwrap().unwrap(),
                 "caf\u{fffd} \u{fffd}\u{fffd}\n"
             );
+        }
+
+        /// `cat-file -e <revision>:<path>` takes no pathspec, so it is the
+        /// same in every pathspec mode.
+        fn paths_agree_with_cat_file() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            let revision = &fixture.first;
+            let exists = |path: &str| {
+                let output = repo
+                    .run_unchecked(["cat-file", "-e", &format!("{revision}:{path}")])
+                    .unwrap();
+                assert!(matches!(output.code, 0 | 1 | 128), "{path}: {output:?}");
+                output.success()
+            };
+            let paths = [
+                "a.txt",
+                "d",
+                "d/f.txt",
+                "d/e/g.txt",
+                "link",
+                "star*.txt",
+                ":colon",
+                "A.TXT",
+                "D/F.txt",
+                "star",
+                "absent",
+                "d/absent",
+            ];
+            for path in paths {
+                let present = exists(path);
+                assert_eq!(
+                    present,
+                    !path.contains("absent") && !path.contains(['A', 'D', 'F']) && path != "star"
+                );
+                let entry = repo.tree_entry(revision, path).unwrap();
+                assert_eq!(entry.is_some(), present, "{path}");
+                let listed = repo
+                    .list_tree(revision, &[path.to_owned()], false, false)
+                    .unwrap();
+                assert_eq!(!listed.is_empty(), present, "{path}");
+                if entry.is_none_or(|entry| entry.kind == "blob") {
+                    let shown = present.then(|| {
+                        repo.run_bytes(["show", &format!("{revision}:{path}")], None)
+                            .unwrap()
+                            .stdout
+                    });
+                    assert_eq!(repo.file_bytes_at(revision, path).unwrap(), shown, "{path}");
+                }
+            }
+            let checked = owned(&[&paths[..], &["gone.txt", "sub"]].concat());
+            assert_eq!(
+                repo.existing_paths(revision, &checked).unwrap(),
+                checked
+                    .iter()
+                    .filter(|path| exists(path))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            );
+        }
+
+        #[test]
+        fn paths_at_a_revision_agree_with_cat_file() {
+            paths_agree_with_cat_file();
+        }
+
+        /// Git exports these to the hooks and aliases of
+        /// `git --literal-pathspecs` and its siblings.
+        #[test]
+        fn paths_at_a_revision_agree_with_cat_file_in_every_pathspec_mode() {
+            let name = "paths_at_a_revision_agree_with_cat_file_in_every_pathspec_mode";
+            let modes = [
+                "GIT_LITERAL_PATHSPECS",
+                "GIT_ICASE_PATHSPECS",
+                "GIT_GLOB_PATHSPECS",
+                "GIT_NOGLOB_PATHSPECS",
+            ];
+            let environments = modes.map(|mode| [(mode, "1")]);
+            let environments = environments.each_ref().map(|mode| &mode[..]);
+            if rerun_with(module_path!(), name, &environments) {
+                assert!(modes.iter().any(|mode| std::env::var_os(mode).is_some()));
+                paths_agree_with_cat_file();
+            }
         }
 
         /// `git show` prints a listing for a directory and fails for a
@@ -2954,6 +3205,45 @@ mod tests {
             }
         }
 
+        /// As before the helper existed: the callers that ask for sizes skip
+        /// a blob without one instead of failing the command.
+        #[test]
+        fn list_tree_has_no_size_for_a_blob_git_cannot_read() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            let doomed = blob(repo, b"doomed\n");
+            stage(repo, "100644", &doomed, b"d/doomed.txt");
+            repo.run(["commit", "-q", "-m", "doomed"]).unwrap();
+            fs::remove_file(
+                repo.root
+                    .join(".git/objects")
+                    .join(&doomed[..2])
+                    .join(&doomed[2..]),
+            )
+            .unwrap();
+            let output = repo
+                .run(["ls-tree", "-r", "-l", "HEAD", "--", "d/doomed.txt"])
+                .unwrap();
+            assert_eq!(
+                output.stdout.split_whitespace().collect::<Vec<_>>(),
+                ["100644", "blob", &doomed, "BAD", "d/doomed.txt"]
+            );
+            let records = repo.list_tree("HEAD", &owned(&["d"]), false, true).unwrap();
+            let sizes = records
+                .iter()
+                .map(|record| (record.path_lossy(), record.size))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(sizes["d/doomed.txt"], None);
+            assert!(sizes.len() > 1);
+            assert!(
+                sizes
+                    .iter()
+                    .all(|(path, size)| path == "d/doomed.txt" || size.is_some()),
+                "{sizes:?}"
+            );
+            assert_eq!(records, raw(repo, &["-r", "-l"], "HEAD", &[":(literal)d"]));
+        }
+
         #[test]
         fn malformed_tree_records_are_refused() {
             let oid = "a".repeat(40);
@@ -2965,11 +3255,19 @@ mod tests {
                     .size,
                 Some(12)
             );
+            assert_eq!(
+                record(&format!("100644 blob {oid}     BAD\tname"), true)
+                    .unwrap()
+                    .size,
+                None
+            );
             for (text, sizes) in [
                 (format!("100644 blob {oid} name"), false),
                 (format!("100644 blob {oid}\tname"), true),
                 (format!("100644 blob {oid} 12\tname"), false),
                 (format!("100644 blob {oid} twelve\tname"), true),
+                (format!("100644 blob {oid} bad\tname"), true),
+                (format!("100644 blob {oid} BAD\tname"), false),
                 ("100644 blob short\tname".to_owned(), false),
                 (format!("blob {oid}\tname"), false),
             ] {
@@ -3276,7 +3574,15 @@ mod tests {
             GitRepo::at(&base)
                 .run(["init", "-q", "--bare", "-b", "main", "bare.git"])
                 .unwrap();
-            for absent in [&plain, &bare] {
+            // Git says the same for a `.git` file whose directory is gone.
+            let orphaned = base.join("orphaned");
+            fs::create_dir(&orphaned).unwrap();
+            fs::write(
+                orphaned.join(".git"),
+                format!("gitdir: {}\n", base.join("gone/.git/worktrees/x").display()),
+            )
+            .unwrap();
+            for absent in [&plain, &bare, &orphaned] {
                 assert!(!raw(absent, &["rev-parse", "--show-toplevel"]).success());
                 assert_eq!(
                     GitRepo::discover(absent).unwrap_err().to_string(),
@@ -3296,12 +3602,12 @@ mod tests {
                 assert!(!output.success());
                 assert!(!output.stderr.trim().is_empty());
                 assert_eq!(
-                    GitRepo::discover(broken).unwrap_err().to_string(),
-                    format!(
+                    untraced(&GitRepo::discover(broken).unwrap_err().to_string()),
+                    untraced(&format!(
                         "cannot open the Git repository at {}: {}",
                         broken.display(),
                         output.stderr.trim()
-                    )
+                    ))
                 );
             }
         }
@@ -3468,18 +3774,29 @@ mod tests {
             "\"show\"",
         ];
 
-        const ALLOWED: &[(&str, &str)] = &[
+        /// File, query, and the text of the one call that may use it there.
+        const ALLOWED: &[(&str, &str, &str)] = &[
             // Reads a private index, not the object store.
-            ("storage.rs", "\"rev-parse\""),
+            (
+                "storage.rs",
+                "\"rev-parse\"",
+                "[\"rev-parse\", &format!(\":{}\", entry.path)]",
+            ),
             // Reads a commit message; history queries get helpers later.
-            ("transaction.rs", "\"show\""),
+            (
+                "transaction.rs",
+                "\"show\"",
+                "[\"show\", \"-s\", \"--format=%B\", oid]",
+            ),
         ];
 
         fn is_test_only(attribute: &str) -> bool {
             attribute.strip_prefix("#[cfg(").is_some_and(|condition| {
-                condition
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '"')
-                    .any(|word| word == "test")
+                // Read as production code: that can only report too much.
+                !condition.contains("not(")
+                    && condition
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '"')
+                        .any(|word| word == "test")
             })
         }
 
@@ -3510,7 +3827,7 @@ mod tests {
                         {
                             break;
                         }
-                    } else if body.ends_with([';', ',']) {
+                    } else if body.ends_with([';', ',', '}']) {
                         break;
                     } else {
                         opened = body.ends_with(['{', '(', '[']);
@@ -3525,7 +3842,10 @@ mod tests {
             let mut found = Vec::new();
             for (position, (number, line)) in lines.iter().enumerate() {
                 for query in QUERIES {
-                    if line.contains(query) && !ALLOWED.contains(&(file, query)) {
+                    let allowed = ALLOWED.iter().any(|(allowed, name, call)| {
+                        *allowed == file && name == query && line.contains(call)
+                    });
+                    if line.contains(query) && !allowed {
                         found.push(format!("src/{file}:{number}: {query}"));
                     }
                 }
@@ -3574,7 +3894,7 @@ mod tests {
                 "        \"list\",",
                 "    ]);",
                 "    repo.run([\"worktree\", \"prune\"]);",
-                "    repo.run([\"rev-parse\", \":path\"]);",
+                "    repo.run([\"rev-parse\", &format!(\":{}\", entry.path)]);",
                 "    #[cfg(test)]",
                 "    repo.run([\"ls-tree\", \"HEAD\"]);",
                 "    #[cfg(feature = \"test-storage\")]",
@@ -3602,6 +3922,19 @@ mod tests {
                 "        repo.run([\"rev-parse\", \"HEAD\"]);",
                 "    }",
                 "}",
+                "",
+                "#[cfg(not(test))]",
+                "fn shipped(repo: &GitRepo) {",
+                "    repo.run([\"for-each-ref\"]);",
+                "}",
+                "",
+                "#[cfg(test)]",
+                "impl Empty {}",
+                "",
+                "fn after_an_empty_item(repo: &GitRepo) {",
+                "    repo.run([\"rev-parse\", \"--verify\", \"--quiet\", name]);",
+                "    repo.run([\"show\", \"-s\", \"--format=%B\", oid]);",
+                "}",
             ]
             .join("\n");
             assert_eq!(
@@ -3611,8 +3944,15 @@ mod tests {
                     "src/storage.rs:4: \"worktree\" \"list\"",
                     "src/storage.rs:12: \"merge-base\"",
                     "src/storage.rs:27: \"show\"",
+                    "src/storage.rs:39: \"for-each-ref\"",
+                    "src/storage.rs:46: \"rev-parse\"",
+                    "src/storage.rs:47: \"show\"",
                 ]
             );
+            let elsewhere = violations("transaction.rs", &source);
+            assert!(!elsewhere.contains(&"src/transaction.rs:47: \"show\"".to_owned()));
+            assert!(elsewhere.contains(&"src/transaction.rs:27: \"show\"".to_owned()));
+            assert!(elsewhere.contains(&"src/transaction.rs:8: \"rev-parse\"".to_owned()));
             assert!(
                 violations("other.rs", &source)
                     .contains(&"src/other.rs:8: \"rev-parse\"".to_owned())

@@ -582,8 +582,7 @@ mod tests {
     #[test]
     fn local_branch_listing_fails_when_git_skips_a_broken_ref() {
         let directory = tempfile::tempdir().unwrap();
-        let repo = GitRepo::at(directory.path());
-        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        let repo = GitRepo::init_with_ref_files(directory.path());
         repo.run([
             "-c",
             "user.name=Fixture",
