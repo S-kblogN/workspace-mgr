@@ -49,7 +49,8 @@ and each of them tells "no" and "absent" from a Git failure.
   reported as `cannot open the Git repository at <path>` with Git's reason,
   instead of `not inside a Git repository`. A `.git` file that points to a Git
   directory that no longer exists is still reported as `not inside a Git
-  repository`: Git answers it as it answers a directory without a repository.
+  repository`, in both of Git's wordings for it (`not a git repository` in
+  Git 2.54, `gitfile does not point to a valid repository` in Git 2.56).
 - A failed worktree listing after a temporary preparation worktree is removed
   is reported as a cleanup failure instead of being read as "not registered".
   A worktree path that is not UTF-8 is an error wherever worktrees are listed.
