@@ -11,6 +11,8 @@ allow = [
   "MIT",
   "Unicode-3.0",
   "Unlicense",
+  # zlib-rs and foldhash, both below gix, are offered under Zlib only.
+  "Zlib",
 ]
 
 [bans]
