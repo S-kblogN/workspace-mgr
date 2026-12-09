@@ -3061,31 +3061,15 @@ fn archived_git_lfs_requirement(
         .stdout
         .trim()
         .to_owned();
-    let mut args = vec![
-        "ls-tree".to_owned(),
-        "-r".to_owned(),
-        "-l".to_owned(),
-        "-z".to_owned(),
-        tree,
-        "--".to_owned(),
-    ];
-    args.extend(destinations);
-    let listed = repo.run(args)?;
+    let destinations = destinations.into_iter().collect::<Vec<_>>();
     let mut candidates = BTreeMap::new();
-    for entry in listed.stdout.split('\0').filter(|entry| !entry.is_empty()) {
-        let Some((header, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let fields = header.split_whitespace().collect::<Vec<_>>();
-        let [mode, "blob", oid, size] = fields.as_slice() else {
-            continue;
-        };
-        if matches!(*mode, "100644" | "100755")
-            && size.parse::<u64>().is_ok_and(|size| size <= 1024)
+    for record in repo.list_tree(&tree, &destinations, false, true)? {
+        if record.kind == "blob"
+            && matches!(record.mode.as_str(), "100644" | "100755")
+            && record.size.is_some_and(|size| size <= 1024)
         {
-            candidates
-                .entry(oid.to_string())
-                .or_insert_with(|| path.to_owned());
+            let path = record.path_lossy();
+            candidates.entry(record.oid).or_insert(path);
         }
     }
     let oids = candidates.keys().cloned().collect::<Vec<_>>();

@@ -48,6 +48,17 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
   an error.
 - A directory at the path of an archive receipt or task manifest on the shared
   branch is an error, instead of being read as an unpublished or invalid file.
+- The S3 purge protection of archive sources keeps a source directory that
+  contains another archive source. The directory listing used before left the
+  outer one out when both were asked for together, so only the inner source
+  was protected while a live branch or tag still held both.
+- The scans for small Git LFS pointers below archive sources and destinations
+  match those directories literally. A top-level directory whose name starts
+  with `:` was read as Git pathspec magic before, so another directory was
+  scanned or the command failed.
+- A record Git prints for a tree entry or an object size that does not have
+  the expected shape is an error wherever trees are listed, and the cloud
+  usage measurement fails when Git answers for fewer objects than were asked.
 
 ## [0.8.14] - 2026-12-08
 

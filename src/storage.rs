@@ -770,27 +770,17 @@ pub fn local_boundaries(repo: &GitRepo, scopes: &[String]) -> Result<BTreeSet<St
 pub fn local_boundaries_at(repo: &GitRepo, oid: &str) -> Result<BTreeSet<String>> {
     let mut result = BTreeSet::new();
     let mut entries = Vec::new();
-    for entry in repo
-        .run(["ls-tree", "-r", "-z", oid])?
-        .stdout
-        .split('\0')
-        .filter(|value| !value.is_empty())
-    {
-        let Some((header, path)) = entry.split_once('\t') else {
-            return Err(Error::message(
-                "invalid Git tree while reading local-only boundaries",
-            ));
-        };
+    for record in repo.list_tree(oid, &[], false, false)? {
+        let path = record.path_lossy();
         let Some(boundary) = path.strip_suffix(PLACEMENT_SUFFIX) else {
             continue;
         };
-        let fields = header.split_whitespace().collect::<Vec<_>>();
-        if fields.len() != 3 || !matches!(fields[0], "100644" | "100755") || fields[1] != "blob" {
+        if !matches!(record.mode.as_str(), "100644" | "100755") || record.kind != "blob" {
             return Err(Error::message(format!(
                 "storage placement metadata is not a regular file: {path}"
             )));
         }
-        entries.push((path.to_owned(), boundary.to_owned(), fields[2].to_owned()));
+        entries.push((path.clone(), boundary.to_owned(), record.oid));
     }
     let contents = repo.read_blobs(
         &entries
@@ -1319,27 +1309,14 @@ pub(crate) fn archived_lfs_entries(
         .visible_paths(scopes)?
         .into_iter()
         .collect::<BTreeSet<_>>();
-    let mut args = vec![
-        "ls-tree".to_owned(),
-        "-r".to_owned(),
-        "-l".to_owned(),
-        "-z".to_owned(),
-        base.to_owned(),
-        "--".to_owned(),
-    ];
-    args.extend(history.archive_paths.values().cloned());
-    let listed = repo.run(args)?;
+    let sources = history.archive_paths.values().cloned().collect::<Vec<_>>();
     let mut candidates = Vec::new();
-    for entry in listed.stdout.split('\0').filter(|entry| !entry.is_empty()) {
-        let Some((header, old_path)) = entry.split_once('\t') else {
-            continue;
-        };
-        let fields = header.split_whitespace().collect::<Vec<_>>();
-        let [old_mode, "blob", blob, size] = fields.as_slice() else {
-            continue;
-        };
-        if !matches!(*old_mode, "100644" | "100755")
-            || size.parse::<u64>().unwrap_or(u64::MAX) > 1024
+    for record in repo.list_tree(base, &sources, false, true)? {
+        let old_path = &record.path_lossy();
+        let (old_mode, blob) = (&record.mode, &record.oid);
+        if record.kind != "blob"
+            || !matches!(old_mode.as_str(), "100644" | "100755")
+            || record.size.is_none_or(|size| size > 1024)
         {
             continue;
         }
@@ -1478,11 +1455,9 @@ pub(crate) fn reconcile_archived_lfs_index(
             // The size is asked first so that a payload staged without its
             // LFS filter is refused without being read into memory.
             let size = repo
-                .run(["cat-file", "-s", &blob])?
-                .stdout
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(u64::MAX);
+                .object_sizes(std::slice::from_ref(&blob))?
+                .first()
+                .map_or(u64::MAX, |object| object.size);
             let valid = size <= 1024
                 && repo
                     .read_blobs(std::slice::from_ref(&blob))?
@@ -1518,31 +1493,16 @@ fn history_context(repo: &GitRepo, task: &ResolvedTask, oid: &str) -> Result<His
 }
 
 fn history_objects(repo: &GitRepo, oid: &str) -> Result<BTreeMap<String, String>> {
-    let output = repo.run_bytes(["ls-tree", "-r", "-t", "-z", oid], None)?;
-    let mut entries = Vec::new();
-    for record in output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-    {
-        let Some(separator) = record.iter().position(|byte| *byte == b'\t') else {
-            return Err(Error::message(
-                "invalid Git tree while reading storage history",
-            ));
-        };
-        let header = std::str::from_utf8(&record[..separator])
-            .map_err(|_| Error::message("invalid Git storage history attributes"))?;
+    let entries = repo
+        .list_tree(oid, &[], true, false)?
+        .into_iter()
         // An unrelated non-UTF-8 filename cannot be selected through the UTF-8
         // storage interface and must not block checks of other paths.
-        let Ok(path) = std::str::from_utf8(&record[separator + 1..]) else {
-            continue;
-        };
-        let fields = header.split(' ').collect::<Vec<_>>();
-        let [_, kind, object] = fields.as_slice() else {
-            return Err(Error::message("invalid Git storage history entry"));
-        };
-        entries.push((path.to_owned(), (*kind).to_owned(), (*object).to_owned()));
-    }
+        .filter_map(|record| {
+            let path = record.path_utf8()?.to_owned();
+            Some((path, record.kind, record.oid))
+        })
+        .collect::<Vec<_>>();
     let kinds = repo.object_types(
         &entries
             .iter()

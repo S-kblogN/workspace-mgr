@@ -42,6 +42,36 @@ pub(crate) struct TreeEntry {
     pub oid: String,
 }
 
+/// One entry of a recursive tree listing. The path is kept as bytes so each
+/// caller keeps its own rule for names that are not UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeRecord {
+    pub path: Vec<u8>,
+    pub mode: String,
+    pub kind: String,
+    pub oid: String,
+    pub size: Option<u64>,
+}
+
+impl TreeRecord {
+    pub fn path_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.path).into_owned()
+    }
+
+    pub fn path_utf8(&self) -> Option<&str> {
+        std::str::from_utf8(&self.path).ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectSize {
+    pub oid: String,
+    pub kind: String,
+    pub size: u64,
+    /// Compressed size in the local object store.
+    pub disk_size: u64,
+}
+
 impl GitRepo {
     /// A handle for the checkout at `root`, which is not inspected.
     pub fn at(root: impl Into<PathBuf>) -> Self {
@@ -516,6 +546,212 @@ impl GitRepo {
         self.read_blobs(std::slice::from_ref(&oid))?
             .remove(&oid)
             .ok_or_else(|| Error::message(format!("Git blob {oid} was absent from batch output")))
+    }
+
+    /// Lists every entry below a revision's tree, or below the given literal
+    /// path prefixes, in Git's order. A prefix matches whole path components,
+    /// and a file path lists that file. `size` is filled only for blobs, and
+    /// only when sizes were asked for.
+    pub(crate) fn list_tree(
+        &self,
+        revision: &str,
+        under: &[String],
+        with_trees: bool,
+        with_sizes: bool,
+    ) -> Result<Vec<TreeRecord>> {
+        let mut options = vec!["ls-tree".to_owned(), "-r".to_owned()];
+        if with_trees {
+            options.push("-t".to_owned());
+        }
+        if with_sizes {
+            options.push("-l".to_owned());
+        }
+        options.extend(["-z".to_owned(), revision.to_owned(), "--".to_owned()]);
+        let literal = under
+            .iter()
+            .map(|path| format!(":(literal){path}"))
+            .collect::<Vec<_>>();
+        let batches = if literal.is_empty() {
+            vec![&literal[..]]
+        } else {
+            pathspec_batches(&literal)
+        };
+        // Git lists a path once per call; only separate calls can repeat it.
+        let mut seen = (batches.len() > 1).then(BTreeSet::new);
+        let mut records = Vec::new();
+        for batch in batches {
+            let mut args = options.clone();
+            args.extend(batch.iter().cloned());
+            let output = self.run_bytes(args, None)?;
+            for raw in output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|raw| !raw.is_empty())
+            {
+                let record = parse_tree_record(raw, with_sizes)?;
+                if seen
+                    .as_mut()
+                    .is_none_or(|seen| seen.insert(record.path.clone()))
+                {
+                    records.push(record);
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    /// Resolves each revision to the object it finally names (`to_tree`: to
+    /// its tree), following annotated tags. One answer per input, in order:
+    /// the object ID and kind, or `None` when Git finds no such object.
+    pub(crate) fn peel(
+        &self,
+        revisions: &[String],
+        to_tree: bool,
+    ) -> Result<Vec<Option<(String, String)>>> {
+        if revisions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let suffix = if to_tree { "^{tree}" } else { "^{}" };
+        let mut input = String::new();
+        for revision in revisions {
+            // The batch protocol is one request per line, and Git answers a
+            // request containing a space with a record of another shape.
+            if revision.is_empty() || revision.chars().any(char::is_whitespace) {
+                return Err(Error::message(format!("invalid Git revision {revision:?}")));
+            }
+            input.push_str(revision);
+            input.push_str(suffix);
+            input.push('\n');
+        }
+        let output = self.run_bytes(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            Some(input.as_bytes()),
+        )?;
+        let text = std::str::from_utf8(&output.stdout)
+            .map_err(|_| Error::message("Git object types are not UTF-8"))?;
+        let records = text.lines().collect::<Vec<_>>();
+        if records.len() != revisions.len() {
+            return Err(Error::message(
+                "Git object type batch omitted requested revisions",
+            ));
+        }
+        revisions
+            .iter()
+            .zip(records)
+            .map(|(revision, record)| {
+                if record == format!("{revision}{suffix} missing") {
+                    return Ok(None);
+                }
+                match record.split_once(' ') {
+                    Some((oid, kind @ ("blob" | "tree" | "commit" | "tag"))) if is_oid(oid) => {
+                        Ok(Some((oid.to_owned(), kind.to_owned())))
+                    }
+                    _ => Err(Error::message(format!(
+                        "unexpected Git object type entry {record:?}"
+                    ))),
+                }
+            })
+            .collect()
+    }
+
+    /// Size and packed size of each object, one answer per requested ID in
+    /// order. A missing object is an error.
+    pub(crate) fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = String::new();
+        for oid in oids {
+            if !is_oid(oid) {
+                return Err(Error::message(format!("invalid Git object ID {oid:?}")));
+            }
+            input.push_str(oid);
+            input.push('\n');
+        }
+        // This stays on the Git executable for good: the on-disk size is
+        // defined by how Git packed the object.
+        let output = self.run_bytes(
+            [
+                "cat-file",
+                "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)",
+            ],
+            Some(input.as_bytes()),
+        )?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let records = text.lines().collect::<Vec<_>>();
+        if records.len() != oids.len() {
+            return Err(Error::message(
+                "Git object size batch omitted requested objects",
+            ));
+        }
+        oids.iter()
+            .zip(records)
+            .map(|(expected, line)| {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                match fields.as_slice() {
+                    [oid, kind, size, disk_size] if expected.eq_ignore_ascii_case(oid) => {
+                        let parse = |value: &str| {
+                            value.parse::<u64>().map_err(|_| {
+                                Error::message(format!("unexpected Git object size in {line:?}"))
+                            })
+                        };
+                        Ok(ObjectSize {
+                            oid: (*oid).to_owned(),
+                            kind: (*kind).to_owned(),
+                            size: parse(size)?,
+                            disk_size: parse(disk_size)?,
+                        })
+                    }
+                    [oid, "missing"] => Err(Error::message(format!(
+                        "Git object {oid} is missing locally"
+                    ))),
+                    _ => Err(Error::message(format!(
+                        "unexpected Git object size entry {line:?}"
+                    ))),
+                }
+            })
+            .collect()
+    }
+
+    /// The kind and raw body of the object stored under this ID itself,
+    /// ignoring replace refs.
+    pub(crate) fn unreplaced_object(&self, oid: &str) -> Result<(String, Vec<u8>)> {
+        if !is_oid(oid) {
+            return Err(Error::message(format!("invalid Git object ID {oid:?}")));
+        }
+        // One batch record answers kind and body together; the body equals
+        // what `cat-file <kind> <oid>` prints.
+        let output = self
+            .run_bytes(
+                ["--no-replace-objects", "cat-file", "--batch"],
+                Some(format!("{oid}\n").as_bytes()),
+            )?
+            .stdout;
+        let malformed = || Error::message(format!("unexpected Git object record for {oid}"));
+        let end = output
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or_else(malformed)?;
+        let header = std::str::from_utf8(&output[..end]).map_err(|_| malformed())?;
+        let fields = header.split(' ').collect::<Vec<_>>();
+        let (kind, size) = match fields.as_slice() {
+            [_, "missing"] => {
+                return Err(Error::message(format!(
+                    "Git object {oid} is missing locally"
+                )));
+            }
+            [found, kind @ ("blob" | "tree" | "commit" | "tag"), size]
+                if found.eq_ignore_ascii_case(oid) =>
+            {
+                (*kind, size.parse::<usize>().map_err(|_| malformed())?)
+            }
+            _ => return Err(malformed()),
+        };
+        let body = &output[end + 1..];
+        if body.len() != size + 1 || body[size] != b'\n' {
+            return Err(malformed());
+        }
+        Ok((kind.to_owned(), body[..size].to_vec()))
     }
 
     /// Hashes files using their own paths for attributes and clean filters.
@@ -1246,6 +1482,39 @@ fn command_detail(stderr: &str, fallback: &str) -> String {
     } else {
         detail.to_owned()
     }
+}
+
+/// Read one `ls-tree` record: `<mode> <kind> <oid>[ <size>]\t<path>`. With
+/// sizes the column is padded, and is `-` for trees and gitlinks.
+fn parse_tree_record(raw: &[u8], with_sizes: bool) -> Result<TreeRecord> {
+    let malformed = || Error::message("unexpected Git tree entry");
+    let separator = raw
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .ok_or_else(malformed)?;
+    let header = std::str::from_utf8(&raw[..separator]).map_err(|_| malformed())?;
+    let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
+    let (mode, kind, oid, size) = match (fields.as_slice(), with_sizes) {
+        ([mode, kind, oid], false) => (mode, kind, oid, None),
+        ([mode, kind, oid, "-"], true) => (mode, kind, oid, None),
+        ([mode, kind, oid, size], true) => (
+            mode,
+            kind,
+            oid,
+            Some(size.parse().map_err(|_| malformed())?),
+        ),
+        _ => return Err(malformed()),
+    };
+    if !is_oid(oid) {
+        return Err(malformed());
+    }
+    Ok(TreeRecord {
+        path: raw[separator + 1..].to_vec(),
+        mode: (*mode).to_owned(),
+        kind: (*kind).to_owned(),
+        oid: (*oid).to_owned(),
+        size,
+    })
 }
 
 /// Read `worktree list --porcelain -z`: blocks end with an empty field, and a
@@ -2399,6 +2668,534 @@ mod tests {
                 assert!(repo.blob_text(oid).is_err(), "{oid}");
             }
             assert!(repo.blob_text("HEAD").is_err());
+        }
+    }
+
+    mod listings {
+        use super::*;
+
+        const ABSENT_OID: &str = "1111111111111111111111111111111111111111";
+
+        struct Fixture {
+            _directory: tempfile::TempDir,
+            repo: GitRepo,
+            first: String,
+            second: String,
+            blob: String,
+        }
+
+        fn text(repo: &GitRepo, args: &[&str]) -> String {
+            repo.run(args).unwrap().stdout.trim().to_owned()
+        }
+
+        fn init(format: &str) -> (tempfile::TempDir, GitRepo) {
+            let directory = tempfile::tempdir().unwrap();
+            let repo = GitRepo::at(directory.path().to_path_buf());
+            repo.run([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+            ])
+            .unwrap();
+            for (key, value) in [
+                ("user.name", "Listing fixture"),
+                ("user.email", "fixture@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("tag.gpgsign", "false"),
+                ("gc.auto", "0"),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            (directory, repo)
+        }
+
+        fn blob(repo: &GitRepo, content: &[u8]) -> String {
+            String::from_utf8(
+                repo.run_bytes(["hash-object", "-w", "--stdin"], Some(content))
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_owned()
+        }
+
+        /// Stages through the index protocol, so no name has to exist in the
+        /// file system and a name that is not UTF-8 works on every platform.
+        fn stage(repo: &GitRepo, mode: &str, oid: &str, path: &[u8]) {
+            let mut input = format!("{mode} {oid}\t").into_bytes();
+            input.extend(path);
+            input.push(0);
+            repo.run_bytes(["update-index", "-z", "--index-info"], Some(&input))
+                .unwrap();
+        }
+
+        /// A commit with nested directories, the siblings `d` and `d2`, an
+        /// executable, a symlink, a gitlink, odd names and a name that is not
+        /// UTF-8; then a second commit adding `later.txt`.
+        fn fixture() -> Fixture {
+            let (directory, repo) = init("sha1");
+            let files: [(&[u8], &str, &[u8]); 13] = [
+                (b"a.txt", "100644", b"a\n"),
+                (b"d/f.txt", "100644", b"nested\n"),
+                (b"d/sub/g.txt", "100644", b"deeper, and longer\n"),
+                (b"d2/h.txt", "100644", b"sibling\n"),
+                (b"run.sh", "100755", b"#!/bin/sh\n"),
+                (b"link", "120000", b"d/f.txt"),
+                (b"with space.txt", "100644", b"space\n"),
+                (b"star*.txt", "100644", b"star\n"),
+                (b"starry.txt", "100644", b"starry\n"),
+                (b":colon/x.txt", "100644", b"magic\n"),
+                (b"colon/y.txt", "100644", b"plain\n"),
+                (b"bad\xff.bin", "100644", b"\x00\xff"),
+                (b"empty", "100644", b""),
+            ];
+            let mut first_blob = String::new();
+            for (path, mode, content) in files {
+                let oid = blob(&repo, content);
+                stage(&repo, mode, &oid, path);
+                if path == b"a.txt" {
+                    first_blob = oid;
+                }
+            }
+            stage(&repo, "160000", ABSENT_OID, b"mod");
+            repo.run(["commit", "-q", "-m", "first"]).unwrap();
+            let first = text(&repo, &["rev-parse", "HEAD"]);
+            let later = blob(&repo, b"later\n");
+            stage(&repo, "100644", &later, b"later.txt");
+            repo.run(["commit", "-q", "-m", "second"]).unwrap();
+            Fixture {
+                second: text(&repo, &["rev-parse", "HEAD"]),
+                _directory: directory,
+                repo,
+                first,
+                blob: first_blob,
+            }
+        }
+
+        fn owned(values: &[&str]) -> Vec<String> {
+            values.iter().map(|value| (*value).to_owned()).collect()
+        }
+
+        /// The records of a raw `ls-tree -z` call with the given options.
+        fn raw(
+            repo: &GitRepo,
+            options: &[&str],
+            revision: &str,
+            paths: &[&str],
+        ) -> Vec<TreeRecord> {
+            let mut args = vec!["ls-tree"];
+            args.extend(options);
+            args.extend(["-z", revision, "--"]);
+            args.extend(paths);
+            let output = repo.run_bytes(args, None).unwrap().stdout;
+            output
+                .split(|byte| *byte == 0)
+                .filter(|record| !record.is_empty())
+                .map(|record| {
+                    let tab = record.iter().position(|byte| *byte == b'\t').unwrap();
+                    let header = String::from_utf8(record[..tab].to_vec()).unwrap();
+                    let fields = header.split_whitespace().collect::<Vec<_>>();
+                    TreeRecord {
+                        path: record[tab + 1..].to_vec(),
+                        mode: fields[0].to_owned(),
+                        kind: fields[1].to_owned(),
+                        oid: fields[2].to_owned(),
+                        size: fields.get(3).and_then(|size| size.parse().ok()),
+                    }
+                })
+                .collect()
+        }
+
+        fn names(records: &[TreeRecord]) -> Vec<String> {
+            records.iter().map(TreeRecord::path_lossy).collect()
+        }
+
+        #[test]
+        fn whole_tree_listing_equals_recursive_ls_tree() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            for revision in [fixture.first.as_str(), "HEAD", "HEAD^{tree}"] {
+                for (with_trees, with_sizes, options) in [
+                    (false, false, &["-r"][..]),
+                    (true, false, &["-r", "-t"][..]),
+                    (false, true, &["-r", "-l"][..]),
+                    (true, true, &["-r", "-t", "-l"][..]),
+                ] {
+                    let listed = repo
+                        .list_tree(revision, &[], with_trees, with_sizes)
+                        .unwrap();
+                    assert_eq!(listed, raw(repo, options, revision, &[]), "{options:?}");
+                    assert_eq!(listed, raw(repo, options, revision, &["."]), "{options:?}");
+                }
+            }
+            let plain = repo.list_tree(&fixture.first, &[], false, false).unwrap();
+            assert_eq!(plain.len(), 14);
+            assert!(plain.iter().all(|record| record.size.is_none()));
+            let invalid = plain
+                .iter()
+                .find(|record| record.path == b"bad\xff.bin")
+                .unwrap();
+            assert_eq!(invalid.path_utf8(), None);
+            assert_eq!(invalid.path_lossy(), "bad\u{fffd}.bin");
+
+            let sized = repo.list_tree(&fixture.first, &[], true, true).unwrap();
+            let entry = |path: &str| {
+                sized
+                    .iter()
+                    .find(|record| record.path_utf8() == Some(path))
+                    .unwrap()
+            };
+            assert_eq!((entry("d").kind.as_str(), entry("d").size), ("tree", None));
+            assert_eq!(
+                (
+                    entry("mod").mode.as_str(),
+                    entry("mod").kind.as_str(),
+                    entry("mod").size
+                ),
+                ("160000", "commit", None)
+            );
+            assert_eq!(entry("mod").oid, ABSENT_OID);
+            assert_eq!(entry("d/sub/g.txt").size, Some(19));
+            assert_eq!(entry("empty").size, Some(0));
+            assert_eq!(entry("run.sh").mode, "100755");
+            assert_eq!(entry("link").mode, "120000");
+            assert_eq!(entry("a.txt").oid, fixture.blob);
+        }
+
+        #[test]
+        fn prefixes_are_literal_and_match_whole_path_components() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            let under =
+                |paths: &[&str]| repo.list_tree("HEAD", &owned(paths), false, false).unwrap();
+
+            assert_eq!(under(&["d"]), raw(repo, &["-r"], "HEAD", &["d"]));
+            assert_eq!(names(&under(&["d"])), ["d/f.txt", "d/sub/g.txt"]);
+            assert_eq!(names(&under(&["d/sub"])), ["d/sub/g.txt"]);
+            assert_eq!(names(&under(&["a.txt"])), ["a.txt"]);
+            assert_eq!(names(&under(&["later.txt"])), ["later.txt"]);
+            assert!(under(&["absent"]).is_empty());
+            assert!(under(&["d/f.txt/below"]).is_empty());
+            assert!(
+                repo.list_tree(&fixture.first, &owned(&["later.txt"]), false, false)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(names(&under(&["with space.txt"])), ["with space.txt"]);
+
+            // `ls-tree` never globs, so a plain pathspec gives the same here.
+            assert_eq!(names(&under(&["star*.txt"])), ["star*.txt"]);
+            assert_eq!(
+                under(&["star*.txt"]),
+                raw(repo, &["-r"], "HEAD", &["star*.txt"])
+            );
+            // It does read a leading colon as pathspec magic, which the
+            // literal prefix must not.
+            assert_eq!(names(&under(&[":colon"])), [":colon/x.txt"]);
+            assert_eq!(
+                names(&raw(repo, &["-r"], "HEAD", &[":colon"])),
+                ["colon/y.txt"]
+            );
+
+            let trees = repo.list_tree("HEAD", &owned(&["d"]), true, true).unwrap();
+            assert_eq!(trees, raw(repo, &["-r", "-t", "-l"], "HEAD", &["d"]));
+            assert_eq!(names(&trees), ["d", "d/f.txt", "d/sub", "d/sub/g.txt"]);
+        }
+
+        #[test]
+        fn overlapping_prefixes_list_each_path_once() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            let overlapping = repo
+                .list_tree("HEAD", &owned(&["d", "d/sub", "d"]), false, false)
+                .unwrap();
+            assert_eq!(names(&overlapping), ["d/f.txt", "d/sub/g.txt"]);
+
+            // Two absent prefixes long enough to split the request into
+            // separate Git calls, each of which lists `d/sub/g.txt`.
+            let filler = |name: &str| format!("{name}/{}", "x".repeat(60 * 1024));
+            let split = vec![
+                "d".to_owned(),
+                filler("one"),
+                filler("two"),
+                "d/sub".to_owned(),
+                "a.txt".to_owned(),
+            ];
+            let literal = split
+                .iter()
+                .map(|path| format!(":(literal){path}"))
+                .collect::<Vec<_>>();
+            assert!(pathspec_batches(&literal).len() > 1);
+            assert_eq!(
+                names(&repo.list_tree("HEAD", &split, false, false).unwrap()),
+                ["d/f.txt", "d/sub/g.txt", "a.txt"]
+            );
+        }
+
+        #[test]
+        fn listing_fails_for_a_revision_git_cannot_read_as_a_tree() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            for revision in [fixture.blob.as_str(), "refs/heads/absent", ABSENT_OID] {
+                assert!(
+                    repo.run_unchecked(["ls-tree", "-r", "-z", revision, "--"])
+                        .unwrap()
+                        .code
+                        != 0
+                );
+                assert!(repo.list_tree(revision, &[], false, false).is_err());
+                assert!(
+                    repo.list_tree(revision, &owned(&["d"]), true, true)
+                        .is_err()
+                );
+            }
+        }
+
+        #[test]
+        fn malformed_tree_records_are_refused() {
+            let oid = "a".repeat(40);
+            let record = |text: &str, sizes| parse_tree_record(text.as_bytes(), sizes);
+            assert!(record(&format!("100644 blob {oid}\tname"), false).is_ok());
+            assert_eq!(
+                record(&format!("100644 blob {oid}      12\tname"), true)
+                    .unwrap()
+                    .size,
+                Some(12)
+            );
+            for (text, sizes) in [
+                (format!("100644 blob {oid} name"), false),
+                (format!("100644 blob {oid}\tname"), true),
+                (format!("100644 blob {oid} 12\tname"), false),
+                (format!("100644 blob {oid} twelve\tname"), true),
+                ("100644 blob short\tname".to_owned(), false),
+                (format!("blob {oid}\tname"), false),
+            ] {
+                assert!(record(&text, sizes).is_err(), "{text:?}");
+            }
+        }
+
+        #[test]
+        fn peel_agrees_with_rev_parse_and_cat_file() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            repo.run(["tag", "-a", "-m", "v1", "v1", &fixture.first])
+                .unwrap();
+            repo.run(["tag", "-a", "-m", "v2", "v2", "refs/tags/v1"])
+                .unwrap();
+            let tag = text(repo, &["rev-parse", "refs/tags/v1"]);
+            let nested = text(repo, &["rev-parse", "refs/tags/v2"]);
+            assert_eq!(text(repo, &["cat-file", "-t", &nested]), "tag");
+            let tree = text(repo, &["rev-parse", "HEAD^{tree}"]);
+            let revisions = vec![
+                fixture.second.clone(),
+                tree.clone(),
+                fixture.blob.clone(),
+                tag.clone(),
+                nested.clone(),
+                ABSENT_OID.to_owned(),
+                "refs/tags/v2".to_owned(),
+                "refs/heads/absent".to_owned(),
+            ];
+
+            let peeled = repo.peel(&revisions, false).unwrap();
+            for (revision, answer) in revisions.iter().zip(&peeled) {
+                let expression = format!("{revision}^{{}}");
+                let raw = repo
+                    .run_unchecked(["rev-parse", "--verify", "--quiet", &expression])
+                    .unwrap();
+                match answer {
+                    Some((oid, kind)) => {
+                        assert_eq!(raw.stdout.trim(), oid, "{revision}");
+                        assert_eq!(&text(repo, &["cat-file", "-t", oid]), kind, "{revision}");
+                    }
+                    None => assert_ne!(raw.code, 0, "{revision}"),
+                }
+            }
+            let some = |oid: &str, kind: &str| Some((oid.to_owned(), kind.to_owned()));
+            assert_eq!(
+                peeled,
+                [
+                    some(&fixture.second, "commit"),
+                    some(&tree, "tree"),
+                    some(&fixture.blob, "blob"),
+                    some(&fixture.first, "commit"),
+                    some(&fixture.first, "commit"),
+                    None,
+                    some(&fixture.first, "commit"),
+                    None,
+                ]
+            );
+
+            let first_tree = text(repo, &["rev-parse", &format!("{}^{{tree}}", fixture.first)]);
+            assert_ne!(first_tree, tree);
+            assert_eq!(
+                text(repo, &["rev-parse", &format!("{nested}^{{tree}}")]),
+                first_tree
+            );
+            assert_eq!(
+                repo.peel(&revisions, true).unwrap(),
+                [
+                    some(&tree, "tree"),
+                    some(&tree, "tree"),
+                    None,
+                    some(&first_tree, "tree"),
+                    some(&first_tree, "tree"),
+                    None,
+                    some(&first_tree, "tree"),
+                    None,
+                ]
+            );
+        }
+
+        #[test]
+        fn peel_refuses_input_that_would_break_the_batch_protocol() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            assert!(repo.peel(&[], false).unwrap().is_empty());
+            for revision in ["HEAD\nHEAD", "HEAD ", "HEAD\tx", ""] {
+                assert!(
+                    repo.peel(&["HEAD".to_owned(), revision.to_owned()], false)
+                        .is_err(),
+                    "{revision:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn object_sizes_agree_with_batch_check_for_loose_and_packed_objects() {
+            let fixture = fixture();
+            let repo = &fixture.repo;
+            repo.run(["gc", "-q"]).unwrap();
+            let loose = blob(repo, &b"loose ".repeat(2000));
+            let tree = text(repo, &["rev-parse", "HEAD^{tree}"]);
+            assert!(
+                !repo
+                    .root
+                    .join(".git/objects")
+                    .join(&fixture.blob[..2])
+                    .join(&fixture.blob[2..])
+                    .exists()
+            );
+            let oids = vec![
+                loose.clone(),
+                fixture.blob.clone(),
+                fixture.second.clone(),
+                tree,
+                loose.clone(),
+            ];
+            let sizes = repo.object_sizes(&oids).unwrap();
+            assert_eq!(sizes.len(), oids.len());
+            for (oid, size) in oids.iter().zip(&sizes) {
+                let line = String::from_utf8(
+                    repo.run_bytes(
+                        [
+                            "cat-file",
+                            "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)",
+                        ],
+                        Some(format!("{oid}\n").as_bytes()),
+                    )
+                    .unwrap()
+                    .stdout,
+                )
+                .unwrap();
+                assert_eq!(
+                    format!(
+                        "{} {} {} {}\n",
+                        size.oid, size.kind, size.size, size.disk_size
+                    ),
+                    line
+                );
+                assert_eq!(&size.oid, oid);
+            }
+            assert_eq!((sizes[0].kind.as_str(), sizes[0].size), ("blob", 12000));
+            assert!(sizes[0].disk_size < sizes[0].size);
+            assert_eq!((sizes[1].kind.as_str(), sizes[1].size), ("blob", 2));
+            assert_eq!(sizes[2].kind, "commit");
+            assert_eq!(sizes[3].kind, "tree");
+
+            assert!(repo.object_sizes(&[]).unwrap().is_empty());
+            let missing = repo
+                .object_sizes(&[fixture.blob.clone(), ABSENT_OID.to_owned()])
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                missing,
+                format!("Git object {ABSENT_OID} is missing locally")
+            );
+            assert!(repo.object_sizes(&["HEAD".to_owned()]).is_err());
+        }
+
+        #[test]
+        fn unreplaced_object_ignores_replace_refs_in_both_object_formats() {
+            for format in ["sha1", "sha256"] {
+                let (_directory, repo) = init(format);
+                let content = blob(&repo, b"one\n\x00\xff");
+                stage(&repo, "100644", &content, b"file");
+                repo.run(["commit", "-q", "-m", "one"]).unwrap();
+                let one = text(&repo, &["rev-parse", "HEAD"]);
+                let other = blob(&repo, b"two\n");
+                stage(&repo, "100644", &other, b"file");
+                repo.run(["commit", "-q", "-m", "two"]).unwrap();
+                let two = text(&repo, &["rev-parse", "HEAD"]);
+                let tree = text(&repo, &["rev-parse", "HEAD^{tree}"]);
+                repo.run(["replace", &two, &one]).unwrap();
+                repo.run(["replace", &other, &content]).unwrap();
+
+                let stored = |kind: &str, oid: &str| {
+                    repo.run_bytes(["--no-replace-objects", "cat-file", kind, oid], None)
+                        .unwrap()
+                        .stdout
+                };
+                let replaced = |kind: &str, oid: &str| {
+                    repo.run_bytes(["cat-file", kind, oid], None)
+                        .unwrap()
+                        .stdout
+                };
+                assert_eq!(replaced("commit", &two), stored("commit", &one));
+                assert_ne!(replaced("commit", &two), stored("commit", &two));
+                assert_eq!(replaced("blob", &other), stored("blob", &content));
+
+                for (kind, oid) in [
+                    ("commit", &two),
+                    ("commit", &one),
+                    ("tree", &tree),
+                    ("blob", &other),
+                    ("blob", &content),
+                ] {
+                    let (found, body) = repo.unreplaced_object(oid).unwrap();
+                    assert_eq!(found, kind, "{format} {oid}");
+                    assert_eq!(body, stored(kind, oid), "{format} {oid}");
+                    assert_eq!(
+                        format!("{found}\n").into_bytes(),
+                        stored("-t", oid),
+                        "{format} {oid}"
+                    );
+                }
+                assert_eq!(repo.unreplaced_object(&other).unwrap().1, b"two\n");
+                repo.run(["tag", "-a", "-m", "v1", "v1", &one]).unwrap();
+                let tag = text(&repo, &["rev-parse", "refs/tags/v1"]);
+                assert_eq!(
+                    repo.unreplaced_object(&tag).unwrap(),
+                    ("tag".to_owned(), stored("tag", &tag))
+                );
+
+                let absent = "1".repeat(one.len());
+                assert!(
+                    repo.run_unchecked(["--no-replace-objects", "cat-file", "-t", &absent])
+                        .unwrap()
+                        .code
+                        != 0
+                );
+                assert_eq!(
+                    repo.unreplaced_object(&absent).unwrap_err().to_string(),
+                    format!("Git object {absent} is missing locally")
+                );
+                assert!(repo.unreplaced_object("HEAD").is_err());
+                assert!(repo.unreplaced_object(&one[..12]).is_err());
+            }
         }
     }
 

@@ -448,14 +448,13 @@ pub(crate) fn published_task_paths(
     if task.kind != TaskKind::Deliverable {
         return Ok(Vec::new());
     }
-    let listed = repo.run(["ls-tree", "-r", "-z", "--name-only", oid, "--"])?;
     let suffix = format!("/{TASK_MANIFEST_NAME}");
     let mut matches = Vec::new();
-    let paths = listed
-        .stdout
-        .split('\0')
+    let paths = repo
+        .list_tree(oid, &[], false, false)?
+        .iter()
+        .map(crate::git::TreeRecord::path_lossy)
         .filter(|path| path.ends_with(&suffix))
-        .map(str::to_owned)
         .collect::<Vec<_>>();
     for (manifest_path, raw) in repo.show_files(oid, &paths)? {
         let manifest: PublishedTaskIdentity = toml::from_str(&raw).map_err(|error| {
