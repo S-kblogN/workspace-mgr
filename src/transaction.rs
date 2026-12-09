@@ -955,7 +955,7 @@ fn check_storage_import_projection(repo: &GitRepo, index: &Path, base_oid: &str)
     )?;
     for entry in retained {
         let raw = String::from_utf8_lossy(&contents[&entry.oid]);
-        let document: serde_yaml::Value = serde_yaml::from_str(&raw).map_err(|_| {
+        let document: crate::yaml::Value = crate::yaml::from_str(&raw).map_err(|_| {
             Error::message(format!("invalid legacy storage metadata: {}", entry.path))
         })?;
         let unbound = document["outs"].as_sequence().is_some_and(|outputs| {

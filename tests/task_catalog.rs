@@ -250,10 +250,15 @@ fn human_list_is_compact_and_show_retains_structured_task_details() {
         ["task", "show", FIRST],
         &[("WORKSPACE_MGR_FORMAT", "human")],
     );
-    let report: serde_yaml::Value = serde_yaml::from_slice(&shown.stdout).unwrap();
-    assert_eq!(report["task"]["id"].as_str(), Some(FIRST));
-    assert_eq!(report["task"]["branch"].as_str(), Some("codex/analysis"));
-    assert_eq!(report["task"]["path"].as_str(), Some(FIRST));
+    // The whole report, byte for byte as `serde_yaml` 0.9.34 wrote it.
+    let root = std::fs::canonicalize(&fixture.seed).unwrap();
+    let root = root.display();
+    assert_eq!(
+        String::from_utf8(shown.stdout).unwrap(),
+        format!(
+            "repo: {root}\ntask:\n  archive_status: null\n  branch: codex/analysis\n  diagnostic: null\n  id: {FIRST}\n  kind: deliverable\n  manifest: {root}/{FIRST}/.workspace-mgr-task.toml\n  metadata: managed\n  name: {FIRST}\n  path: {FIRST}\n  placement: top-level\n  purpose: Resolve current task locations without mutation\n  scopes:\n  - {FIRST}\n  slug: analysis\n  title: Catalog analysis report\n"
+        )
+    );
 }
 
 #[test]

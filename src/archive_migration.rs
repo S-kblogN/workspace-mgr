@@ -453,8 +453,8 @@ fn rewrite_pointer_with_client(
         return atomic_write(&absolute, rendered.as_bytes());
     }
     // Legacy archive journals retain their original bytes until cancellation or migration.
-    let mut document: serde_yaml::Value =
-        serde_yaml::from_str(&raw).map_err(|source| Error::Yaml {
+    let mut document: crate::yaml::Value =
+        crate::yaml::from_str(&raw).map_err(|source| Error::Yaml {
             path: absolute.clone(),
             source,
         })?;
@@ -465,7 +465,7 @@ fn rewrite_pointer_with_client(
     for out in outs {
         if let Some(files) = out
             .get_mut("files")
-            .and_then(serde_yaml::Value::as_sequence_mut)
+            .and_then(crate::yaml::Value::as_sequence_mut)
         {
             for file in files {
                 replace_cloud(client, file, &entries[entry_index], receipt)?;
@@ -477,7 +477,7 @@ fn rewrite_pointer_with_client(
         }
     }
     let rendered =
-        serde_yaml::to_string(&document).map_err(|error| Error::message(error.to_string()))?;
+        crate::yaml::to_string(&document).map_err(|error| Error::message(error.to_string()))?;
     crate::archive_cancel::record_pointer_rewrite(repo, receipt, pointer, rendered.as_bytes())?;
     atomic_write(&absolute, rendered.as_bytes())
 }
@@ -659,7 +659,7 @@ fn copied_version_for_scope(
 
 fn replace_cloud(
     client: Option<&crate::native_s3::S3Client>,
-    value: &mut serde_yaml::Value,
+    value: &mut crate::yaml::Value,
     entry: &storage_metadata::PointerEntry,
     receipt: &Value,
 ) -> Result<()> {
@@ -959,13 +959,17 @@ mod tests {
         let raw = "meta:\n  owner: research\nouts:\n- md5: 0123456789abcdef0123456789abcdef\n  size: 19\n  hash: md5\n  path: artifact.bin\n  custom: retained\n  cloud:\n    workspace-mgr:\n      version_id: source-0\n      etag: old-etag\n      custom: retained\n    another-remote:\n      version_id: another-version\n";
         write(&repo, &pointer, raw);
         let migration = receipt("copied", &["artifact.bin"]);
-        let mut expected: serde_yaml::Value = serde_yaml::from_str(raw).unwrap();
+        let mut expected: crate::yaml::Value = crate::yaml::from_str(raw).unwrap();
         expected["outs"][0]["cloud"]["workspace-mgr"]["version_id"] = "destination-0".into();
         expected["outs"][0]["cloud"]["workspace-mgr"]["etag"] = "etag-0".into();
         rewrite_pointer(&repo, &pointer, &migration).unwrap();
         let first = fs::read_to_string(repo.root.join(&pointer)).unwrap();
         assert_eq!(
-            serde_yaml::from_str::<serde_yaml::Value>(&first).unwrap(),
+            first,
+            "meta:\n  owner: research\nouts:\n- md5: 0123456789abcdef0123456789abcdef\n  size: 19\n  hash: md5\n  path: artifact.bin\n  custom: retained\n  cloud:\n    workspace-mgr:\n      version_id: destination-0\n      etag: etag-0\n      custom: retained\n    another-remote:\n      version_id: another-version\n"
+        );
+        assert_eq!(
+            crate::yaml::from_str::<crate::yaml::Value>(&first).unwrap(),
             expected
         );
         rewrite_pointer(&repo, &pointer, &migration).unwrap();
@@ -993,12 +997,16 @@ mod tests {
         assert!(error.contains("no copied version"), "{error}");
         assert_eq!(fs::read_to_string(repo.root.join(&pointer)).unwrap(), raw);
         rewrite_pointer(&repo, &pointer, &migration).unwrap();
-        let mut expected: serde_yaml::Value = serde_yaml::from_str(raw).unwrap();
+        assert_eq!(
+            fs::read_to_string(repo.root.join(&pointer)).unwrap(),
+            "outs:\n- md5: 0123456789abcdef0123456789abcdef.dir\n  size: 31\n  nfiles: 2\n  hash: md5\n  path: data\n  cloud:\n    workspace-mgr:\n      version_id: aggregate-kept\n  files:\n  - relpath: a.bin\n    md5: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    size: 12\n    custom: retained\n    cloud:\n      workspace-mgr:\n        version_id: destination-0\n        etag: etag-0\n  - relpath: nested/b.bin\n    md5: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n    size: 19\n    cloud:\n      workspace-mgr:\n        version_id: destination-1\n        etag: etag-1\n"
+        );
+        let mut expected: crate::yaml::Value = crate::yaml::from_str(raw).unwrap();
         expected["outs"][0]["files"][1]["cloud"]["workspace-mgr"]["version_id"] =
             "destination-1".into();
         expected["outs"][0]["files"][1]["cloud"]["workspace-mgr"]["etag"] = "etag-1".into();
         assert_eq!(
-            serde_yaml::from_str::<serde_yaml::Value>(
+            crate::yaml::from_str::<crate::yaml::Value>(
                 &fs::read_to_string(repo.root.join(&pointer)).unwrap()
             )
             .unwrap(),

@@ -44,6 +44,38 @@ and each of them tells "no" and "absent" from a Git failure.
   "symbolic" (`branch cleanup`) or "no remote default branch" (`manage`).
 - `doctor` reports why a configured remote name is refused in
   `publication-remote`, instead of saying that the remote does not exist.
+- YAML is no longer read and written by `serde_yaml` and its `unsafe-libyaml`
+  (unmaintained, RUSTSEC-2024-0449). The syntax is parsed by `granit-parser`,
+  which has no `unsafe` code; scalar resolution, the reading of pointer
+  fields, and the writer are in this program and reproduce the old library.
+  Everything written is byte for byte what it was: human-format reports and
+  rewritten or normalized legacy pointers, including quoting, indentation and
+  number formatting. Legacy pointers as DVC and earlier releases write them
+  are read as before. The wording of YAML errors changes. These documents are
+  read differently, none of which DVC or this program writes:
+  - A document with an unescaped U+2028 or U+2029 is refused. Before, these
+    characters ended a line and were kept in a quoted or block scalar that ran
+    over them. A string that holds one is still written as before, and that
+    text is among the refused: a legacy pointer whose path holds one cannot be
+    normalized, imported or migrated. `"\u2028"` in a double-quoted scalar is
+    read as before.
+  - Refused now, read before: `#` directly after a quoted scalar (`'a'#c`),
+    which was a comment; `-` alone as an entry of a flow collection (`[-]`),
+    which was the string `-`; a block scalar header (`|`, `>`) on its own line
+    no more indented than the key or `-` it belongs to.
+  - Read now, refused before: a tab before the first token of a line or after
+    `- `, and a tab starting a line inside a block scalar; a byte order mark
+    before a document of more than one line (skipped, as it already was
+    before a one-line document) or at the start of a later line (part of the
+    text); a document that is only `...` (empty); a directive other than
+    `%YAML` and `%TAG` (ignored); `:` without a key in a block mapping
+    (`: v`, the key is null); in a flow collection, an entry that is only `:`
+    or `?`, a key without a value before the closing bracket (`{a:}`,
+    `[a:]`), a plain scalar starting with `?` or `:` (`{a: ?b}`, `[:a]`), and
+    a tag without a value (`[!a]`).
+  - Read otherwise: `[?a]` is the string `?a`, before a mapping with the key
+    `a`; in `&a: v` the anchor is named `a:` and the document is the string
+    `v`, before a mapping from null to `v`.
 - A repository that Git finds but cannot open (an unsupported repository
   format, a `.git` file Git cannot parse, an ownership Git does not trust) is
   reported as `cannot open the Git repository at <path>` with Git's reason,

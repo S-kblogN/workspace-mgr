@@ -31,7 +31,7 @@ pub enum Error {
     Yaml {
         path: PathBuf,
         #[source]
-        source: serde_yaml::Error,
+        source: crate::yaml::Error,
     },
 
     #[error("required command is not available: {0}")]
