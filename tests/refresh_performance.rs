@@ -9,6 +9,63 @@ fn managed_fixture() -> GitFixture {
     fixture
 }
 
+/// The arguments of every `git` process a command started, from the trace
+/// Git writes for it.
+fn started(trace: &std::path::Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "start")
+        .map(|event| {
+            event["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|arg| arg.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn count(commands: &[Vec<String>], name: &str) -> usize {
+    commands
+        .iter()
+        .filter(|argv| argv.iter().any(|arg| arg == name))
+        .count()
+}
+
+/// Refreshes the checkout with the given backend choice and gives what the
+/// command printed and the `git` processes it started. No `GIT_` variable of
+/// whoever runs the tests reaches the command: with some of them every read
+/// goes to `git`, and the two runs could not differ.
+fn refresh_traced(
+    checkout: &std::path::Path,
+    backend: &str,
+) -> (serde_json::Value, Vec<Vec<String>>) {
+    let trace = checkout.with_extension("trace.jsonl");
+    let mut command = binary_command();
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .arg("refresh")
+        .current_dir(checkout)
+        .env("WORKSPACE_MGR_FORMAT", "json")
+        .env("WORKSPACE_MGR_GIT_BACKEND", backend)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (json(&output), started(&trace))
+}
+
 #[test]
 fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
     let fixture = managed_fixture();
@@ -30,66 +87,78 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
     }
     fixture.commit_seed("Add many literal paths");
     fixture.clone_shared();
+    // A second checkout of the same commit, refreshed with every read
+    // answered by `git`.
+    let forced = fixture.root.join("forced");
+    let clone = [
+        "clone",
+        fixture.remote.to_str().unwrap(),
+        forced.to_str().unwrap(),
+    ];
+    command(&fixture.root, "git", clone);
+    configure_git(&forced);
     for path in &paths {
         std::fs::write(fixture.seed.join(path), "after\n").unwrap();
     }
     fixture.commit_seed("Change many literal paths");
-    std::fs::write(fixture.shared.join(&paths[0]), "local overlay\n").unwrap();
-    let trace = fixture.root.join("refresh-trace.jsonl");
-    let refreshed = workspace_env(
-        &fixture.shared,
-        ["refresh"],
-        &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
-    );
-    assert_eq!(json(&refreshed)["status"], "updated");
-    assert_eq!(
-        std::fs::read_to_string(fixture.shared.join(&paths[0])).unwrap(),
-        "local overlay\n"
-    );
-    for path in &paths[1..] {
+    for checkout in [&fixture.shared, &forced] {
+        std::fs::write(checkout.join(&paths[0]), "local overlay\n").unwrap();
+    }
+    let (mut refreshed, commands) = refresh_traced(&fixture.shared, "auto");
+    let (mut by_git, commands_of_git) = refresh_traced(&forced, "git");
+    assert_eq!(refreshed["status"], "updated");
+    // Each output names its own checkout.
+    for (output, checkout) in [(&mut refreshed, &fixture.shared), (&mut by_git, &forced)] {
+        let named = output.as_object_mut().unwrap().remove("repo").unwrap();
+        let named = std::path::PathBuf::from(named.as_str().unwrap());
+        assert_eq!(named, checkout.canonicalize().unwrap());
+    }
+    assert_eq!(refreshed, by_git);
+    for checkout in [&fixture.shared, &forced] {
         assert_eq!(
-            std::fs::read_to_string(fixture.shared.join(path)).unwrap(),
-            "after\n",
-            "{path:?}"
+            std::fs::read_to_string(checkout.join(&paths[0])).unwrap(),
+            "local overlay\n"
+        );
+        for path in &paths[1..] {
+            assert_eq!(
+                std::fs::read_to_string(checkout.join(path)).unwrap(),
+                "after\n",
+                "{path:?}"
+            );
+        }
+        assert!(
+            git(checkout, ["diff", "--cached", "--name-only"])
+                .stdout
+                .is_empty()
         );
     }
-    let commands = std::fs::read_to_string(trace)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == "start")
-        .map(|event| {
-            event["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|arg| arg.as_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let count = |name: &str| {
-        commands
-            .iter()
-            .filter(|argv| argv.iter().any(|arg| arg == name))
-            .count()
+    for commands in [&commands, &commands_of_git] {
+        assert!(
+            (2..=3).contains(&count(commands, "hash-object")),
+            "hashes must use bounded batches: {commands:?}"
+        );
+        assert_eq!(
+            count(commands, "checkout-index"),
+            1,
+            "materialization must use NUL stdin"
+        );
+        assert!(
+            count(commands, "ls-tree") < 20,
+            "tree lookups must not spawn once per file"
+        );
+    }
+    // The reads the library answers start no `git` process.
+    let reads = |commands: &[Vec<String>]| {
+        ["ls-tree", "cat-file", "rev-parse"].map(|name| count(commands, name))
     };
+    let (library, subprocess) = (reads(&commands), reads(&commands_of_git));
     assert!(
-        (2..=3).contains(&count("hash-object")),
-        "hashes must use bounded batches: {commands:?}"
-    );
-    assert_eq!(
-        count("checkout-index"),
-        1,
-        "materialization must use NUL stdin"
-    );
-    assert!(
-        count("ls-tree") < 20,
-        "tree lookups must not spawn once per file"
-    );
-    assert!(
-        git(&fixture.shared, ["diff", "--cached", "--name-only"])
-            .stdout
-            .is_empty()
+        library
+            .iter()
+            .zip(subprocess)
+            .all(|(library, git)| *library <= git)
+            && library.iter().sum::<usize>() < subprocess.iter().sum(),
+        "the library answered no read: {library:?} against {subprocess:?}\n{commands:?}"
     );
 }
 

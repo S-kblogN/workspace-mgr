@@ -378,7 +378,7 @@ fn a_long_history_is_left_to_git() {
 }
 
 /// A replace ref that gives a commit other parents changes the history
-/// `git` walks, as does a grafts file.
+/// `git` walks, as do a grafts file and a `shallow` file.
 #[test]
 fn a_grafted_history_is_left_to_git() {
     for format in FORMATS {
@@ -399,6 +399,16 @@ fn a_grafted_history_is_left_to_git() {
         fs::write(grafts.root.join(".git/info/grafts"), graft).unwrap();
         let doubt = or_doubt(library_route(), "grafts file");
         assert_eq!(ask(&grafts, doubt, side, merge), grafted, "{format}");
+
+        // A history cut at a commit whose parents are all stored.
+        let cut = lab.copy("shallow-file");
+        fs::write(cut.root.join(".git/shallow"), format!("{merge}\n")).unwrap();
+        let doubt = or_doubt(library_route(), SHALLOW);
+        assert_eq!(
+            ask(&cut, doubt, side, merge),
+            (Ok(false), Ok(None)),
+            "{format}"
+        );
     }
 }
 

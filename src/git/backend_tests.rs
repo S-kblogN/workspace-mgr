@@ -14,6 +14,7 @@ use super::{BACKEND_VARIABLE, Choice, GitRepo, Helper, Route, routes, with_backe
 use crate::error::Result;
 
 mod ancestry;
+mod environment;
 mod objects;
 mod paths;
 mod refs;
@@ -814,6 +815,8 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
         assert!(error.contains("must be `git` or `auto`"), "{error}");
         assert!(error.contains(&format!("{value:?}")), "{error}");
     }
-    assert!(super::MOVED.contains(&Helper::NameValidation));
+    // Every query that has a library body, and not the probe of the tests.
+    assert_eq!(super::MOVED.len(), 15);
+    assert!(super::MOVED.contains(&Helper::IsAncestor));
     assert!(!super::MOVED.contains(&Helper::Probe));
 }

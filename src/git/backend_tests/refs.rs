@@ -1327,6 +1327,31 @@ fn a_namespace_sends_ref_reads_to_git() {
     }
 }
 
+/// The library checks `HEAD` when it opens a repository. Should the file be
+/// gone when the question is asked, it has not read that `HEAD` holds an id
+/// or that it is no symbolic ref.
+#[test]
+fn a_head_that_is_gone_after_the_opening_is_no_answer() {
+    if library::environment().is_some() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    for detached in [false, true] {
+        let repo = lab.copy(if detached { "gone-detached" } else { "gone" });
+        if detached {
+            git(&repo, ["update-ref", "--no-deref", "HEAD", lab.id("first")]);
+        }
+        let opened = library::Repo::open(&repo.root, Purpose::Replaced)
+            .unwrap_or_else(|doubt| panic!("{}", doubt.0));
+        fs::remove_file(repo.root.join(".git/HEAD")).unwrap();
+        let doubt = |answer: library::Answer<Option<String>>| answer.unwrap_err().0;
+        let missing = "the library does not find the ref";
+        assert_eq!(doubt(opened.current_branch()), missing);
+        assert_eq!(doubt(opened.symbolic_target("HEAD")), missing);
+        assert_eq!(doubt(opened.ref_id("HEAD").map(Some)), missing);
+    }
+}
+
 /// A listing must not leave out a ref that exists, and the library's would
 /// when the refs are packed while it lists them.
 #[test]

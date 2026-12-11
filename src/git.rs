@@ -79,8 +79,6 @@ pub(crate) struct ObjectSize {
 
 /// The queries that have a body in the Git library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// Each query's body arrives with its own change.
-#[allow(dead_code)]
 enum Helper {
     NameValidation,
     ObjectTypes,
@@ -101,10 +99,21 @@ enum Helper {
     Probe,
 }
 
-/// The queries the library answers by default. The others have a library
-/// body that only the tests run.
+/// The queries the library answers by default. One that is not listed has a
+/// library body that only the tests run.
 const MOVED: &[Helper] = &[
     Helper::NameValidation,
+    Helper::ObjectTypes,
+    Helper::Blobs,
+    Helper::UnreplacedObject,
+    Helper::OptionalOid,
+    Helper::SymbolicTarget,
+    Helper::CurrentBranch,
+    Helper::TreeEntries,
+    Helper::FileIds,
+    Helper::ListTree,
+    Helper::Peel,
+    Helper::IsAncestor,
     Helper::MergeBase,
     Helper::Directories,
     Helper::Discover,

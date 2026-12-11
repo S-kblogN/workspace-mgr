@@ -541,6 +541,10 @@ fn archive_environment(gh: &Path) -> Vec<(String, String)> {
             "PATH".to_owned(),
             std::env::join_paths(paths).unwrap().into_string().unwrap(),
         ));
+        // The guard sees a read only as a `git` process. Which reads a
+        // command asks for does not depend on who answers them, so the
+        // guarded commands have every read answered by `git`.
+        environment.push(("WORKSPACE_MGR_GIT_BACKEND".to_owned(), "git".to_owned()));
     }
     environment
 }

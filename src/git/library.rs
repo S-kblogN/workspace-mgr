@@ -6,9 +6,6 @@
 //! process would be: no handle is kept, so nothing read here can be stale and
 //! nothing is shared between threads.
 
-// Most of this is first called by the queries that move here next.
-#![allow(dead_code)]
-
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -189,6 +186,7 @@ impl Repo {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn object_format(&self) -> Answer<&'static str> {
         match self.inner.object_hash() {
             gix::hash::Kind::Sha1 => Ok("sha1"),
@@ -607,6 +605,8 @@ impl Repo {
     pub(super) fn symbolic_target(&self, name: &str) -> Answer<Option<String>> {
         Ok(match self.chain_end(name)? {
             End::Symbolic(last) => Some(last),
+            // A directory without `HEAD` is no repository to `git`.
+            End::Missing if name == "HEAD" => return doubt(NO_REF),
             End::Direct | End::Missing => None,
         })
     }
