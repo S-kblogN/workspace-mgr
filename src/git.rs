@@ -77,6 +77,23 @@ pub(crate) struct ObjectSize {
     pub disk_size: u64,
 }
 
+/// Whether Git's refusal to find a top level says there is no repository
+/// here, as opposed to one it cannot open.
+///
+/// Git runs with LC_MESSAGES=C, so these texts do not depend on the user's
+/// language. A `.git` file whose directory is gone or is not a repository is
+/// "not a git repository" in Git 2.54 and "gitfile does not point to a valid
+/// repository" in Git 2.56: the same condition, reworded.
+fn says_no_repository(stderr: &str) -> bool {
+    [
+        "not a git repository",
+        "must be run in a work tree",
+        "gitfile does not point to a valid repository",
+    ]
+    .iter()
+    .any(|marker| stderr.contains(marker))
+}
+
 /// The queries that have a body in the Git library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Helper {
@@ -310,12 +327,7 @@ impl GitRepo {
         if output.success() {
             return Ok(Self::at(output.stdout.trim()));
         }
-        // Git runs with LC_MESSAGES=C, so these two texts do not depend on
-        // the user's language.
-        let absent = ["not a git repository", "must be run in a work tree"]
-            .iter()
-            .any(|marker| output.stderr.contains(marker));
-        Err(Error::message(if absent {
+        Err(Error::message(if says_no_repository(&output.stderr) {
             format!("not inside a Git repository: {}", candidate.display())
         } else {
             format!(
@@ -4229,6 +4241,29 @@ mod tests {
             listed
         }
 
+        /// The wordings of every Git release, whichever one runs the tests.
+        #[test]
+        fn no_repository_is_read_from_each_wording_git_has_used() {
+            for absent in [
+                "fatal: not a git repository (or any of the parent directories): .git",
+                "fatal: not a git repository: (null)",
+                "fatal: not a git repository: /base/orphaned/.git",
+                "fatal: gitfile does not point to a valid repository: /base/orphaned/.git",
+                "fatal: this operation must be run in a work tree",
+            ] {
+                assert!(says_no_repository(absent), "{absent}");
+            }
+            for broken in [
+                "fatal: invalid gitfile format: /base/garbage/.git",
+                "fatal: no path in gitfile: /base/garbage/.git",
+                "fatal: error opening '/base/locked/.git': Permission denied",
+                "fatal: Expected git repo version <= 1, found 99",
+                "",
+            ] {
+                assert!(!says_no_repository(broken), "{broken}");
+            }
+        }
+
         #[test]
         fn discover_tells_no_repository_from_one_that_cannot_be_opened() {
             let (_guard, base) = directory();
@@ -4239,7 +4274,8 @@ mod tests {
             GitRepo::at(&base)
                 .run(["init", "-q", "--bare", "-b", "main", "bare.git"])
                 .unwrap();
-            // Git says the same for a `.git` file whose directory is gone.
+            // A `.git` file whose directory is gone is no repository either,
+            // in whichever of its two wordings this Git uses.
             let orphaned = base.join("orphaned");
             fs::create_dir(&orphaned).unwrap();
             fs::write(

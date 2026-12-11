@@ -174,8 +174,8 @@ pub(crate) fn import_manifest(
     .validate()?;
     let parent = Path::new(origin).parent().unwrap_or(Path::new(""));
     let object = repo_path(&to_slash(&parent.join(&out.path)), "legacy output object")?;
-    let document: serde_yaml::Value =
-        serde_yaml::from_str(raw).map_err(|_| Error::message("invalid legacy pointer"))?;
+    let document: crate::yaml::Value =
+        crate::yaml::from_str(raw).map_err(|_| Error::message("invalid legacy pointer"))?;
     let modern = document["outs"][0].get("hash").is_some();
     let mut sizes = BTreeMap::new();
     let mut objects = Vec::new();

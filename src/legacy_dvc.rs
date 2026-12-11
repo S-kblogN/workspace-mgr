@@ -2,9 +2,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::yaml::Value;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value;
 use std::collections::BTreeSet;
 
 use crate::error::{Error, Result};
@@ -48,14 +48,14 @@ fn version(cloud: Option<&Value>) -> (Option<String>, Option<String>) {
         .and_then(|remote| remote.get(name))
     {
         Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
-        Some(Value::Number(value)) => Some(value.to_string()),
-        _ => None,
+        Some(value) => value.number_text(),
+        None => None,
     };
     (field("version_id"), field("etag"))
 }
 
 pub(crate) fn parse_document(raw: &str, origin: &str) -> Result<PointerDocument> {
-    let document: Document = serde_yaml::from_str(raw).map_err(|error| {
+    let document: Document = crate::yaml::from_str(raw).map_err(|error| {
         Error::message(format!("invalid legacy DVC metadata {origin}: {error}"))
     })?;
     Ok(PointerDocument {
@@ -128,7 +128,7 @@ pub(crate) fn normalize_remote_binding(
     let Some(selected) = selected.filter(|name| *name != "workspace-mgr") else {
         return Ok(raw.to_owned());
     };
-    let mut document: Value = serde_yaml::from_str(raw)
+    let mut document: Value = crate::yaml::from_str(raw)
         .map_err(|_| Error::message(format!("invalid legacy pointer {origin:?}")))?;
     if let Some(outputs) = document.get_mut("outs").and_then(Value::as_sequence_mut) {
         for output in outputs {
@@ -140,7 +140,7 @@ pub(crate) fn normalize_remote_binding(
             }
         }
     }
-    serde_yaml::to_string(&document)
+    crate::yaml::to_string(&document)
         .map_err(|_| Error::message("cannot normalize selected legacy storage remote"))
 }
 
@@ -149,14 +149,16 @@ fn normalize_remote_row(row: &mut Value, selected: &str, origin: &str) -> Result
         let cloud = cloud
             .as_mapping_mut()
             .ok_or_else(|| Error::message(format!("invalid remote binding in {origin:?}")))?;
-        let key = Value::String(selected.into());
-        if cloud.len() != 1 || !cloud.contains_key(&key) {
-            return Err(Error::message(format!(
-                "legacy pointer {origin:?} has cloud bindings outside its selected remote"
-            )));
+        match cloud.as_mut_slice() {
+            [(name, _)] if name.as_str() == Some(selected) => {
+                *name = Value::String("workspace-mgr".into());
+            }
+            _ => {
+                return Err(Error::message(format!(
+                    "legacy pointer {origin:?} has cloud bindings outside its selected remote"
+                )));
+            }
         }
-        let binding = cloud.remove(&key).expect("selected cloud binding");
-        cloud.insert(Value::String("workspace-mgr".into()), binding);
     }
     if let Some(remote) = row.get_mut("remote") {
         if remote.as_str() != Some(selected) {
@@ -255,7 +257,7 @@ pub(crate) fn selected_remote(
 }
 
 pub(crate) fn hash_algorithm(raw: &str, origin: &str) -> Result<String> {
-    let yaml: Value = serde_yaml::from_str(raw).map_err(|error| {
+    let yaml: Value = crate::yaml::from_str(raw).map_err(|error| {
         Error::message(format!("invalid legacy DVC metadata {origin}: {error}"))
     })?;
     let outputs = yaml["outs"]
@@ -404,18 +406,26 @@ pub(crate) fn import_manifest_with_remote_inventory(
         .and_then(|out| out.md5)
         .ok_or_else(|| Error::message("legacy output has no MD5 checksum"))?;
     let mut yaml: Value =
-        serde_yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
-    let out = &mut yaml["outs"][0];
+        crate::yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
+    let unavailable = || Error::message("legacy output is not a mapping");
+    let out = yaml
+        .get_mut("outs")
+        .and_then(Value::as_sequence_mut)
+        .and_then(|outputs| outputs.first_mut())
+        .ok_or_else(unavailable)?;
     if digest.ends_with(".dir") {
         if let Some(bytes) = directory_bytes {
             let files = parse_directory_manifest(bytes, &digest)?;
             if out.get("files").is_none() {
-                out["files"] = serde_yaml::to_value(files)
+                let files = crate::yaml::to_string(&files)
+                    .map_err(|error| Error::message(error.to_string()))?;
+                *out.entry("files").ok_or_else(unavailable)? = crate::yaml::from_str(&files)
                     .map_err(|error| Error::message(error.to_string()))?;
             }
         }
-        let files = out["files"]
-            .as_sequence_mut()
+        let files = out
+            .get_mut("files")
+            .and_then(Value::as_sequence_mut)
             .ok_or_else(|| Error::message("legacy directory remote inventory is unavailable"))?;
         let mut total_size = 0u64;
         for file in files {
@@ -433,7 +443,7 @@ pub(crate) fn import_manifest_with_remote_inventory(
                     "legacy directory entry physical size differs from remote HEAD",
                 ));
             }
-            file["size"] = size.into();
+            *file.entry("size").ok_or_else(unavailable)? = Value::Unsigned(size);
             total_size = total_size
                 .checked_add(size)
                 .ok_or_else(|| Error::message("legacy directory physical size overflows"))?;
@@ -446,7 +456,7 @@ pub(crate) fn import_manifest_with_remote_inventory(
                 "legacy directory aggregate physical size differs from remote HEAD inventory",
             ));
         }
-        out["size"] = total_size.into();
+        *out.entry("size").ok_or_else(unavailable)? = Value::Unsigned(total_size);
     } else {
         let path = out["path"]
             .as_str()
@@ -462,10 +472,10 @@ pub(crate) fn import_manifest_with_remote_inventory(
                 "legacy file physical size differs from remote HEAD",
             ));
         }
-        out["size"] = size.into();
+        *out.entry("size").ok_or_else(unavailable)? = Value::Unsigned(size);
     }
     let resolved =
-        serde_yaml::to_string(&yaml).map_err(|error| Error::message(error.to_string()))?;
+        crate::yaml::to_string(&yaml).map_err(|error| Error::message(error.to_string()))?;
     import_manifest_inner(&resolved, origin, Some(root))
 }
 
@@ -536,23 +546,15 @@ pub(crate) fn cas_key_candidates(digest: &str, algorithm: &str) -> Result<Vec<St
 fn import_manifest_inner(raw: &str, origin: &str, root: Option<&Path>) -> Result<Manifest> {
     let algorithm = hash_algorithm(raw, origin)?;
     let yaml: Value =
-        serde_yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
-    for key in yaml
-        .as_mapping()
-        .into_iter()
-        .flat_map(|mapping| mapping.keys())
-    {
+        crate::yaml::from_str(raw).map_err(|error| Error::message(error.to_string()))?;
+    for key in yaml.keys() {
         if !matches!(key.as_str(), Some("outs")) {
             return Err(Error::message(format!(
                 "unsupported legacy DVC document field: {origin}"
             )));
         }
     }
-    for key in yaml["outs"][0]
-        .as_mapping()
-        .into_iter()
-        .flat_map(|mapping| mapping.keys())
-    {
+    for key in yaml["outs"][0].keys() {
         if !matches!(
             key.as_str(),
             Some(
@@ -576,10 +578,10 @@ fn import_manifest_inner(raw: &str, origin: &str, root: Option<&Path>) -> Result
     }
     let validate_cloud = |value: &Value| -> Result<()> {
         if let Some(cloud) = value.get("cloud") {
-            let mapping = cloud
-                .as_mapping()
-                .ok_or_else(|| Error::message("invalid legacy cloud version mapping"))?;
-            if mapping
+            if cloud.as_mapping().is_none() {
+                return Err(Error::message("invalid legacy cloud version mapping"));
+            }
+            if cloud
                 .keys()
                 .any(|key| key.as_str() != Some("workspace-mgr"))
             {
@@ -588,10 +590,10 @@ fn import_manifest_inner(raw: &str, origin: &str, root: Option<&Path>) -> Result
                 ));
             }
             if let Some(remote) = cloud.get("workspace-mgr") {
-                let fields = remote
-                    .as_mapping()
-                    .ok_or_else(|| Error::message("invalid legacy exact version binding"))?;
-                if fields
+                if remote.as_mapping().is_none() {
+                    return Err(Error::message("invalid legacy exact version binding"));
+                }
+                if remote
                     .keys()
                     .any(|key| !matches!(key.as_str(), Some("version_id" | "etag")))
                 {
@@ -600,7 +602,10 @@ fn import_manifest_inner(raw: &str, origin: &str, root: Option<&Path>) -> Result
                     ));
                 }
                 if !matches!(remote.get("version_id"), Some(Value::String(id)) if !id.is_empty())
-                    && !matches!(remote.get("version_id"), Some(Value::Number(_)))
+                    && remote
+                        .get("version_id")
+                        .and_then(Value::number_text)
+                        .is_none()
                 {
                     return Err(Error::message(
                         "legacy cloud binding has no valid exact version ID",
@@ -623,11 +628,7 @@ fn import_manifest_inner(raw: &str, origin: &str, root: Option<&Path>) -> Result
         .into_iter()
         .flatten()
     {
-        for key in file
-            .as_mapping()
-            .into_iter()
-            .flat_map(|mapping| mapping.keys())
-        {
+        for key in file.keys() {
             if !matches!(
                 key.as_str(),
                 Some("relpath" | "md5" | "size" | "cloud" | "remote")
@@ -993,6 +994,210 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn file(
+        relpath: &str,
+        md5: &str,
+        size: u64,
+        version: Option<(&str, &str)>,
+    ) -> PointerFileVersion {
+        PointerFileVersion {
+            relpath: relpath.into(),
+            md5: Some(md5.into()),
+            size: Some(size),
+            version_id: version.map(|(id, _)| id.into()),
+            etag: version.map(|(_, etag)| etag.into()),
+            verification: None,
+        }
+    }
+
+    fn output(
+        path: &str,
+        md5: &str,
+        size: Option<u64>,
+        version: Option<(&str, &str)>,
+    ) -> PointerOutput {
+        PointerOutput {
+            path: path.into(),
+            md5: Some(md5.into()),
+            size,
+            version_id: version.map(|(id, _)| id.into()),
+            etag: version.map(|(_, etag)| etag.into()),
+            verification: None,
+            files: None,
+        }
+    }
+
+    #[test]
+    fn pointers_of_every_written_shape_read_to_their_values() {
+        const A: &str = "0cc175b9c0f1b6a831c399e269772661";
+        const DIGITS: &str = "01234567890123456789012345678901";
+        const NUMBER: &str = "12345678901234567890123456789012";
+        const EXPONENT: &str = "1234567890123456e789012345678901";
+        let cases = [
+            // DVC 2: no hash field, keys in DVC's order.
+            (
+                format!("outs:\n- md5: {A}\n  size: 1\n  path: a.bin\n"),
+                vec![output("a.bin", A, Some(1), None)],
+            ),
+            // DVC 3, with fields this program does not use.
+            (
+                format!(
+                    "md5: {A}\nfrozen: true\nmeta:\n  owner: research\ndesc: |\n  two\n  lines\nouts:\n- md5: {A}\n  size: 5000000000\n  hash: md5\n  path: large.bin\n  isexec: true\n"
+                ),
+                vec![output("large.bin", A, Some(5_000_000_000), None)],
+            ),
+            // DVC's cloud versioning; an ETag of digits is written quoted.
+            (
+                format!(
+                    "outs:\n- md5: {A}\n  size: 18446744073709551615\n  hash: md5\n  path: data file (1).bin\n  cloud:\n    workspace-mgr:\n      etag: '{DIGITS}'\n      version_id: Zk9.pS_x3\n"
+                ),
+                vec![output(
+                    "data file (1).bin",
+                    A,
+                    Some(u64::MAX),
+                    Some(("Zk9.pS_x3", DIGITS)),
+                )],
+            ),
+            // A directory recorded by its aggregate.
+            (
+                format!(
+                    "outs:\n- md5: {A}.dir\n  size: 31\n  nfiles: 2\n  hash: md5\n  path: data\n"
+                ),
+                vec![output("data", &format!("{A}.dir"), Some(31), None)],
+            ),
+            // A directory recorded by its files, as this program wrote it.
+            (
+                format!(
+                    "outs:\n- md5: {A}.dir\n  size: 3\n  nfiles: 2\n  hash: md5\n  path: data\n  files:\n  - relpath: a\n    md5: {A}\n    size: 1\n    cloud:\n      workspace-mgr:\n        etag: {A}\n        version_id: 'null'\n  - relpath: \"sub dir/\\u65E5\\u672C.bin\"\n    md5: '{NUMBER}'\n    size: 2\n"
+                ),
+                vec![PointerOutput {
+                    files: Some(vec![
+                        file("a", A, 1, Some(("null", A))),
+                        file("sub dir/\u{65e5}\u{672c}.bin", NUMBER, 2, None),
+                    ]),
+                    ..output("data", &format!("{A}.dir"), Some(3), None)
+                }],
+            ),
+            // Checksums, paths and version IDs that look like other types,
+            // quoted by the writer or not.
+            (
+                format!(
+                    "outs:\n- md5: '{DIGITS}'\n  size: 0\n  path: 'yes'\n  cloud:\n    workspace-mgr:\n      etag: \"{EXPONENT}\"\n      version_id: '123'\n- md5: {DIGITS}\n  path: yes\n  cloud:\n    workspace-mgr:\n      version_id: 0123\n- md5: {EXPONENT}\n  path: null\n  cloud:\n    workspace-mgr:\n      version_id: 123\n- md5: {NUMBER}\n  path: ~\n- md5: 'null'\n  path: 1.50\n  size: 7\n"
+                ),
+                vec![
+                    output("yes", DIGITS, Some(0), Some(("123", EXPONENT))),
+                    PointerOutput {
+                        version_id: Some("0123".into()),
+                        ..output("yes", DIGITS, None, None)
+                    },
+                    PointerOutput {
+                        version_id: Some("123".into()),
+                        ..output("null", EXPONENT, None, None)
+                    },
+                    output("~", NUMBER, None, None),
+                    output("1.50", "null", Some(7), None),
+                ],
+            ),
+            // Flow style, a document marker, comments and CRLF line ends.
+            (
+                format!(
+                    "# pointer\r\n---\r\nouts: [{{\"md5\": \"{A}\", \"size\": 1, \"path\": \"a.bin\"}}] # one\r\n"
+                ),
+                vec![output("a.bin", A, Some(1), None)],
+            ),
+            ("outs: []\n".to_owned(), Vec::new()),
+            ("wdir: .\n".to_owned(), Vec::new()),
+        ];
+        for (raw, outs) in cases {
+            assert_eq!(
+                parse_document(&raw, "pointer.dvc").unwrap(),
+                PointerDocument { outs },
+                "{raw}"
+            );
+        }
+        for raw in [
+            "outs:\n- md5: a\n",
+            "outs:\n- path: a\n  size: -1\n",
+            "outs:\n- path: a\n  size: 1.5\n",
+            "outs:\n- path: [a]\n",
+            "outs:\n  path: a\n",
+            "outs:\n- path: a\n  path: b\n",
+            "outs:\n- path: a\n   md5: b\n",
+            "outs: [",
+        ] {
+            assert!(parse_document(raw, "pointer.dvc").is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_rewritten_pointer_keeps_unknown_keys_their_order_and_string_values() {
+        let raw = "meta:\n  note: 'yes'\n  count: 3\n  ratio: 0.5\n  flags: [true, ~, 'null']\nouts:\n- path: 'on'\n  md5: '01234567890123456789012345678901'\n  size: 5000000000\n  custom: '1e5'\n  remote: research-data\n  cloud:\n    research-data:\n      version_id: '123'\n      etag: '0123'\n      extra: \"a\\nb\"\n  hash: md5\nwdir: .\n";
+        let written = normalize_remote_binding(raw, "pointer.dvc", Some("research-data")).unwrap();
+        let expected = raw
+            .replace("remote: research-data", "remote: workspace-mgr")
+            .replace("    research-data:", "    workspace-mgr:");
+        assert_eq!(
+            crate::yaml::from_str::<Value>(&written).unwrap(),
+            crate::yaml::from_str::<Value>(&expected).unwrap()
+        );
+        assert_eq!(
+            parse_document(&written, "pointer.dvc").unwrap(),
+            PointerDocument {
+                outs: vec![output(
+                    "on",
+                    "01234567890123456789012345678901",
+                    Some(5_000_000_000),
+                    Some(("123", "0123"))
+                )]
+            }
+        );
+        // The strings that another reader would take for a boolean, a number
+        // or null are still quoted.
+        for quoted in [
+            "\"yes\"", "\"null\"", "\"on\"", "\"1e5\"", "\"123\"", "\"0123\"",
+        ] {
+            assert!(written.contains(quoted), "{quoted} in {written}");
+        }
+        assert!(
+            written.contains("\"01234567890123456789012345678901\""),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn a_checksum_written_plain_with_an_overflowing_exponent_stays_text() {
+        // Releases up to 0.8.15 wrote such a string without quotes.
+        const EXPONENT: &str = "1234567890123456e789012345678901";
+        let raw = format!(
+            "outs:\n- md5: {EXPONENT}\n  size: 1\n  hash: md5\n  path: a.bin\n  note: 1e400\n  remote: research-data\n  cloud:\n    research-data:\n      etag: {EXPONENT}\n      version_id: 12345678e12345678901234567890123\n"
+        );
+        let written = normalize_remote_binding(&raw, "pointer.dvc", Some("research-data")).unwrap();
+        assert_eq!(
+            written,
+            format!(
+                "outs:\n- md5: \"{EXPONENT}\"\n  size: 1\n  hash: md5\n  path: a.bin\n  note: \"1e400\"\n  remote: workspace-mgr\n  cloud:\n    workspace-mgr:\n      etag: \"{EXPONENT}\"\n      version_id: \"12345678e12345678901234567890123\"\n"
+            )
+        );
+        for pointer in [raw.replace("research-data", "workspace-mgr"), written] {
+            assert_eq!(
+                parse_document(&pointer, "pointer.dvc").unwrap(),
+                PointerDocument {
+                    outs: vec![output(
+                        "a.bin",
+                        EXPONENT,
+                        Some(1),
+                        Some(("12345678e12345678901234567890123", EXPONENT))
+                    )]
+                }
+            );
+            let known: String = pointer
+                .split_inclusive('\n')
+                .filter(|line| !line.contains("note:"))
+                .collect();
+            import_manifest(&known, "pointer.dvc").unwrap();
+        }
     }
 
     #[test]

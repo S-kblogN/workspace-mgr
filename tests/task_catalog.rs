@@ -250,7 +250,7 @@ fn human_list_is_compact_and_show_retains_structured_task_details() {
         ["task", "show", FIRST],
         &[("WORKSPACE_MGR_FORMAT", "human")],
     );
-    let report: serde_yaml::Value = serde_yaml::from_slice(&shown.stdout).unwrap();
+    let report: Value = serde_saphyr::from_slice(&shown.stdout).unwrap();
     assert_eq!(report["task"]["id"].as_str(), Some(FIRST));
     assert_eq!(report["task"]["branch"].as_str(), Some("codex/analysis"));
     assert_eq!(report["task"]["path"].as_str(), Some(FIRST));
