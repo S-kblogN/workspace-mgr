@@ -3164,8 +3164,7 @@ fn managed_since_fork_point(
 }
 
 fn stage_config_content(repo: &GitRepo, index: &Path, mode: &str, content: &str) -> Result<()> {
-    let blob = repo.run_bytes(["hash-object", "-w", "--stdin"], Some(content.as_bytes()))?;
-    let blob = String::from_utf8_lossy(&blob.stdout).trim().to_owned();
+    let blob = repo.write_blob(content.as_bytes())?;
     stage_config_entry(repo, index, mode, &blob)
 }
 

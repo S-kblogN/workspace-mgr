@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use super::facts::Facts;
+
 /// Why the library does not answer. It is never shown to the user: the answer
 /// and any error then come from `git`.
 #[derive(Debug)]
@@ -375,6 +377,25 @@ impl Repo {
         Ok(Ok(()))
     }
 
+    /// The object directories of the repository, when every pack in them
+    /// passes the checks `git` makes when it opens one.
+    fn sound_packs(&self) -> Answer<Vec<PathBuf>> {
+        let store = self.inner.objects.store_ref();
+        let mut directories = vec![store.path().to_path_buf()];
+        directories.extend(store.alternate_db_paths()?);
+        let hash = self.inner.object_hash();
+        let unsound = self.packs_unsound.get_or_init(|| {
+            directories
+                .iter()
+                .find_map(|directory| packs_are_sound(&directory.join("pack"), hash).err())
+                .map(|doubt| doubt.0)
+        });
+        match unsound {
+            Some(reason) => doubt(reason),
+            None => Ok(directories),
+        }
+    }
+
     fn vouch_content(&self, id: &gix::oid, kind: gix::objs::Kind, data: &[u8]) -> Answer<()> {
         self.vouch(id, kind, data.len() as u64, Some(data))
     }
@@ -394,18 +415,7 @@ impl Repo {
         size: u64,
         data: Option<&[u8]>,
     ) -> Answer<()> {
-        let store = self.inner.objects.store_ref();
-        let mut directories = vec![store.path().to_path_buf()];
-        directories.extend(store.alternate_db_paths()?);
-        let unsound = self.packs_unsound.get_or_init(|| {
-            directories
-                .iter()
-                .find_map(|directory| packs_are_sound(&directory.join("pack"), id.kind()).err())
-                .map(|doubt| doubt.0)
-        });
-        if let Some(reason) = unsound {
-            return doubt(reason);
-        }
+        let directories = self.sound_packs()?;
         let hex = id.to_hex().to_string();
         let header = format!("{} {size}\0", kind_name(kind));
         let Some(length) = usize::try_from(size)
@@ -446,6 +456,204 @@ impl Repo {
             return doubt("the content does not hash to the id");
         }
         Ok(())
+    }
+}
+
+const CHECKED_INPUT: &str = "an object git checks before it takes it";
+const LARGE_WRITE: &str = "a large object to write";
+const STORED_ELSEWHERE: &str = "the object is in a pack or in a borrowed store";
+const UNWRITTEN: &str = "the library cannot write the object";
+const UNFRESHENED: &str = "the library cannot freshen the object";
+
+/// Far below the size from which `git` writes a blob into a pack.
+const LARGEST_WRITE: usize = 32 * 1024 * 1024;
+
+/// What the library did with a write it had begun. A doubt is for before
+/// the first byte only: once the library writes, `git` is not asked to do
+/// the same again.
+pub(super) enum Outcome<T> {
+    Done(T),
+    /// Why what was written cannot be reported as done.
+    Failed(String),
+}
+
+/// `<name> <<email>> <seconds> <zone>` in the one form `git` takes without
+/// a complaint whatever its version.
+fn plain_ident(ident: &[u8]) -> bool {
+    let Some((name, rest)) = split_at_text(ident, b" <") else {
+        return false;
+    };
+    let Some((email, rest)) = split_at_text(rest, b"> ") else {
+        return false;
+    };
+    let Some((seconds, zone)) = split_at_text(rest, b" ") else {
+        return false;
+    };
+    let named = |byte: &u8| byte.is_ascii_alphanumeric() || b"._ -".contains(byte);
+    let mailed = |byte: &u8| byte.is_ascii_alphanumeric() || b"._@-".contains(byte);
+    !name.is_empty()
+        && name.iter().all(named)
+        && name[0] != b' '
+        && name[name.len() - 1] != b' '
+        && !email.is_empty()
+        && email.iter().all(mailed)
+        && !seconds.is_empty()
+        && seconds.len() <= 12
+        && seconds.iter().all(u8::is_ascii_digit)
+        && (seconds[0] != b'0' || seconds.len() == 1)
+        && zone.len() == 5
+        && matches!(zone[0], b'+' | b'-')
+        && zone[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn split_at_text<'a>(bytes: &'a [u8], mark: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let at = bytes.windows(mark.len()).position(|part| part == mark)?;
+    Some((&bytes[..at], &bytes[at + mark.len()..]))
+}
+
+/// The kind of an object `git hash-object` takes as it is. `git` checks a
+/// tree and a commit as `fsck` does, in strict mode, and those checks
+/// differ between its versions; one shape of each is known to pass: a tree
+/// of one regular file with a plain name, and a commit without parents
+/// that has nothing but a tree, an author, a committer and a message.
+fn hashable(kind: &str, bytes: &[u8], hex: usize) -> Answer<gix::objs::Kind> {
+    let raw = hex / 2;
+    match kind {
+        "blob" => Ok(gix::objs::Kind::Blob),
+        "tree" => {
+            let entry = bytes.strip_prefix(b"100644 ").and_then(|rest| {
+                let end = rest.iter().position(|byte| *byte == 0)?;
+                Some((&rest[..end], &rest[end + 1..]))
+            });
+            match entry {
+                Some((name, id))
+                    if name.first().is_some_and(u8::is_ascii_alphanumeric)
+                        && name
+                            .iter()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
+                        && id.len() == raw
+                        && id.iter().any(|byte| *byte != 0) =>
+                {
+                    Ok(gix::objs::Kind::Tree)
+                }
+                _ => doubt(CHECKED_INPUT),
+            }
+        }
+        "commit" => {
+            let mut rest = bytes;
+            let mut line = |start: &[u8]| {
+                let line = rest.strip_prefix(start)?;
+                let end = line.iter().position(|byte| *byte == b'\n')?;
+                rest = &line[end + 1..];
+                Some(&line[..end])
+            };
+            let (tree, author, committer) = (line(b"tree "), line(b"author "), line(b"committer "));
+            let message = rest.strip_prefix(b"\n");
+            match (tree, author, committer, message) {
+                (Some(tree), Some(author), Some(committer), Some(message))
+                    if lower_hex(tree, hex)
+                        && tree.iter().any(|byte| *byte != b'0')
+                        && plain_ident(author)
+                        && plain_ident(committer)
+                        && !message.contains(&0) =>
+                {
+                    Ok(gix::objs::Kind::Commit)
+                }
+                _ => doubt(CHECKED_INPUT),
+            }
+        }
+        _ => doubt(CHECKED_INPUT),
+    }
+}
+
+impl Repo {
+    /// The id `git hash-object -t <kind>` gives the bytes.
+    pub(super) fn object_id(&self, kind: &str, bytes: &[u8]) -> Answer<String> {
+        let kind = hashable(kind, bytes, self.hex_length())?;
+        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes)?;
+        Ok(id.to_hex().to_string())
+    }
+
+    /// Stores the bytes as a loose object, as `git hash-object -w` does
+    /// where it neither syncs nor packs what it writes.
+    pub(super) fn write_object(
+        &self,
+        kind: &str,
+        bytes: &[u8],
+        facts: &Facts,
+    ) -> Answer<Outcome<String>> {
+        let kind = hashable(kind, bytes, self.hex_length())?;
+        if bytes.len() > LARGEST_WRITE {
+            return doubt(LARGE_WRITE);
+        }
+        facts.unsynced()?;
+        facts.own_store_settings(&self.inner.common_dir().join("config"))?;
+        // What would keep the object from being read back is asked first.
+        self.sound_packs()?;
+        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes)?;
+        let hex = id.to_hex().to_string();
+        match gix::prelude::Header::try_header(&self.inner.objects, &id)? {
+            None => {
+                // The library writes a temporary file and renames it, so
+                // after an error the object is not there and `git` may
+                // write it.
+                let written = gix::objs::Write::write_buf(&self.inner.objects, kind, bytes);
+                let Ok(written) = written else {
+                    return doubt(UNWRITTEN);
+                };
+                #[cfg(test)]
+                super::after_object_write(
+                    &self
+                        .inner
+                        .objects
+                        .store_ref()
+                        .path()
+                        .join(&hex[..2])
+                        .join(&hex[2..]),
+                );
+                let unreadable = || {
+                    Outcome::Failed(format!(
+                        "object {hex} written by the Git library cannot be read back"
+                    ))
+                };
+                if written != id {
+                    return Ok(unreadable());
+                }
+                Ok(match self.read(id) {
+                    Ok((found, stored)) if found == kind && stored == bytes => Outcome::Done(hex),
+                    _ => unreadable(),
+                })
+            }
+            // `git` gives an object it is asked to write again the time
+            // of now, which keeps it from a prune that has begun.
+            Some(gix::odb::find::Header::Loose { .. }) => {
+                let own = self.inner.objects.store_ref().path();
+                let file = own.join(&hex[..2]).join(&hex[2..]);
+                match file.symlink_metadata() {
+                    Ok(entry) if entry.is_file() => {}
+                    _ => return doubt(STORED_ELSEWHERE),
+                }
+                // What `git` says of a file that does not hold the object
+                // is for `git` to say.
+                match self.read(id)? {
+                    (found, stored) if found == kind && stored == bytes => {}
+                    _ => return doubt(UNFRESHENED),
+                }
+                // The file is read-only; its owner may still set its times.
+                let Ok(opened) = std::fs::File::open(&file) else {
+                    return doubt(UNFRESHENED);
+                };
+                let now = std::time::SystemTime::now();
+                let times = std::fs::FileTimes::new()
+                    .set_accessed(now)
+                    .set_modified(now);
+                if opened.set_times(times).is_err() {
+                    return doubt(UNFRESHENED);
+                }
+                Ok(Outcome::Done(hex))
+            }
+            Some(_) => doubt(STORED_ELSEWHERE),
+        }
     }
 }
 

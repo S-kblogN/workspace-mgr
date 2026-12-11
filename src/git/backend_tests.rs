@@ -18,9 +18,11 @@ mod environment;
 mod facts;
 mod fallbacks;
 mod objects;
+mod objects_written;
 mod paths;
 mod refs;
 mod trees;
+mod written;
 
 pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];
 
@@ -960,6 +962,33 @@ fn bench_backends() {
     race("config_read", [100, 1000], |_| {
         let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
         Ok(read.stdout)
+    });
+    let envelope = |body: String, write: bool| {
+        let ids = crate::archive_git_control::object_ids(&repo.root, &body, write)?;
+        Ok(ids.commit)
+    };
+    race("object_ids, not written", [100, 300], |call| {
+        envelope(format!("{{\"claim\":{call}}}"), false)
+    });
+    // Each backend writes objects of its own, so that neither finds them.
+    for (choice, calls) in [(Choice::Subprocess, 100), (Choice::Library, 300)] {
+        let started = std::time::Instant::now();
+        for call in 0..calls {
+            let body = format!("{{\"new\":\"{choice:?} {call}\"}}");
+            with_backend(choice, || envelope(body, true)).unwrap();
+        }
+        let each = started.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
+        println!("object_ids, new, by {choice:?}: {each:.1} us x{calls}");
+    }
+    for call in 0..300 {
+        let body = format!("{{\"claim\":{call}}}");
+        with_backend(Choice::Subprocess, || envelope(body, true)).unwrap();
+    }
+    race("object_ids, written again", [100, 300], |call| {
+        envelope(format!("{{\"claim\":{call}}}"), true)
+    });
+    race("write_blob, written again", [100, 300], |call| {
+        repo.write_blob(format!("{{\"claim\":{call}}}").as_bytes())
     });
     for state in ["loose", "packed"] {
         if state == "packed" {

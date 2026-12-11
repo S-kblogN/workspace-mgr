@@ -114,6 +114,8 @@ enum Helper {
     Directories,
     Discover,
     ConfigRead,
+    ObjectId,
+    ObjectWrite,
     #[cfg(test)]
     Probe,
 }
@@ -286,6 +288,21 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<Choice>> = const { std::cell::Cell::new(None) };
     static ROUTES: std::cell::RefCell<Option<Vec<(Helper, Route)>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once on the file of an object the library wrote, before the
+    /// reading that confirms it.
+    static AFTER_OBJECT_WRITE: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_object_write(file: &Path) {
+    if let Some(spoil) = AFTER_OBJECT_WRITE.take() {
+        spoil(file);
+    }
 }
 
 /// Runs `body` with `choice` in place of the environment's, on this thread.
@@ -708,6 +725,35 @@ impl GitRepo {
         )
     }
 
+    /// [`Self::decide`] for a write. The library either does all of it or
+    /// has a doubt before its first byte, and then `git` does all of it;
+    /// so everything that can doubt is asked before `library` runs. What
+    /// the library began and could not finish is an error made by `failed`,
+    /// and `git` is not run after it.
+    fn route_write<T>(
+        &self,
+        helper: Helper,
+        purpose: library::Purpose,
+        library: impl FnOnce(&library::Repo, &facts::Facts) -> library::Answer<library::Outcome<T>>,
+        failed: impl FnOnce(String) -> Error,
+        subprocess: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.decide(
+            helper,
+            || {
+                let repo = library::Repo::open(&self.root, purpose)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                let facts = self.facts(&repo)?;
+                Ok(match library(&repo, &facts)? {
+                    library::Outcome::Done(value) => Ok(value),
+                    library::Outcome::Failed(text) => Err(failed(text)),
+                })
+            },
+            || Ok(subprocess()),
+        )?
+    }
+
     /// `git`'s listing of its configuration for the repository the library
     /// has opened. `git` is asked once for each state of the configuration
     /// files and again when one of them changes.
@@ -785,6 +831,62 @@ impl GitRepo {
             },
             || self.config_read_git(form, key),
         )
+    }
+
+    /// The id of `bytes` as an object of `kind`, which is stored when
+    /// `write` is set: no filter, no index, replace refs ignored.
+    pub(crate) fn hash_object(&self, kind: &str, bytes: &[u8], write: bool) -> Result<String> {
+        if write {
+            self.route_write(
+                Helper::ObjectWrite,
+                library::Purpose::Unreplaced,
+                |repo, facts| repo.write_object(kind, bytes, facts),
+                Error::message,
+                || self.hash_object_git(kind, bytes, true),
+            )
+        } else {
+            self.route(
+                Helper::ObjectId,
+                library::Purpose::Unreplaced,
+                |repo| repo.object_id(kind, bytes),
+                || self.hash_object_git(kind, bytes, false),
+            )
+        }
+    }
+
+    fn hash_object_git(&self, kind: &str, bytes: &[u8], write: bool) -> Result<String> {
+        let mut args = vec![
+            "--no-replace-objects",
+            "hash-object",
+            "--no-filters",
+            "-t",
+            kind,
+        ];
+        if write {
+            args.push("-w");
+        }
+        args.push("--stdin");
+        let output = run_bytes("git", args, &self.root, &BTreeMap::new(), Some(bytes), true)?;
+        Ok(String::from_utf8(output.stdout)
+            .map_err(|_| Error::message("archive Git control hash is not UTF-8"))?
+            .trim()
+            .to_owned())
+    }
+
+    /// Stores `bytes` as a blob and gives its id.
+    pub(crate) fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+        self.route_write(
+            Helper::ObjectWrite,
+            library::Purpose::Unreplaced,
+            |repo, facts| repo.write_object("blob", bytes, facts),
+            Error::message,
+            || self.write_blob_git(bytes),
+        )
+    }
+
+    fn write_blob_git(&self, bytes: &[u8]) -> Result<String> {
+        let output = self.run_bytes(["hash-object", "-w", "--stdin"], Some(bytes))?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     fn config_read_git(&self, form: ConfigForm, key: &str) -> Result<CommandOutput> {
