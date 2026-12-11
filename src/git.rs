@@ -1340,6 +1340,15 @@ impl GitRepo {
     }
 
     pub fn current_branch(&self) -> Result<Option<String>> {
+        self.route(
+            Helper::CurrentBranch,
+            library::Purpose::Replaced,
+            library::Repo::current_branch,
+            || self.current_branch_git(),
+        )
+    }
+
+    fn current_branch_git(&self) -> Result<Option<String>> {
         let output = self.run_unchecked(["symbolic-ref", "--quiet", "--short", "HEAD"])?;
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),
@@ -1355,6 +1364,22 @@ impl GitRepo {
     /// to: a tag ref gives the tag object, and the object is not looked up.
     /// `None` means the ref does not exist; a ref Git cannot read is an error.
     pub fn optional_oid(&self, reference: &str) -> Result<Option<String>> {
+        if reference != "HEAD" && !reference.starts_with("refs/") {
+            return Err(Error::message(format!(
+                "cannot resolve {reference:?}: expected HEAD or a full ref name"
+            )));
+        }
+        // The library knows the id of a ref it has read. That a ref does
+        // not exist is for `git` to say.
+        self.route(
+            Helper::OptionalOid,
+            library::Purpose::Replaced,
+            |repo| repo.ref_id(reference).map(Some),
+            || self.optional_oid_git(reference),
+        )
+    }
+
+    fn optional_oid_git(&self, reference: &str) -> Result<Option<String>> {
         if reference != "HEAD" && !reference.starts_with("refs/") {
             return Err(Error::message(format!(
                 "cannot resolve {reference:?}: expected HEAD or a full ref name"
@@ -1383,6 +1408,15 @@ impl GitRepo {
     /// whether or not that target exists. `None` means `reference` is a plain
     /// ref or does not exist.
     pub fn symbolic_target(&self, reference: &str) -> Result<Option<String>> {
+        self.route(
+            Helper::SymbolicTarget,
+            library::Purpose::Replaced,
+            |repo| repo.symbolic_target(reference),
+            || self.symbolic_target_git(reference),
+        )
+    }
+
+    fn symbolic_target_git(&self, reference: &str) -> Result<Option<String>> {
         let output = self.run_unchecked(["symbolic-ref", "--quiet", reference])?;
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),
@@ -1398,6 +1432,8 @@ impl GitRepo {
     /// Git's order. A ref that Git skips because it cannot read it fails the
     /// listing: callers treat a ref that is not listed as one that does not
     /// exist.
+    // This runs `git`: the library takes its view of the packed refs before
+    // it walks the loose ones, so a ref packed in between would be left out.
     pub(crate) fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
         let mut format = "--format=%(refname)%00%(objectname)%00%(symref)".to_owned();
         if peel_tags {
@@ -2129,7 +2165,9 @@ mod tests {
         let (_, module) = module.split_once("::").unwrap();
         for environment in environments {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command.args(["--exact", &format!("{module}::{name}"), "--nocapture"]);
+            let test = format!("{module}::{name}");
+            // The caller may be a test that runs only on request.
+            command.args(["--exact", &test, "--nocapture", "--include-ignored"]);
             if apart {
                 for (variable, _) in std::env::vars_os() {
                     let inherited = variable.to_string_lossy();

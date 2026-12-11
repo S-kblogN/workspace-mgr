@@ -10,7 +10,7 @@
 #![allow(dead_code)]
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -46,6 +46,8 @@ pub(super) struct Repo {
     root: PathBuf,
     /// Why a pack did not pass [`packs_are_sound`], once that was asked.
     packs_unsound: OnceCell<Option<&'static str>>,
+    /// Whether the packed refs were read, and so checked, in this call.
+    packed_checked: Cell<bool>,
 }
 
 /// Variables that cannot change what a read answers. Any other `GIT_` name,
@@ -72,6 +74,10 @@ const HARMLESS: &[&str] = &[
     "GIT_DEFAULT_HASH",
     "GIT_DEFAULT_REF_FORMAT",
 ];
+
+/// The size from which `git` itself treats a file as big
+/// (`core.bigFileThreshold`).
+const LARGEST_OBJECT: usize = 512 * 1024 * 1024;
 
 const ENVIRONMENT: &str = "a Git environment variable is set";
 
@@ -114,8 +120,13 @@ impl Repo {
         let Ok(entry_kind) = entry.metadata() else {
             return doubt("no .git entry in the root");
         };
+        // The index of a damaged pack can name a place where the library
+        // reads any size at all for an object, and it would fill that much
+        // memory before it finds out. Larger objects are left to `git`.
+        let limit = format!("gitoxide.objects.allocLimit={LARGEST_OBJECT}");
         let Ok(mut inner) = gix::open::Options::isolated()
             .strict_config(true)
+            .config_overrides([limit])
             .open(root)
         else {
             return doubt("the library cannot open the repository");
@@ -134,7 +145,24 @@ impl Repo {
             return doubt("ownership");
         }
         check_config(&inner)?;
+        // `git` takes a directory for a repository only when its `HEAD`
+        // names a ref below `refs/` or holds an id; the library opens it
+        // whatever `HEAD` holds.
+        let head = inner.git_dir().join("HEAD");
+        let content = match head.symlink_metadata() {
+            Ok(entry) if entry.is_file() => std::fs::read(&head).ok(),
+            _ => None,
+        };
+        let hex = inner.object_hash().len_in_hex();
+        match content.and_then(|content| parse_loose(&content, hex)) {
+            Some(Loose::Id(_)) => {}
+            Some(Loose::Symbolic(target)) if target.starts_with("refs/") => {}
+            _ => return doubt("HEAD is not one the library vouches for"),
+        }
         let common = inner.common_dir();
+        if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
+            return doubt("no objects or no refs directory");
+        }
         if !matches!(common.join("reftable").try_exists(), Ok(false)) {
             return doubt("reftable directory");
         }
@@ -156,6 +184,7 @@ impl Repo {
             inner,
             root: root.to_path_buf(),
             packs_unsound: OnceCell::new(),
+            packed_checked: Cell::new(false),
         })
     }
 
@@ -191,12 +220,15 @@ impl Repo {
         Ok(id)
     }
 
+    /// The kind of an object, known once its content hashes to the id: the
+    /// index of a pack may name a place where another object is, or none,
+    /// and what `git` makes of that place is for `git` to say.
     pub(super) fn object_kind(&self, hex: &str) -> Answer<&'static str> {
         let id = self.id(hex)?;
-        match self.inner.try_find_header(id)? {
-            Some(header) => {
-                self.vouch(&id, header.kind(), header.size(), None)?;
-                Ok(kind_name(header.kind()))
+        match self.inner.try_find_object(id)? {
+            Some(object) => {
+                self.vouch_content(&id, object.kind, &object.data)?;
+                Ok(kind_name(object.kind))
             }
             None => doubt(MISSING),
         }
@@ -312,6 +344,302 @@ impl Repo {
             return doubt("the content does not hash to the id");
         }
         Ok(())
+    }
+}
+
+const NOT_A_REF: &str = "not a full ref name";
+const BROKEN_REF: &str = "a ref file the library does not vouch for";
+const REF_DISAGREES: &str = "two readings of a ref disagree";
+const PACKED_REFS: &str = "a packed-refs file the library does not vouch for";
+const NO_REF: &str = "the library does not find the ref";
+const DEEP: &str = "a chain of symbolic refs is too long";
+const NOT_A_BRANCH: &str = "HEAD does not name a branch";
+const AMBIGUOUS: &str = "the branch name may be ambiguous";
+
+/// `git` reads at most this many refs to resolve one name.
+const CHAIN: usize = 5;
+
+/// What a loose ref file holds: an object id in lower case, or the name of
+/// another ref.
+#[derive(Debug, PartialEq, Eq)]
+enum Loose {
+    Id(String),
+    Symbolic(String),
+}
+
+/// Where a chain of symbolic refs that starts at a name ends.
+enum End {
+    /// The name has no loose file, so it is no symbolic ref.
+    Missing,
+    Direct,
+    /// The last name in the chain, which may not exist.
+    Symbolic(String),
+}
+
+/// `HEAD` or a full name below `refs/`, spelled as `git` would look it up.
+fn ref_name(name: &str) -> Answer<()> {
+    if name != "HEAD" && !(name.starts_with("refs/") && valid_ref_name(name)) {
+        return doubt(NOT_A_REF);
+    }
+    plain(name)
+}
+
+fn lower_hex(bytes: &[u8], length: usize) -> bool {
+    bytes.len() == length
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The content of a loose ref file when `git` and the library read it alike.
+/// They differ on what may follow an id or a target, so only the plain forms
+/// are taken: an id followed by nothing or by white space, and `ref: ` with
+/// a name and at most a line end.
+fn parse_loose(content: &[u8], hex: usize) -> Option<Loose> {
+    if let Some(target) = content.strip_prefix(b"ref: ") {
+        let target = target.strip_suffix(b"\n").unwrap_or(target);
+        return Some(Loose::Symbolic(
+            std::str::from_utf8(target).ok()?.to_owned(),
+        ));
+    }
+    let id = content.get(..hex)?;
+    if !id.iter().all(u8::is_ascii_hexdigit)
+        || !matches!(content.get(hex), None | Some(b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return None;
+    }
+    Some(Loose::Id(
+        std::str::from_utf8(id).ok()?.to_ascii_lowercase(),
+    ))
+}
+
+/// The id `name` has in the bytes of a packed-refs file, when every line of
+/// the file is one `git` writes: an optional header, then records in
+/// ascending order of their names, each optionally followed by the peeled
+/// id. `git` fails on some damaged files, sorts others and reads some
+/// differently from the library, so any other file is a doubt.
+fn scan_packed(content: &[u8], name: &[u8], hex: usize) -> Answer<Option<String>> {
+    let Some(lines) = content.strip_suffix(b"\n") else {
+        return if content.is_empty() {
+            Ok(None)
+        } else {
+            doubt(PACKED_REFS)
+        };
+    };
+    let mut found = None;
+    let mut previous: Option<&[u8]> = None;
+    let mut peelable = false;
+    for (index, line) in lines.split(|byte| *byte == b'\n').enumerate() {
+        if line.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
+            return doubt(PACKED_REFS);
+        }
+        if index == 0 && line.starts_with(b"# pack-refs with: ") {
+            continue;
+        }
+        if let Some(peeled) = line.strip_prefix(b"^") {
+            if !peelable || !lower_hex(peeled, hex) {
+                return doubt(PACKED_REFS);
+            }
+            peelable = false;
+            continue;
+        }
+        let Some((id, [b' ', record @ ..])) = line.split_at_checked(hex) else {
+            return doubt(PACKED_REFS);
+        };
+        if !lower_hex(id, hex) || record.is_empty() || previous.is_some_and(|name| name >= record) {
+            return doubt(PACKED_REFS);
+        }
+        if record == name {
+            found = std::str::from_utf8(id).ok().map(str::to_owned);
+        }
+        previous = Some(record);
+        peelable = true;
+    }
+    Ok(found)
+}
+
+impl Repo {
+    fn hex_length(&self) -> usize {
+        self.inner.object_hash().len_in_hex()
+    }
+
+    /// The file a loose ref of this name is, in this checkout: `HEAD` and
+    /// three hierarchies belong to the checkout, all else to the repository.
+    fn loose_path(&self, name: &str) -> PathBuf {
+        let own = name == "HEAD"
+            || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        let base = if own {
+            self.inner.git_dir()
+        } else {
+            self.inner.common_dir()
+        };
+        base.join(name)
+    }
+
+    /// The loose ref of exactly this name; `None` when there is no such
+    /// file. The file is read here and by the library, which parse it
+    /// independently, and only what both read is an answer.
+    fn loose(&self, name: &str) -> Answer<Option<Loose>> {
+        ref_name(name)?;
+        let path = self.loose_path(name);
+        let own = match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // A directory holds refs below this name; `git` then looks
+            // among the packed refs as for a missing file.
+            Ok(entry) if entry.is_dir() => None,
+            // `git` may read a symbolic link as a symbolic ref.
+            Ok(entry) if entry.is_file() => {
+                let Ok(content) = std::fs::read(&path) else {
+                    return doubt(BROKEN_REF);
+                };
+                match parse_loose(&content, self.hex_length()) {
+                    Some(Loose::Symbolic(target)) => {
+                        ref_name(&target)?;
+                        Some(Loose::Symbolic(target))
+                    }
+                    Some(id) => Some(id),
+                    None => return doubt(BROKEN_REF),
+                }
+            }
+            _ => return doubt(BROKEN_REF),
+        };
+        // The library also tries other names when this one has no file.
+        let theirs = match self.inner.refs.try_find_loose(name)? {
+            Some(found) if found.name.as_bstr() != name => return doubt(REF_DISAGREES),
+            Some(found) => Some(match found.target {
+                gix::refs::Target::Object(id) => Loose::Id(id.to_hex().to_string()),
+                gix::refs::Target::Symbolic(target) => {
+                    Loose::Symbolic(target.as_bstr().to_string())
+                }
+            }),
+            None => None,
+        };
+        if own != theirs {
+            return doubt(REF_DISAGREES);
+        }
+        Ok(own)
+    }
+
+    /// The id of the packed ref of exactly this name, to be asked only
+    /// after [`Self::loose`] found no file: `git pack-refs` writes the
+    /// packed file before it removes the loose one, so in this order a ref
+    /// that exists is always found. The file is read anew on every call.
+    fn packed(&self, name: &str) -> Answer<Option<String>> {
+        ref_name(name)?;
+        if name == "HEAD" {
+            return doubt(NO_REF);
+        }
+        self.packed_checked.set(true);
+        let content = match std::fs::read(self.inner.refs.packed_refs_path()) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return doubt(PACKED_REFS),
+        };
+        let own = scan_packed(&content, name.as_bytes(), self.hex_length())?;
+        let buffer = gix::refs::packed::Buffer::from_bytes(&content, self.inner.object_hash())?;
+        let theirs = buffer
+            .try_find(name)?
+            .map(|record| record.target.to_string());
+        if own != theirs {
+            return doubt(REF_DISAGREES);
+        }
+        Ok(own)
+    }
+
+    /// `git` reads the packed refs for nearly every question about a ref,
+    /// also when a loose file answers it, and fails when it cannot. So an
+    /// answer found without that file still needs the file to be sound.
+    fn packed_refs_are_sound(&self) -> Answer<()> {
+        if !self.packed_checked.get() {
+            // Any name will do: a lookup checks the whole file.
+            self.packed("refs/heads/main")?;
+        }
+        Ok(())
+    }
+
+    /// The id a ref resolves to, as `git rev-parse --verify` prints it: a
+    /// tag is not peeled and the object is not looked up. A name that
+    /// resolves to nothing is a doubt: `git` then tries other names, tells
+    /// an unborn `HEAD` from a dangling ref, and says what is absent.
+    pub(super) fn ref_id(&self, name: &str) -> Answer<String> {
+        let mut name = name.to_owned();
+        for _ in 0..CHAIN {
+            match self.loose(&name)? {
+                Some(Loose::Id(id)) => {
+                    self.packed_refs_are_sound()?;
+                    return Ok(id);
+                }
+                Some(Loose::Symbolic(target)) => name = target,
+                None => return self.packed(&name)?.ok_or(Doubt(NO_REF)),
+            }
+        }
+        doubt(DEEP)
+    }
+
+    fn chain_end(&self, name: &str) -> Answer<End> {
+        let mut last = None;
+        let mut name = name.to_owned();
+        for _ in 0..CHAIN {
+            match self.loose(&name)? {
+                Some(Loose::Symbolic(target)) => {
+                    last = Some(target.clone());
+                    name = target;
+                }
+                found => {
+                    self.packed_refs_are_sound()?;
+                    return Ok(match (last, found) {
+                        (Some(last), _) => End::Symbolic(last),
+                        (None, Some(_)) => End::Direct,
+                        (None, None) => End::Missing,
+                    });
+                }
+            }
+        }
+        doubt(DEEP)
+    }
+
+    /// The name a symbolic ref finally points to, whether or not that ref
+    /// exists; `None` for a name that is no symbolic ref. A symbolic ref is
+    /// always a loose file, so a name without one is none.
+    pub(super) fn symbolic_target(&self, name: &str) -> Answer<Option<String>> {
+        Ok(match self.chain_end(name)? {
+            End::Symbolic(last) => Some(last),
+            End::Direct | End::Missing => None,
+        })
+    }
+
+    /// The branch `HEAD` names, as `git symbolic-ref --short` prints it;
+    /// `None` for a detached `HEAD`. `git` prints a longer name when the
+    /// short one could be read as another ref, so the branch is an answer
+    /// only when nothing exists that it could be taken for.
+    pub(super) fn current_branch(&self) -> Answer<Option<String>> {
+        let target = match self.chain_end("HEAD")? {
+            End::Missing => return doubt(NO_REF),
+            End::Direct => return Ok(None),
+            End::Symbolic(target) => target,
+        };
+        let Some(branch) = target.strip_prefix("refs/heads/") else {
+            return doubt(NOT_A_BRANCH);
+        };
+        for directory in [self.inner.git_dir(), self.inner.common_dir()] {
+            match directory.join(branch).symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return doubt(AMBIGUOUS),
+            }
+        }
+        for candidate in [
+            format!("refs/{branch}"),
+            format!("refs/tags/{branch}"),
+            format!("refs/remotes/{branch}"),
+            format!("refs/remotes/{branch}/HEAD"),
+        ] {
+            if self.loose(&candidate)?.is_some() || self.packed(&candidate)?.is_some() {
+                return doubt(AMBIGUOUS);
+            }
+        }
+        Ok(Some(branch.to_owned()))
     }
 }
 
@@ -525,6 +853,107 @@ mod tests {
             |name: &[u8]| unsupported_variable([OsString::from_vec(name.to_vec())].into_iter());
         assert_eq!(verdict(b"GIT_\xff"), Some(ENVIRONMENT));
         assert_eq!(verdict(b"OTHER_\xff"), None);
+    }
+
+    #[test]
+    fn a_loose_ref_is_read_only_in_its_plain_forms() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let read = |content: &str| parse_loose(content.as_bytes(), 40);
+        let found = Some(Loose::Id(id.to_owned()));
+        for tail in ["", "\n", " ", "\t", "\r\n", " junk\n", "\nmore\n"] {
+            assert_eq!(read(&format!("{id}{tail}")), found, "{tail:?}");
+        }
+        assert_eq!(read(&id.to_ascii_uppercase()), found);
+        for content in [
+            String::new(),
+            "\n".to_owned(),
+            id[..39].to_owned(),
+            format!("{}\n", &id[..39]),
+            format!("{id}0"),
+            format!("{id}junk"),
+            format!("{id}\0"),
+            format!(" {id}"),
+            format!("{}g", &id[..39]),
+            "ref:refs/heads/main".to_owned(),
+            "Ref: refs/heads/main".to_owned(),
+            "ref: refs/heads/\u{ff}".replace('\u{ff}', "\u{fffd}"),
+        ] {
+            let expected = content
+                .ends_with('\u{fffd}')
+                .then(|| Loose::Symbolic("refs/heads/\u{fffd}".to_owned()));
+            assert_eq!(read(&content), expected, "{content:?}");
+        }
+        assert_eq!(parse_loose(b"ref: refs/heads/\xff\n", 40), None);
+        assert_eq!(read(id), parse_loose(id.as_bytes(), 40));
+        assert_eq!(parse_loose(id.as_bytes(), 64), None);
+        // The target is taken as it is; whether it names a ref is asked later.
+        for (content, target) in [
+            ("ref: refs/heads/main\n", "refs/heads/main"),
+            ("ref: refs/heads/main", "refs/heads/main"),
+            ("ref:  refs/heads/main\n", " refs/heads/main"),
+            ("ref: refs/heads/main \n", "refs/heads/main "),
+            ("ref: refs/heads/main\r\n", "refs/heads/main\r"),
+            ("ref: refs/heads/main\nmore\n", "refs/heads/main\nmore"),
+        ] {
+            assert_eq!(read(content), Some(Loose::Symbolic(target.to_owned())));
+            let named = ref_name(target).is_ok();
+            assert_eq!(named, target == "refs/heads/main", "{content:?}");
+        }
+    }
+
+    #[test]
+    fn packed_refs_are_read_only_as_git_writes_them() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let header = "# pack-refs with: peeled fully-peeled sorted \n";
+        let scan = |content: &str, name: &str| {
+            scan_packed(content.as_bytes(), name.as_bytes(), 40).map_err(|doubt| doubt.0)
+        };
+        let records = format!("{a} refs/heads/a\n{b} refs/tags/t\n^{a}\n");
+        for content in [format!("{header}{records}"), records.clone()] {
+            assert_eq!(scan(&content, "refs/heads/a"), Ok(Some(a.clone())));
+            assert_eq!(scan(&content, "refs/tags/t"), Ok(Some(b.clone())));
+            for name in ["refs/heads/b", "refs/heads", "refs/heads/a ", "refs/tags/T"] {
+                assert_eq!(scan(&content, name), Ok(None), "{name}");
+            }
+        }
+        assert_eq!(scan("", "refs/heads/a"), Ok(None));
+        assert_eq!(scan(header, "refs/heads/a"), Ok(None));
+        let upper = a.to_ascii_uppercase();
+        for content in [
+            "\n".to_owned(),
+            records.trim_end().to_owned(),
+            records.replace('\n', "\r\n"),
+            format!("{records}\n"),
+            format!("\n{records}"),
+            format!("{header}{header}{records}"),
+            format!("# pack-refs with:\n{records}"),
+            format!("# comment\n{records}"),
+            format!("^{a}\n{records}"),
+            format!("{records}^{a}\n"),
+            format!("{records}^{}\n", &a[..39]),
+            format!("{b} refs/tags/t\n{a} refs/heads/a\n"),
+            format!("{a} refs/heads/a\n{b} refs/heads/a\n"),
+            format!("{upper} refs/heads/a\n"),
+            format!("{} refs/heads/a\n", &a[..39]),
+            format!("{a}0 refs/heads/a\n"),
+            format!("{a}  refs/heads/a\n").replacen("  ", "\t", 1),
+            format!("{a} \n"),
+            format!("{a}\n"),
+            format!("{a} refs/heads/a\0\n"),
+            format!("{a} refs/heads/\u{7f}\n"),
+            format!("{header}{a} refs/heads/a\tx\n"),
+            "garbage here\n".to_owned(),
+            format!("{} refs/heads/a\n", "a".repeat(64)),
+        ] {
+            assert_eq!(
+                scan(&content, "refs/heads/a"),
+                Err(PACKED_REFS),
+                "{content:?}"
+            );
+        }
+        let long = format!("{} refs/heads/a\n", "a".repeat(64));
+        let found = scan_packed(long.as_bytes(), b"refs/heads/a", 64).map_err(|doubt| doubt.0);
+        assert_eq!(found, Ok(Some("a".repeat(64))));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use super::{BACKEND_VARIABLE, Choice, GitRepo, Helper, Route, routes, with_backe
 use crate::error::Result;
 
 mod objects;
+mod refs;
 
 pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];
 

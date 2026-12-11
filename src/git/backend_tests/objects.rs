@@ -286,15 +286,7 @@ fn same<T: PartialEq + Debug>(
     let git = text(with_backend(Choice::Subprocess, || query(repo)));
     let (library, taken) = routes(|| with_backend(Choice::Library, || query(repo)));
     let library = text(library);
-    if library != git {
-        let l = format!("{library:?}");
-        let g = format!("{git:?}");
-        println!(
-            "DISAGREE {at}: library {} git {}",
-            &l[..l.len().min(200)],
-            &g[..g.len().min(200)]
-        );
-    }
+    assert_eq!(library, git, "the backends disagree at {at}");
     (git, taken.into_iter().map(|(_, route)| route).collect())
 }
 
@@ -474,17 +466,23 @@ fn pack_damaged_anywhere(format: &'static str, everywhere: bool) {
                 unsound_seen += 1;
                 assert!(kinds.unwrap().values().all(Option::is_none), "{at}");
             }
-            let (read, _) = same(&repo, &at, |repo| repo.read_blobs(&blobs));
-            if let Ok(read) = read {
+            // Git does not compare what it reads from a pack with the id:
+            // with an index that names the place of another object it
+            // hands that object over. The library never does.
+            let (read, route) = same(&repo, &at, |repo| repo.read_blobs(&blobs));
+            if let Ok(read) = read
+                && route == [Route::Library]
+            {
                 assert_eq!(read[lab.id("blob")], b"content\n", "{at}");
             }
             for (id, body) in all.iter().zip(&bodies) {
                 let (stored, route) = same(&repo, &at, |repo| repo.unreplaced_object(id));
                 match stored {
-                    Ok(stored) => {
+                    Ok(stored) if route == [Route::Library] => {
                         assert_eq!(stored, *body, "{at}");
-                        answered += usize::from(route == [Route::Library]);
+                        answered += 1;
                     }
+                    Ok(_) => {}
                     Err(_) => {
                         assert_ne!(route, [Route::Library], "{at}");
                         refused += 1;
@@ -500,6 +498,76 @@ fn pack_damaged_anywhere(format: &'static str, everywhere: bool) {
     assert!(refused > 0, "{format}");
     if library::environment().is_none() {
         assert!(answered > 0 && unsound_seen > 0, "{format}");
+    }
+}
+
+/// The index of a pack says where in the pack each object is. With a place
+/// changed, or with the places of two objects exchanged, Git reads what it
+/// finds there, also the kind of another object, or fails.
+#[test]
+fn an_index_that_names_another_place_reads_the_same_through_both() {
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let repo = lab.copy("misplaced");
+        git(&repo, ["gc", "-q", "--prune=now"]);
+        assert_eq!(count(&repo, "count"), 0);
+        let directory = repo.root.join(".git/objects/pack");
+        let path = directory.join(pack_names(&directory, "idx").pop_first().unwrap());
+        let file = fs::read(&path).unwrap();
+        let objects = u32::from_be_bytes(file[1028..1032].try_into().unwrap()) as usize;
+        let names = 1032;
+        let places = names + objects * (lab.id("blob").len() / 2 + 4);
+        assert_eq!(file.len(), places + objects * 4 + lab.id("blob").len());
+        let id_at = |entry: usize| -> String {
+            let length = lab.id("blob").len() / 2;
+            let raw = &file[names + entry * length..names + (entry + 1) * length];
+            raw.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let mut cases: Vec<(String, usize, Vec<u8>)> = Vec::new();
+        for entry in 0..objects {
+            let place = places + entry * 4;
+            for byte in 0..4 {
+                for change in [0x55, 0x01, 0x80] {
+                    let mut changed = file.clone();
+                    changed[place + byte] ^= change;
+                    let damage = format!("entry {entry} byte {byte} changed by {change:#04x}");
+                    cases.push((damage, entry, changed));
+                }
+            }
+            let other = places + ((entry + 1) % objects) * 4;
+            let mut exchanged = file.clone();
+            exchanged.copy_within(other..other + 4, place);
+            exchanged[other..other + 4].copy_from_slice(&file[place..place + 4]);
+            cases.push((
+                format!("entries {entry} and the next exchanged"),
+                entry,
+                exchanged,
+            ));
+        }
+        let (mut answered, mut left) = (0, 0);
+        for (damage, entry, content) in cases {
+            let at = format!("{format} {damage}");
+            replace_file(&path, &content);
+            let id = id_at(entry);
+            let ids = owned(&[&id]);
+            // Git and the library know the empty tree without reading it.
+            let known = id == lab.id("empty-tree");
+            let (_, route) = same(&repo, &at, |repo| repo.object_types(&ids));
+            assert_eq!(route == [Route::Library], known, "{at}");
+            let (_, route) = same(&repo, &at, |repo| repo.unreplaced_object(&id));
+            assert_eq!(route == [Route::Library], known, "{at}");
+            left += 2;
+            // The object after it in the index is where it was, unless the
+            // two were exchanged.
+            let next = owned(&[&id_at((entry + 2) % objects)]);
+            let (_, route) = same(&repo, &at, |repo| repo.object_types(&next));
+            answered += usize::from(route == [Route::Library]);
+        }
+        replace_file(&path, &file);
+        println!("{format}: {left} misplaced reads left to git, {answered} others answered");
+        if library::environment().is_none() {
+            assert!(answered > 0, "{format}");
+        }
     }
 }
 
