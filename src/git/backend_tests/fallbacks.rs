@@ -178,6 +178,26 @@ fn a_configuration_value_git_refuses_is_left_to_git() {
     for name in ["filemode", "symlinks", "user-name"] {
         assert!(refused.contains(&name), "{refused:?}");
     }
+
+    // A value that `git` refuses only when it parses a commit: whether it
+    // starts says nothing, so the library looks for this one itself.
+    let late = Expect::Git("a hooks path git may refuse");
+    for (name, settings) in [
+        ("hooks-path", "[core]\n\thooksPath\n"),
+        (
+            "hooks-path-twice",
+            "[core]\n\tHOOKSPATH\n\thookspath = hooks\n",
+        ),
+    ] {
+        let repo = lab.copy(name);
+        append(&repo, settings);
+        reads(&repo, late, "refs/heads/main", merge, blob);
+        let _ = agree(&repo, late, |repo| repo.optional_oid("refs/heads/main"));
+    }
+    let repo = lab.copy("hooks-path-set");
+    append(&repo, "[core]\n\thooksPath = hooks\n");
+    let found = reads(&repo, Expect::Library, "refs/heads/main", merge, blob);
+    assert_eq!(found.has_commit, Ok(true));
     assert!(!refused.contains(&"fine") && !refused.contains(&"unread"));
 }
 

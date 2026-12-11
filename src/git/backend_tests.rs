@@ -527,6 +527,14 @@ fn a_format_the_library_would_misread_is_left_to_git() {
     let probe = |name: &str, settings: &str, expect: Expect| {
         let repo = lab.copy(name);
         append(&repo, settings);
+        // A Git that does not know an extension yet refuses the repository,
+        // and the library then leaves it to that Git.
+        let expect = match expect {
+            Expect::Library if !objects::usable(&repo) => {
+                Expect::Git("git does not start with this configuration")
+            }
+            other => other,
+        };
         let answer = agree(&repo, expect, |repo| repo.object_format(Purpose::Replaced));
         if expect == Expect::Library {
             assert_eq!(answer.as_deref(), Ok("sha1"), "{name}");

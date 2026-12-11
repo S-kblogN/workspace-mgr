@@ -1665,6 +1665,18 @@ fn check_config(repo: &gix::Repository) -> Answer<()> {
             {
                 return doubt("tree depth limit");
             }
+            // The one value found that `git` refuses only where it parses
+            // a commit, so that asking it whether it starts shows nothing.
+            b"core" if header.subsection_name().is_none() => {
+                for key in section.value_names() {
+                    if key.eq_ignore_ascii_case("hookspath")
+                        && (section.values(&key).len() != 1
+                            || section.value_implicit(&key) == Some(None))
+                    {
+                        return doubt("a hooks path git may refuse");
+                    }
+                }
+            }
             // `git` fetches an object it misses from a promisor remote.
             b"remote" if keys().any(|key| key == "promisor" || key == "partialclonefilter") => {
                 return doubt("promisor remote");
