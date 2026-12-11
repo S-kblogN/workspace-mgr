@@ -1651,8 +1651,10 @@ fn threads_read_refs_through_one_handle_while_git_packs_them() {
             answered
         });
         println!("{format}: (answered by the library, queries) per thread: {answered:?}");
-        for (library, queries) in answered {
-            assert!(queries >= 400, "{format}: {queries}");
+        // Reader n starts at call n and asks twice in each of its calls up
+        // to the 200th, however soon the writer is done.
+        for (reader, (library, queries)) in answered.into_iter().enumerate() {
+            assert!(queries >= 2 * (200 - reader), "{format}: {queries}");
             assert!(library >= 1, "{format}: {library} of {queries}");
         }
     }
