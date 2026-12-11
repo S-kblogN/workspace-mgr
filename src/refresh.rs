@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::branch_cleanup::{self, BranchCleanupReport};
 use crate::config::{CONFIG_NAME, Config};
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{ConfigForm, GitRepo};
 use crate::lock::RepositoryLock;
 use crate::path::{reject_symlink_traversal, repo_path, resolved_under};
 use crate::s3_purge::{self, PurgeReport};
@@ -864,7 +864,7 @@ fn git_tracks_filemode(repo: &GitRepo) -> Result<bool> {
     if !cfg!(unix) {
         return Ok(false);
     }
-    let output = repo.run_unchecked(["config", "--bool", "core.filemode"])?;
+    let output = repo.config_read(ConfigForm::Bool, "core.filemode")?;
     match output.code {
         0 => Ok(output.stdout.trim() != "false"),
         1 => Ok(true),

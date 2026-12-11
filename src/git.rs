@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::process::{
@@ -10,6 +10,7 @@ use crate::process::{
 
 #[cfg(test)]
 mod backend_tests;
+mod facts;
 mod library;
 
 #[derive(Debug, Clone)]
@@ -112,6 +113,7 @@ enum Helper {
     MergeBase,
     Directories,
     Discover,
+    ConfigRead,
     #[cfg(test)]
     Probe,
 }
@@ -134,6 +136,7 @@ const MOVED: &[Helper] = &[
     Helper::MergeBase,
     Helper::Directories,
     Helper::Discover,
+    Helper::ConfigRead,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +227,24 @@ impl FileState {
             path: file.to_path_buf(),
         }))
     }
+
+    /// Whether the file was last written and last changed at `moment` or
+    /// before.
+    fn unchanged_since(&self, moment: std::time::SystemTime) -> bool {
+        #[cfg(unix)]
+        let changed = {
+            let (_, _, seconds, nanoseconds) = self.identity;
+            match (u64::try_from(seconds), u32::try_from(nanoseconds)) {
+                (Ok(seconds), Ok(nanoseconds)) => std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::new(seconds, nanoseconds)),
+                _ => None,
+            }
+        };
+        #[cfg(not(unix))]
+        let changed = self.modified;
+        matches!((self.modified, changed), (Some(modified), Some(changed))
+            if modified <= moment && changed <= moment)
+    }
 }
 
 /// The configuration files of the user and of the system that `git` reads
@@ -239,6 +260,17 @@ fn user_config_files() -> Vec<PathBuf> {
     }
     files.extend(home.map(|home| home.join(".gitconfig")));
     files
+}
+
+/// How `git config` is to read a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigForm {
+    /// `--get`: the value as it stands.
+    Text,
+    /// `--bool`: `true` or `false`.
+    Bool,
+    /// `--path --get`: a path, with `~` expanded.
+    Path,
 }
 
 /// Who answered a query; for `git`, the library's reason to stand back.
@@ -651,6 +683,116 @@ impl GitRepo {
             taken.insert(state);
         }
         Ok(())
+    }
+
+    /// [`Self::route`] for a query that is answered from `git`'s own
+    /// listing of its configuration.
+    fn route_facts<T>(
+        &self,
+        helper: Helper,
+        purpose: library::Purpose,
+        library: impl FnOnce(&library::Repo, &facts::Facts) -> library::Answer<T>,
+        subprocess: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.decide(
+            helper,
+            || {
+                let repo = library::Repo::open(&self.root, purpose)?;
+                let facts = self.facts(&repo)?;
+                let answer = library(&repo, &facts)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                Ok(answer)
+            },
+            subprocess,
+        )
+    }
+
+    /// `git`'s listing of its configuration for the repository the library
+    /// has opened. `git` is asked once for each state of the configuration
+    /// files and again when one of them changes.
+    fn facts(&self, repo: &library::Repo) -> library::Answer<Arc<facts::Facts>> {
+        type Watched = Vec<(PathBuf, Option<FileState>)>;
+        type Kept = HashMap<PathBuf, (Watched, Arc<facts::Facts>)>;
+        static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
+
+        let mut files = repo.config_files();
+        files.extend(user_config_files());
+        // Taken before `git` reads the files: a change in between leaves
+        // the old state here, and the next call asks again.
+        let fixed: Option<Watched> = files
+            .iter()
+            .map(|file| Some((file.clone(), FileState::of(file)?)))
+            .collect();
+        let kept = KEPT.get_or_init(Mutex::default);
+        if let (Some(fixed), Ok(kept)) = (&fixed, kept.lock())
+            && let Some((watched, facts)) = kept.get(&self.root)
+            && watched.starts_with(fixed)
+            && watched[fixed.len()..]
+                .iter()
+                .all(|(file, state)| FileState::of(file).as_ref() == Some(state))
+        {
+            return Ok(Arc::clone(facts));
+        }
+        let asked = std::time::SystemTime::now();
+        let facts = Arc::new(facts::Facts::ask(&self.root)?);
+        // A file `git` found by itself is looked at only now. That it was
+        // in this state when `git` read it is known when it has not been
+        // touched for longer than a file system's clock is coarse.
+        let settled = asked.checked_sub(std::time::Duration::from_secs(2));
+        let real = |file: &Path| file.canonicalize().ok();
+        let known: Vec<PathBuf> = files.iter().filter_map(|file| real(file)).collect();
+        let watched = fixed.zip(settled).and_then(|(mut watched, settled)| {
+            for origin in facts.origins() {
+                if known.contains(&real(&origin)?) {
+                    continue;
+                }
+                let state = FileState::of(&origin)??;
+                if !state.unchanged_since(settled) {
+                    return None;
+                }
+                watched.push((origin, Some(state)));
+            }
+            Some(watched)
+        });
+        if let Ok(mut kept) = kept.lock() {
+            match watched {
+                Some(watched) => kept.insert(self.root.clone(), (watched, Arc::clone(&facts))),
+                None => kept.remove(&self.root),
+            };
+        }
+        Ok(facts)
+    }
+
+    /// What `git config` prints for `key` read as `form`, with its exit
+    /// code: 1 for a key that is not set.
+    pub(crate) fn config_read(&self, form: ConfigForm, key: &str) -> Result<CommandOutput> {
+        self.route_facts(
+            Helper::ConfigRead,
+            // No object is read, so replace refs change nothing.
+            library::Purpose::Unreplaced,
+            |_, facts| {
+                let found = match form {
+                    ConfigForm::Text => facts.text(key)?,
+                    ConfigForm::Bool => facts.boolean(key)?.map(|value| value.to_string()),
+                    ConfigForm::Path => facts.path(key)?,
+                };
+                Ok(CommandOutput {
+                    code: i32::from(found.is_none()),
+                    stdout: found.map(|value| value + "\n").unwrap_or_default(),
+                    stderr: String::new(),
+                })
+            },
+            || self.config_read_git(form, key),
+        )
+    }
+
+    fn config_read_git(&self, form: ConfigForm, key: &str) -> Result<CommandOutput> {
+        match form {
+            ConfigForm::Text => self.run_unchecked(["config", "--get", key]),
+            ConfigForm::Bool => self.run_unchecked(["config", "--bool", key]),
+            ConfigForm::Path => self.run_unchecked(["config", "--path", "--get", key]),
+        }
     }
 
     #[cfg(test)]

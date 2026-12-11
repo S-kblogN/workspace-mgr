@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 
 use super::library::{self, Purpose};
 use super::tests::{rerun_apart_marked, rerun_apart_with, untraced};
-use super::{BACKEND_VARIABLE, Choice, GitRepo, Helper, Route, routes, with_backend};
+use super::{BACKEND_VARIABLE, Choice, ConfigForm, GitRepo, Helper, Route, routes, with_backend};
 use crate::error::Result;
 
 mod ancestry;
 mod environment;
+mod facts;
 mod fallbacks;
 mod objects;
 mod paths;
@@ -861,8 +862,9 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
         assert!(error.contains(&format!("{value:?}")), "{error}");
     }
     // Every query that has a library body, and not the probe of the tests.
-    assert_eq!(super::MOVED.len(), 15);
+    assert_eq!(super::MOVED.len(), 16);
     assert!(super::MOVED.contains(&Helper::IsAncestor));
+    assert!(super::MOVED.contains(&Helper::ConfigRead));
     assert!(!super::MOVED.contains(&Helper::Probe));
 }
 
@@ -955,6 +957,10 @@ fn bench_backends() {
         .map(|path| ids[path].clone().unwrap())
         .collect();
 
+    race("config_read", [100, 1000], |_| {
+        let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
+        Ok(read.stdout)
+    });
     for state in ["loose", "packed"] {
         if state == "packed" {
             git(&repo, ["gc", "-q", "--prune=now"]);

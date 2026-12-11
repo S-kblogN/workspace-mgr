@@ -1,0 +1,365 @@
+//! What `git` itself says its configuration is. The library reads the
+//! repository's own file only; every value that may come from the system,
+//! the installation or the user is taken from one listing by `git`, so that
+//! which files count and which of them wins is `git`'s decision. An answer
+//! derived here is the one `git` would act on, or a doubt.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use super::library::{Answer, Doubt};
+use crate::process::run_bytes;
+
+const UNLISTED: &str = "git does not list its configuration";
+const INCLUDES: &str = "configuration includes";
+const NOT_A_KEY: &str = "not a configuration key git takes as it is";
+const NOT_TEXT: &str = "a configuration value is not UTF-8";
+const NOT_BOOLEAN: &str = "a boolean git reads in its own way";
+const NOT_A_PLAIN_PATH: &str = "a path git would expand or refuse";
+const IDENTITY: &str = "a committer identity git would make up, rewrite or refuse";
+const DATED: &str = "the committer date is set";
+const ZONE: &str = "a time zone the library does not vouch for";
+const HOOKS: &str = "a hooks path git resolves in its own way";
+const REF_LOG: &str = "reflogs are not written by the default rule";
+const SYNCED: &str = "files are synced by configuration";
+const LOCK_TIMEOUTS: &str = "lock timeouts are configured";
+const STORE: &str = "the object or ref store is configured";
+
+fn doubt<T>(reason: &'static str) -> Answer<T> {
+    Err(Doubt(reason))
+}
+
+struct Entry {
+    #[cfg_attr(not(test), allow(dead_code))]
+    local: bool,
+    /// The file the entry stands in, below the root when `git` printed it
+    /// relative.
+    origin: PathBuf,
+    key: Vec<u8>,
+    /// `None` for a key that stands without `=`.
+    value: Option<Vec<u8>>,
+}
+
+pub(super) struct Facts {
+    entries: Vec<Entry>,
+}
+
+fn cut(rest: &mut &[u8]) -> Option<Vec<u8>> {
+    let end = rest.iter().position(|byte| *byte == 0)?;
+    let field = rest[..end].to_vec();
+    *rest = &rest[end + 1..];
+    Some(field)
+}
+
+fn boolean_of(value: Option<&[u8]>) -> Option<bool> {
+    let Some(value) = value else {
+        return Some(true);
+    };
+    let is = |word: &str| value.eq_ignore_ascii_case(word.as_bytes());
+    if is("true") || is("yes") || is("on") || is("1") {
+        Some(true)
+    } else if is("false") || is("no") || is("off") || is("0") || value.is_empty() {
+        Some(false)
+    } else {
+        // `git` reads other numbers, with unit suffixes, and fails on the
+        // rest.
+        None
+    }
+}
+
+/// The key as the listing prints it: section and variable in lower case,
+/// the subsection as it is. A key `git config` would refuse, or would take
+/// for an option, is not one.
+fn canonical(key: &str) -> Answer<Vec<u8>> {
+    let (Some(first), Some(last)) = (key.find('.'), key.rfind('.')) else {
+        return doubt(NOT_A_KEY);
+    };
+    let (section, variable) = (&key[..first], &key[last + 1..]);
+    let word = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    if !word(section)
+        || section.starts_with('-')
+        || !word(variable)
+        || !variable.as_bytes()[0].is_ascii_alphabetic()
+        || !key.bytes().all(|byte| (0x20..0x7f).contains(&byte))
+    {
+        return doubt(NOT_A_KEY);
+    }
+    let mut canonical = section.to_ascii_lowercase().into_bytes();
+    canonical.extend_from_slice(&key.as_bytes()[first..=last]);
+    canonical.extend_from_slice(variable.to_ascii_lowercase().as_bytes());
+    Ok(canonical)
+}
+
+impl Facts {
+    /// Asks `git` in the checkout at `root`.
+    pub(super) fn ask(root: &Path) -> Answer<Self> {
+        let Some(at) = root.to_str() else {
+            return doubt(UNLISTED);
+        };
+        let list = [
+            "-C",
+            at,
+            "config",
+            "--null",
+            "--list",
+            "--show-origin",
+            "--show-scope",
+        ];
+        match run_bytes("git", list, root, &BTreeMap::new(), None, false) {
+            Ok(output) if output.code == 0 => Self::parse(&output.stdout, root),
+            _ => doubt(UNLISTED),
+        }
+    }
+
+    /// Reads `<scope> NUL <origin> NUL <key> LF <value> NUL` for each entry,
+    /// where a key without a value is followed by the NUL at once and a
+    /// value may hold line feeds.
+    pub(super) fn parse(listing: &[u8], root: &Path) -> Answer<Self> {
+        let mut entries = Vec::new();
+        let mut rest = listing;
+        while !rest.is_empty() {
+            let (Some(scope), Some(origin), Some(item)) =
+                (cut(&mut rest), cut(&mut rest), cut(&mut rest))
+            else {
+                return doubt(UNLISTED);
+            };
+            let local = match scope.as_slice() {
+                b"local" => true,
+                b"system" | b"global" | b"unknown" => false,
+                // A second file of the repository, or the command line.
+                _ => return doubt(UNLISTED),
+            };
+            let Some(file) = origin.strip_prefix(b"file:") else {
+                return doubt(UNLISTED);
+            };
+            let Ok(file) = std::str::from_utf8(file) else {
+                return doubt(UNLISTED);
+            };
+            if file.is_empty() {
+                return doubt(UNLISTED);
+            }
+            let (key, value) = match item.iter().position(|byte| *byte == b'\n') {
+                Some(end) => (item[..end].to_vec(), Some(item[end + 1..].to_vec())),
+                None => (item, None),
+            };
+            if !key.contains(&b'.') {
+                return doubt(UNLISTED);
+            }
+            // Which file such a key brings in can depend on the branch, on
+            // the remotes and on files that may appear, and none of that
+            // is watched.
+            if key == b"include.path" || key.starts_with(b"includeif.") {
+                return doubt(INCLUDES);
+            }
+            entries.push(Entry {
+                local,
+                origin: root.join(file),
+                key,
+                value,
+            });
+        }
+        Ok(Self { entries })
+    }
+
+    /// The files the listing took an entry from.
+    pub(super) fn origins(&self) -> Vec<PathBuf> {
+        let mut origins: Vec<PathBuf> = Vec::new();
+        for entry in &self.entries {
+            if !origins.contains(&entry.origin) {
+                origins.push(entry.origin.clone());
+            }
+        }
+        origins
+    }
+
+    /// The values of `key`, which is spelt as a user spells it. `git`
+    /// converts each of them, so one it would refuse spoils the last.
+    fn values(&self, key: &str) -> Answer<Vec<Option<&[u8]>>> {
+        let key = canonical(key)?;
+        let matching = self.entries.iter().filter(|entry| entry.key == key);
+        Ok(matching.map(|entry| entry.value.as_deref()).collect())
+    }
+
+    /// What `git config --get <key>` prints before the line feed.
+    pub(super) fn text(&self, key: &str) -> Answer<Option<String>> {
+        match self.values(key)?.last() {
+            None => Ok(None),
+            Some(value) => match String::from_utf8(value.unwrap_or_default().to_vec()) {
+                Ok(text) => Ok(Some(text)),
+                Err(_) => doubt(NOT_TEXT),
+            },
+        }
+    }
+
+    /// What `git config --bool <key>` makes of the key.
+    pub(super) fn boolean(&self, key: &str) -> Answer<Option<bool>> {
+        let mut last = None;
+        for value in self.values(key)? {
+            match boolean_of(value) {
+                Some(read) => last = Some(read),
+                None => return doubt(NOT_BOOLEAN),
+            }
+        }
+        Ok(last)
+    }
+
+    /// What `git config --path --get <key>` prints before the line feed,
+    /// for a path it prints as it stands in the file.
+    pub(super) fn path(&self, key: &str) -> Answer<Option<String>> {
+        let mut last = None;
+        for value in self.values(key)? {
+            match value.map(std::str::from_utf8) {
+                Some(Ok(path)) if !path.is_empty() && !path.starts_with(['~', ':']) => {
+                    last = Some(path.to_owned());
+                }
+                _ => return doubt(NOT_A_PLAIN_PATH),
+            }
+        }
+        Ok(last)
+    }
+}
+
+/// What the writes of the library depend on.
+#[cfg_attr(not(test), allow(dead_code))]
+impl Facts {
+    /// Every value of `key` in the order `git` read them. The key is spelt
+    /// as the listing spells it.
+    pub(super) fn all<'a>(&'a self, key: &str) -> impl Iterator<Item = Option<&'a [u8]>> + 'a {
+        let key = key.as_bytes().to_vec();
+        self.entries
+            .iter()
+            .filter(move |entry| entry.key == key)
+            .map(|entry| entry.value.as_deref())
+    }
+
+    /// The value `git` uses for `key`; the inner `None` is a key without a
+    /// value.
+    pub(super) fn last(&self, key: &str) -> Option<Option<&[u8]>> {
+        self.all(key).last()
+    }
+
+    fn unset(&self, keys: &[&str], reason: &'static str) -> Answer<()> {
+        match keys.iter().any(|key| self.last(key).is_some()) {
+            true => doubt(reason),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether `key` is set anywhere but in the repository's own file,
+    /// `common_config`.
+    pub(super) fn set_outside(&self, key: &str, common_config: &Path) -> bool {
+        let own = common_config.canonicalize().ok();
+        self.entries
+            .iter()
+            .filter(|entry| entry.key == key.as_bytes())
+            .any(|entry| !entry.local || own.is_none() || entry.origin.canonicalize().ok() != own)
+    }
+
+    /// Name and email of the committer as `git` writes them into a reflog
+    /// line. `git` makes up what is not configured from the account and the
+    /// host, and cleans what it finds; both are left to it.
+    pub(super) fn committer(&self) -> Answer<(String, String)> {
+        if std::env::var_os("GIT_COMMITTER_DATE").is_some() {
+            return doubt(DATED);
+        }
+        let keys = [
+            "committer.name",
+            "user.name",
+            "committer.email",
+            "user.email",
+        ];
+        if keys
+            .iter()
+            .any(|key| self.all(key).any(|value| value.is_none()))
+        {
+            return doubt(IDENTITY);
+        }
+        let part = |variable: &str, keys: [&str; 2]| -> Answer<String> {
+            let found = match std::env::var_os(variable) {
+                Some(value) => value.into_encoded_bytes(),
+                None => match keys.iter().find_map(|key| self.last(key)) {
+                    Some(Some(value)) => value.to_vec(),
+                    _ => return doubt(IDENTITY),
+                },
+            };
+            // Older versions of `git` strip a dot as well.
+            let crud = |byte: &u8| *byte <= b' ' || b".,:;<>\"\\'".contains(byte);
+            let (Some(first), Some(last)) = (found.first(), found.last()) else {
+                return doubt(IDENTITY);
+            };
+            if crud(first) || crud(last) || found.iter().any(|byte| b"<>\n\0".contains(byte)) {
+                return doubt(IDENTITY);
+            }
+            String::from_utf8(found).or(doubt(IDENTITY))
+        };
+        let name = part("GIT_COMMITTER_NAME", ["committer.name", "user.name"])?;
+        let email = part("GIT_COMMITTER_EMAIL", ["committer.email", "user.email"])?;
+        Ok((name, email))
+    }
+
+    /// The local zone at this moment as `git` prints it, `+hhmm` or
+    /// `-hhmm`. A zone that cannot be determined is a doubt and never UTC.
+    pub(super) fn zone(&self) -> Answer<String> {
+        if std::env::var_os("TZ").is_some_and(|zone| zone.is_empty() || zone.to_str().is_none()) {
+            return doubt(ZONE);
+        }
+        let Ok(zone) = jiff::tz::TimeZone::try_system() else {
+            return doubt(ZONE);
+        };
+        let seconds = zone.to_offset(jiff::Timestamp::now()).seconds();
+        if seconds % 60 != 0 {
+            return doubt(ZONE);
+        }
+        let (sign, minutes) = (if seconds < 0 { '-' } else { '+' }, seconds.abs() / 60);
+        Ok(format!("{sign}{:02}{:02}", minutes / 60, minutes % 60))
+    }
+
+    /// The directory `git` looks for hooks in. A relative path counts from
+    /// wherever `git` runs, and `~` from the home it finds.
+    pub(super) fn hooks(&self, common_dir: &Path) -> Answer<PathBuf> {
+        match self.last("core.hookspath") {
+            None => Ok(common_dir.join("hooks")),
+            Some(Some(value)) => match std::str::from_utf8(value).map(Path::new) {
+                Ok(path) if path.is_absolute() => Ok(path.to_path_buf()),
+                _ => doubt(HOOKS),
+            },
+            Some(None) => doubt(HOOKS),
+        }
+    }
+
+    /// Whether reflogs follow the rule of a repository with a work tree
+    /// that sets nothing, or sets it to true in so many words.
+    pub(super) fn plain_ref_log(&self) -> Answer<()> {
+        let plain = |value: Option<&[u8]>| value.is_some() && boolean_of(value) == Some(true);
+        match self.all("core.logallrefupdates").all(plain) {
+            true => Ok(()),
+            false => doubt(REF_LOG),
+        }
+    }
+
+    /// Whether no setting asks `git` to sync what it writes.
+    pub(super) fn unsynced(&self) -> Answer<()> {
+        let keys = ["core.fsync", "core.fsyncobjectfiles", "core.fsyncmethod"];
+        self.unset(&keys, SYNCED)
+    }
+
+    /// Whether `git` waits for a ref lock as long as it does by default.
+    pub(super) fn default_locks(&self) -> Answer<()> {
+        let keys = ["core.filesreflocktimeout", "core.packedrefstimeout"];
+        self.unset(&keys, LOCK_TIMEOUTS)
+    }
+
+    /// Whether the settings that shape stored files are the ones the
+    /// library reads in the repository's own file, `common_config`.
+    pub(super) fn own_store_settings(&self, common_config: &Path) -> Answer<()> {
+        if self.set_outside("core.sharedrepository", common_config) {
+            return doubt(STORE);
+        }
+        self.unset(&["core.bigfilethreshold", "core.prefersymlinkrefs"], STORE)
+    }
+}

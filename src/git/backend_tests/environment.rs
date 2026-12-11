@@ -17,8 +17,8 @@ type Found<T> = std::result::Result<T, String>;
 
 /// The repositories and files of one `Lab`, by name below one directory,
 /// so that a child process finds what its parent built.
-struct Stage {
-    base: PathBuf,
+pub(super) struct Stage {
+    pub(super) base: PathBuf,
     ids: BTreeMap<String, String>,
 }
 
@@ -107,26 +107,35 @@ impl Stage {
         }
     }
 
-    fn id(&self, name: &str) -> String {
+    pub(super) fn id(&self, name: &str) -> String {
         self.ids[name].clone()
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         text(&self.base.join(name)).to_owned()
     }
 
-    fn repo(&self, name: &str) -> GitRepo {
+    pub(super) fn repo(&self, name: &str) -> GitRepo {
         GitRepo::at(self.base.join(name))
     }
 }
 
-type Variables = fn(&Stage) -> Vec<(&'static str, String)>;
+pub(super) type Variables = fn(&Stage) -> Vec<(&'static str, String)>;
 
 /// In the process the test runs alone in: builds a stage per object format
 /// and runs the test again for each case, with the variables of the case
 /// and nothing else that `git` reads from the environment or from the
 /// user's files. In such a run: the stage and the name of the case.
 fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
+    staged_in(module_path!(), name, cases)
+}
+
+/// [`staged`] for a test of another module.
+pub(super) fn staged_in(
+    module: &str,
+    name: &str,
+    cases: &[(&str, Variables)],
+) -> Option<(Stage, String)> {
     if let Some(base) = std::env::var_os(STAGE) {
         let case = std::env::var(CASE).unwrap();
         return Some((Stage::load(Path::new(&base)), case));
@@ -141,7 +150,12 @@ fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
                 if !environment.iter().any(|(name, _)| *name == "HOME") {
                     environment.push(("HOME", stage.path("home/empty")));
                 }
-                environment.push(("XDG_CONFIG_HOME", stage.path("home/empty/none")));
+                if !environment
+                    .iter()
+                    .any(|(name, _)| *name == "XDG_CONFIG_HOME")
+                {
+                    environment.push(("XDG_CONFIG_HOME", stage.path("home/empty/none")));
+                }
                 environment.push((STAGE, stage.path("")));
                 environment.push((CASE, (*case).to_owned()));
                 environment
@@ -157,7 +171,7 @@ fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
             })
             .collect();
         let borrowed: Vec<&[(&str, &str)]> = borrowed.iter().map(Vec::as_slice).collect();
-        assert!(!rerun_apart_marked(module_path!(), name, &borrowed, STAGE));
+        assert!(!rerun_apart_marked(module, name, &borrowed, STAGE));
     }
     None
 }
