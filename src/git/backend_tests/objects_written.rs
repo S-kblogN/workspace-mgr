@@ -652,6 +652,25 @@ fn objects_git_would_check_are_left_to_git() {
                 "commit",
                 commit(plain.replace("message", "mess\0age")),
             ),
+            // The committer alone is not the plain one.
+            (
+                "committer angle",
+                true,
+                "commit",
+                commit_of(&id, IDENT, &IDENT.replace("mgr <", "m<gr <"), "message\n"),
+            ),
+            (
+                "committer outer space",
+                false,
+                "commit",
+                commit_of(&id, IDENT, &IDENT.replace("mgr <", "mgr  <"), "message\n"),
+            ),
+            (
+                "committer date",
+                true,
+                "commit",
+                commit_of(&id, IDENT, &IDENT.replace("> 0 +", "> 01 +"), "message\n"),
+            ),
             ("no commit", true, "commit", b"not a commit".to_vec()),
             ("tag", true, "tag", b"not a tag".to_vec()),
             ("bogus", true, "bogus", b"content\n".to_vec()),
