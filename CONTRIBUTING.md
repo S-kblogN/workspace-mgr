@@ -16,6 +16,19 @@ either the test-only filesystem adapter or the CI-owned versioned MinIO service.
 They must not read user credentials, contact a real cloud remote, or depend on
 deleting shared remote objects after the test.
 
+A local Git read answered by the Git library (`src/git/library.rs`) keeps its
+`git` body, and needs a comparison test through `agree` in
+`src/git/backend_tests.rs` that runs both on every repository shape of the
+`Lab`, in SHA-1 and SHA-256, with the expected route. Run the suite three
+times: as above, with `WORKSPACE_MGR_GIT_BACKEND=git`, and with
+`WORKSPACE_MGR_GIT_BACKEND=library` (a value only test builds accept).
+A comparison test starts with `if !alone!() { return; }`: it then runs in a
+process of its own without `GIT_` variables and with an empty home directory.
+The system's Git config (`/etc/gitconfig`) cannot be hidden without a `GIT_`
+variable, so these tests assume it sets nothing that changes how Git stores
+or reads a repository (such as `safe.bareRepository`, `pack.indexVersion` or
+`core.preferSymlinkRefs`).
+
 ## Information locality
 
 Keep information at its point of use. Default `instructions` and explicit

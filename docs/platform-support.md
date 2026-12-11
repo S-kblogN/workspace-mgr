@@ -13,6 +13,22 @@ run in the Rust
 binary, including AWS Signature Version 4, exact-version reads, history copying,
 registry publication, and cancellation. They require no Python or DVC install.
 
+Local read-only Git queries (refs, ancestry, trees, file content at a
+revision, object kinds, repository directories) are answered inside the
+process by a Git library where it is sure of the answer; the `git` executable
+answers the rest and is still required. The environment variable
+`WORKSPACE_MGR_GIT_BACKEND` chooses who answers:
+
+- `auto`, empty or unset (the default): the library answers where it can.
+- `git`: every local read runs the `git` executable, as releases up to
+  0.8.15 did.
+
+Any other value is an error. Set `WORKSPACE_MGR_GIT_BACKEND=git` when a
+command reads something other than what `git` prints for the same repository:
+it lets you keep working, and the difference is a bug to report. The cases in
+which the library stands back by itself are listed under
+[Git access](architecture.md#queries-answered-in-the-process).
+
 `workspace-mgr manage` converts legacy DVC metadata into versioned native JSON
 manifests while retaining exact object versions and reusable cache bytes.
 Fresh repositories create no DVC configuration or pointers.

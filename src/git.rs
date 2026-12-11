@@ -1,11 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::process::{
     ByteOutput, CommandOutput, run_bytes, run_unchecked, run_with, run_within, stream,
 };
+
+#[cfg(test)]
+mod backend_tests;
+mod library;
 
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -89,6 +94,195 @@ fn says_no_repository(stderr: &str) -> bool {
     .any(|marker| stderr.contains(marker))
 }
 
+/// The queries that have a body in the Git library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Helper {
+    NameValidation,
+    ObjectTypes,
+    Blobs,
+    UnreplacedObject,
+    OptionalOid,
+    SymbolicTarget,
+    CurrentBranch,
+    TreeEntries,
+    FileIds,
+    ListTree,
+    Peel,
+    IsAncestor,
+    MergeBase,
+    Directories,
+    Discover,
+    #[cfg(test)]
+    Probe,
+}
+
+/// The queries the library answers by default. One that is not listed has a
+/// library body that only the tests run.
+const MOVED: &[Helper] = &[
+    Helper::NameValidation,
+    Helper::ObjectTypes,
+    Helper::Blobs,
+    Helper::UnreplacedObject,
+    Helper::OptionalOid,
+    Helper::SymbolicTarget,
+    Helper::CurrentBranch,
+    Helper::TreeEntries,
+    Helper::FileIds,
+    Helper::ListTree,
+    Helper::Peel,
+    Helper::IsAncestor,
+    Helper::MergeBase,
+    Helper::Directories,
+    Helper::Discover,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// Every query runs `git`.
+    Subprocess,
+    Default,
+    /// Every query that has a library body asks the library first.
+    #[cfg(any(test, feature = "test-storage"))]
+    Library,
+}
+
+/// Lets a user whom a difference between the library and `git` stops keep
+/// working: `git` sends every query to the `git` executable.
+const BACKEND_VARIABLE: &str = "WORKSPACE_MGR_GIT_BACKEND";
+
+impl Choice {
+    fn parse(value: Option<&std::ffi::OsStr>) -> std::result::Result<Self, String> {
+        match value.map(std::ffi::OsStr::to_str) {
+            None | Some(Some("" | "auto")) => Ok(Self::Default),
+            Some(Some("git")) => Ok(Self::Subprocess),
+            #[cfg(any(test, feature = "test-storage"))]
+            Some(Some("library")) => Ok(Self::Library),
+            Some(_) => Err(format!(
+                "{BACKEND_VARIABLE} must be `git` or `auto`, found {:?}",
+                value.unwrap_or_default()
+            )),
+        }
+    }
+
+    fn current() -> Result<Self> {
+        #[cfg(test)]
+        if let Some(forced) = FORCED.get() {
+            return Ok(forced);
+        }
+        static CONFIGURED: OnceLock<std::result::Result<Choice, String>> = OnceLock::new();
+        CONFIGURED
+            .get_or_init(|| Self::parse(std::env::var_os(BACKEND_VARIABLE).as_deref()))
+            .clone()
+            .map_err(Error::message)
+    }
+
+    /// Why the library is not asked for `helper`, when it is not.
+    fn excludes(self, helper: Helper) -> Option<&'static str> {
+        match self {
+            Self::Subprocess => Some("the git backend is chosen"),
+            Self::Default if MOVED.contains(&helper) => None,
+            Self::Default => Some("the query has not moved"),
+            #[cfg(any(test, feature = "test-storage"))]
+            Self::Library => None,
+        }
+    }
+}
+
+const GIT_REFUSES: &str = "git does not start with this configuration";
+
+/// What tells one file in one state from every other without reading it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileState {
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl FileState {
+    /// `Some(None)` for a file that does not exist, `None` when that
+    /// cannot be told.
+    fn of(file: &Path) -> Option<Option<Self>> {
+        let found = match fs::metadata(file) {
+            Ok(found) => found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            Err(_) => return None,
+        };
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (found.dev(), found.ino(), found.ctime(), found.ctime_nsec())
+        };
+        Some(Some(Self {
+            length: found.len(),
+            modified: found.modified().ok(),
+            #[cfg(unix)]
+            identity,
+            #[cfg(not(unix))]
+            path: file.to_path_buf(),
+        }))
+    }
+}
+
+/// The configuration files of the user and of the system that `git` reads
+/// in their usual places.
+fn user_config_files() -> Vec<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = set("HOME").map(PathBuf::from);
+    let mut files = vec![PathBuf::from("/etc/gitconfig")];
+    match (set("XDG_CONFIG_HOME"), &home) {
+        (Some(base), _) => files.push(PathBuf::from(base).join("git/config")),
+        (None, Some(home)) => files.push(home.join(".config/git/config")),
+        (None, None) => {}
+    }
+    files.extend(home.map(|home| home.join(".gitconfig")));
+    files
+}
+
+/// Who answered a query; for `git`, the library's reason to stand back.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Library,
+    Subprocess(&'static str),
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED: std::cell::Cell<Option<Choice>> = const { std::cell::Cell::new(None) };
+    static ROUTES: std::cell::RefCell<Option<Vec<(Helper, Route)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `body` with `choice` in place of the environment's, on this thread.
+#[cfg(test)]
+fn with_backend<T>(choice: Choice, body: impl FnOnce() -> T) -> T {
+    let previous = FORCED.replace(Some(choice));
+    let value = body();
+    FORCED.set(previous);
+    value
+}
+
+/// The value of `body` and the route of each query it made on this thread.
+#[cfg(test)]
+fn routes<T>(body: impl FnOnce() -> T) -> (T, Vec<(Helper, Route)>) {
+    let previous = ROUTES.replace(Some(Vec::new()));
+    let value = body();
+    let taken = ROUTES.replace(previous).unwrap_or_default();
+    (value, taken)
+}
+
+#[cfg(test)]
+fn record(helper: Helper, route: Route) {
+    ROUTES.with_borrow_mut(|routes| {
+        if let Some(routes) = routes {
+            routes.push((helper, route));
+        }
+    });
+}
+
 impl GitRepo {
     /// A handle for the checkout at `root`, which is not inspected.
     pub fn at(root: impl Into<PathBuf>) -> Self {
@@ -103,6 +297,23 @@ impl GitRepo {
             path: path.to_path_buf(),
             source,
         })?;
+        // The library knows a top level when it opens one. Where Git
+        // would search upwards or refuse, Git does.
+        let found = Self::at(&candidate);
+        found.decide(
+            Helper::Discover,
+            || {
+                library::is_top_level(&candidate)?;
+                // No object is read, so replace refs do not matter.
+                let repo = library::Repo::open(&candidate, library::Purpose::Unreplaced)?;
+                found.git_starts(&repo)?;
+                Ok(found.clone())
+            },
+            || Self::discover_git(&candidate),
+        )
+    }
+
+    fn discover_git(candidate: &Path) -> Result<Self> {
         let output = run_unchecked(
             "git",
             [
@@ -111,7 +322,7 @@ impl GitRepo {
                 "rev-parse",
                 "--show-toplevel",
             ],
-            &candidate,
+            candidate,
         )?;
         if output.success() {
             return Ok(Self::at(output.stdout.trim()));
@@ -355,6 +566,106 @@ impl GitRepo {
         })
     }
 
+    /// Answers `helper` from the library when the backend choice allows it
+    /// and the library is sure, and from `git` otherwise. A doubt is not an
+    /// answer: every error, and every absent ref or object, is the one `git`
+    /// gives.
+    fn decide<T>(
+        &self,
+        helper: Helper,
+        library: impl FnOnce() -> library::Answer<T>,
+        subprocess: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let answer = match Choice::current()?.excludes(helper) {
+            Some(reason) => Err(library::Doubt(reason)),
+            None => library(),
+        };
+        match answer {
+            Ok(value) => {
+                #[cfg(test)]
+                record(helper, Route::Library);
+                Ok(value)
+            }
+            Err(doubt) => {
+                #[cfg(test)]
+                record(helper, Route::Subprocess(doubt.0));
+                #[cfg(not(test))]
+                let _ = doubt;
+                subprocess()
+            }
+        }
+    }
+
+    /// [`Self::decide`] for a query that reads the repository, which the
+    /// library opens for this call alone.
+    fn route<T>(
+        &self,
+        helper: Helper,
+        purpose: library::Purpose,
+        library: impl FnOnce(&library::Repo) -> library::Answer<T>,
+        subprocess: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.decide(
+            helper,
+            || {
+                let repo = library::Repo::open(&self.root, purpose)?;
+                let answer = library(&repo)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                Ok(answer)
+            },
+            subprocess,
+        )
+    }
+
+    /// Whether `git` starts in the repository the library has opened, to be
+    /// asked before an answer of the library leaves: `git` refuses to run
+    /// with a configuration value it cannot read, from whichever file, and
+    /// the library reads few of them. `git` is asked once for each state of
+    /// the configuration files and again when one of them changes.
+    fn git_starts(&self, repo: &library::Repo) -> library::Answer<()> {
+        type State = Vec<Option<FileState>>;
+        static TAKEN: OnceLock<Mutex<std::collections::HashSet<State>>> = OnceLock::new();
+
+        let mut files = repo.config_files();
+        files.extend(user_config_files());
+        let state: Option<State> = files.iter().map(|file| FileState::of(file)).collect();
+        let taken = TAKEN.get_or_init(Mutex::default);
+        let known = |state: &State| taken.lock().is_ok_and(|taken| taken.contains(state));
+        if state.as_ref().is_some_and(known) {
+            return Ok(());
+        }
+        // The empty tree exists in every repository, so only what `git`
+        // makes of its configuration decides. Parsing a tree reads the
+        // settings `git` looks at late as well.
+        let empty_tree = match repo.hex_length() {
+            40 => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            _ => "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+        };
+        let tree = format!("{empty_tree}^{{tree}}");
+        match self.run_unchecked(["rev-parse", "--verify", "-q", &tree]) {
+            Ok(output) if output.success() && output.stdout.trim() == empty_tree => {}
+            _ => return Err(library::Doubt(GIT_REFUSES)),
+        }
+        if let (Some(state), Ok(mut taken)) = (state, taken.lock()) {
+            taken.insert(state);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn object_format(&self, purpose: library::Purpose) -> Result<String> {
+        self.route(
+            Helper::Probe,
+            purpose,
+            |repo| repo.object_format().map(str::to_owned),
+            || {
+                let output = self.run(["rev-parse", "--show-object-format"])?;
+                Ok(output.stdout.trim().to_owned())
+            },
+        )
+    }
+
     pub fn run<I, S>(&self, args: I) -> Result<CommandOutput>
     where
         I: IntoIterator<Item = S>,
@@ -453,6 +764,24 @@ impl GitRepo {
     /// batches. NUL framing keeps Git's filename quoting out of comparisons.
     /// A revision that is not a tree-ish is an error; an absent path is omitted.
     pub(crate) fn tree_entries(
+        &self,
+        revision: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, TreeEntry>> {
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        // The library knows the entries of a tree it has read, and so the
+        // paths that tree does not have.
+        self.route(
+            Helper::TreeEntries,
+            library::Purpose::Replaced,
+            |repo| repo.tree_entries(revision, paths),
+            || self.tree_entries_git(revision, paths),
+        )
+    }
+
+    fn tree_entries_git(
         &self,
         revision: &str,
         paths: &[String],
@@ -571,6 +900,43 @@ impl GitRepo {
         with_trees: bool,
         with_sizes: bool,
     ) -> Result<Vec<TreeRecord>> {
+        // Prefixes that need more than one `git` call are listed call by
+        // call, and that order is the one of the `git` body.
+        let one_call = under.is_empty() || {
+            let literal = under
+                .iter()
+                .map(|path| format!(":(literal){path}"))
+                .collect::<Vec<_>>();
+            pathspec_batches(&literal).len() == 1
+        };
+        self.decide(
+            Helper::ListTree,
+            || {
+                if !one_call {
+                    return Err(library::Doubt("more prefixes than one git call takes"));
+                }
+                // The size of a blob is in its header, which `git` reads
+                // alone; the library would read and hash every blob whole.
+                if with_sizes {
+                    return Err(library::Doubt("sizes are read by git"));
+                }
+                let repo = library::Repo::open(&self.root, library::Purpose::Replaced)?;
+                let listed = repo.list_tree(revision, under, with_trees)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                Ok(listed)
+            },
+            || self.list_tree_git(revision, under, with_trees, with_sizes),
+        )
+    }
+
+    fn list_tree_git(
+        &self,
+        revision: &str,
+        under: &[String],
+        with_trees: bool,
+        with_sizes: bool,
+    ) -> Result<Vec<TreeRecord>> {
         let mut options = vec!["ls-tree".to_owned(), "-r".to_owned()];
         if with_trees {
             options.push("-t".to_owned());
@@ -616,6 +982,29 @@ impl GitRepo {
     /// its tree), following annotated tags. One answer per input, in order:
     /// the object ID and kind, or `None` when Git finds no such object.
     pub(crate) fn peel(
+        &self,
+        revisions: &[String],
+        to_tree: bool,
+    ) -> Result<Vec<Option<(String, String)>>> {
+        if revisions.is_empty() {
+            return Ok(Vec::new());
+        }
+        for revision in revisions {
+            if revision.is_empty() || revision.chars().any(char::is_whitespace) {
+                return Err(Error::message(format!("invalid Git revision {revision:?}")));
+            }
+        }
+        // The library knows what an object it has read names. That there
+        // is no such object is for `git` to say, for all revisions at once.
+        self.route(
+            Helper::Peel,
+            library::Purpose::Replaced,
+            |repo| repo.peel(revisions, to_tree),
+            || self.peel_git(revisions, to_tree),
+        )
+    }
+
+    fn peel_git(
         &self,
         revisions: &[String],
         to_tree: bool,
@@ -731,6 +1120,21 @@ impl GitRepo {
         if !is_oid(oid) {
             return Err(Error::message(format!("invalid Git object ID {oid:?}")));
         }
+        self.route(
+            Helper::UnreplacedObject,
+            library::Purpose::Unreplaced,
+            |repo| {
+                let (kind, body) = repo.object(oid)?;
+                Ok((kind.to_owned(), body))
+            },
+            || self.unreplaced_object_git(oid),
+        )
+    }
+
+    fn unreplaced_object_git(&self, oid: &str) -> Result<(String, Vec<u8>)> {
+        if !is_oid(oid) {
+            return Err(Error::message(format!("invalid Git object ID {oid:?}")));
+        }
         // One batch record answers kind and body together; the body equals
         // what `cat-file <kind> <oid>` prints.
         let output = self
@@ -820,6 +1224,39 @@ impl GitRepo {
         verify_existence: bool,
         blobs_only: bool,
     ) -> Result<BTreeMap<String, Option<String>>> {
+        let mut found = if paths.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.route(
+                Helper::FileIds,
+                library::Purpose::Replaced,
+                |repo| repo.file_ids(revision, paths, regular_only, blobs_only),
+                || self.file_ids_git(revision, paths, regular_only, blobs_only),
+            )?
+        };
+        if verify_existence {
+            let objects =
+                self.object_types(&found.values().filter_map(Clone::clone).collect::<Vec<_>>())?;
+            for oid in found.values_mut() {
+                if oid.as_ref().is_some_and(|oid| {
+                    let kind = objects.get(oid).and_then(Option::as_deref);
+                    kind.is_none() || (blobs_only && kind != Some("blob"))
+                }) {
+                    *oid = None;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The tree listing behind [`Self::file_ids`].
+    fn file_ids_git(
+        &self,
+        revision: &str,
+        paths: &[String],
+        regular_only: bool,
+        blobs_only: bool,
+    ) -> Result<BTreeMap<String, Option<String>>> {
         let mut found = paths
             .iter()
             .map(|path| (path.clone(), None))
@@ -862,24 +1299,37 @@ impl GitRepo {
                 }
             }
         }
-        if verify_existence {
-            let objects =
-                self.object_types(&found.values().filter_map(Clone::clone).collect::<Vec<_>>())?;
-            for oid in found.values_mut() {
-                if oid.as_ref().is_some_and(|oid| {
-                    let kind = objects.get(oid).and_then(Option::as_deref);
-                    kind.is_none() || (blobs_only && kind != Some("blob"))
-                }) {
-                    *oid = None;
-                }
-            }
-        }
         Ok(found)
     }
 
     /// Checks every unique object with the same existence/type semantics as
     /// individual `cat-file -e`/`-t` calls, including broken tree references.
     pub fn object_types(&self, oids: &[String]) -> Result<BTreeMap<String, Option<String>>> {
+        let unique = oids.iter().collect::<BTreeSet<_>>();
+        if unique.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        for oid in &unique {
+            if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(Error::message(format!("invalid Git object ID {oid:?}")));
+            }
+        }
+        // The library knows the kind of an object it has read. That an
+        // object is missing is for `git` to say, for all of them at once.
+        self.route(
+            Helper::ObjectTypes,
+            library::Purpose::Replaced,
+            |repo| {
+                unique
+                    .iter()
+                    .map(|oid| Ok(((*oid).clone(), Some(repo.object_kind(oid)?.to_owned()))))
+                    .collect()
+            },
+            || self.object_types_git(oids),
+        )
+    }
+
+    fn object_types_git(&self, oids: &[String]) -> Result<BTreeMap<String, Option<String>>> {
         let unique = oids.iter().collect::<BTreeSet<_>>();
         if unique.is_empty() {
             return Ok(BTreeMap::new());
@@ -950,11 +1400,37 @@ impl GitRepo {
                 )));
             }
         }
+        // The library delivers blobs until one it cannot vouch for; `git`
+        // then reads that one and the rest, so that a missing object or one
+        // of another kind is reported in its words and no blob comes twice.
+        let mut visited = 0;
+        let answered = self.route(
+            Helper::Blobs,
+            library::Purpose::Replaced,
+            |repo| {
+                // Before a blob is handed over, not after the last one.
+                self.git_starts(repo)?;
+                repo.visit_blobs(&oids, &mut visited, &mut visit).map(Some)
+            },
+            || Ok(None),
+        )?;
+        match answered {
+            Some(result) => result,
+            None => self.visit_blobs_git(&oids[visited..], visit),
+        }
+    }
+
+    /// `oids` are unique, valid and not empty.
+    fn visit_blobs_git(
+        &self,
+        oids: &[&String],
+        mut visit: impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let input = oids
             .iter()
             .map(|oid| format!("{oid}\n"))
             .collect::<String>();
-        let mut decoder = BlobBatchDecoder::new(&oids);
+        let mut decoder = BlobBatchDecoder::new(oids);
         self.stream(["cat-file", "--batch"], Some(input.as_bytes()), |chunk| {
             decoder.feed(chunk, &mut visit)
         })?;
@@ -1059,6 +1535,10 @@ impl GitRepo {
     }
 
     pub fn common_dir(&self) -> Result<PathBuf> {
+        self.directories(|(_, common_dir)| common_dir, || self.common_dir_git())
+    }
+
+    fn common_dir_git(&self) -> Result<PathBuf> {
         let raw = self.run(["rev-parse", "--git-common-dir"])?.stdout;
         let path = PathBuf::from(raw.trim());
         if path.is_absolute() {
@@ -1069,6 +1549,10 @@ impl GitRepo {
     }
 
     pub fn git_dir(&self) -> Result<PathBuf> {
+        self.directories(|(git_dir, _)| git_dir, || self.git_dir_git())
+    }
+
+    fn git_dir_git(&self) -> Result<PathBuf> {
         let raw = self.run(["rev-parse", "--git-dir"])?.stdout;
         let path = PathBuf::from(raw.trim());
         if path.is_absolute() {
@@ -1076,6 +1560,20 @@ impl GitRepo {
         } else {
             Ok(self.root.join(path))
         }
+    }
+
+    fn directories(
+        &self,
+        choose: impl FnOnce((PathBuf, PathBuf)) -> PathBuf,
+        subprocess: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<PathBuf> {
+        self.route(
+            Helper::Directories,
+            // No object is read, so replace refs do not matter.
+            library::Purpose::Unreplaced,
+            |repo| repo.directories().map(choose),
+            subprocess,
+        )
     }
 
     pub fn branch_worktrees(&self, branch: &str) -> Result<Vec<PathBuf>> {
@@ -1105,6 +1603,15 @@ impl GitRepo {
     }
 
     pub fn current_branch(&self) -> Result<Option<String>> {
+        self.route(
+            Helper::CurrentBranch,
+            library::Purpose::Replaced,
+            library::Repo::current_branch,
+            || self.current_branch_git(),
+        )
+    }
+
+    fn current_branch_git(&self) -> Result<Option<String>> {
         let output = self.run_unchecked(["symbolic-ref", "--quiet", "--short", "HEAD"])?;
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),
@@ -1120,6 +1627,22 @@ impl GitRepo {
     /// to: a tag ref gives the tag object, and the object is not looked up.
     /// `None` means the ref does not exist; a ref Git cannot read is an error.
     pub fn optional_oid(&self, reference: &str) -> Result<Option<String>> {
+        if reference != "HEAD" && !reference.starts_with("refs/") {
+            return Err(Error::message(format!(
+                "cannot resolve {reference:?}: expected HEAD or a full ref name"
+            )));
+        }
+        // The library knows the id of a ref it has read. That a ref does
+        // not exist is for `git` to say.
+        self.route(
+            Helper::OptionalOid,
+            library::Purpose::Replaced,
+            |repo| repo.ref_id(reference).map(Some),
+            || self.optional_oid_git(reference),
+        )
+    }
+
+    fn optional_oid_git(&self, reference: &str) -> Result<Option<String>> {
         if reference != "HEAD" && !reference.starts_with("refs/") {
             return Err(Error::message(format!(
                 "cannot resolve {reference:?}: expected HEAD or a full ref name"
@@ -1148,6 +1671,15 @@ impl GitRepo {
     /// whether or not that target exists. `None` means `reference` is a plain
     /// ref or does not exist.
     pub fn symbolic_target(&self, reference: &str) -> Result<Option<String>> {
+        self.route(
+            Helper::SymbolicTarget,
+            library::Purpose::Replaced,
+            |repo| repo.symbolic_target(reference),
+            || self.symbolic_target_git(reference),
+        )
+    }
+
+    fn symbolic_target_git(&self, reference: &str) -> Result<Option<String>> {
         let output = self.run_unchecked(["symbolic-ref", "--quiet", reference])?;
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),
@@ -1163,6 +1695,8 @@ impl GitRepo {
     /// Git's order. A ref that Git skips because it cannot read it fails the
     /// listing: callers treat a ref that is not listed as one that does not
     /// exist.
+    // This runs `git`: the library takes its view of the packed refs before
+    // it walks the loose ones, so a ref packed in between would be left out.
     pub(crate) fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
         let mut format = "--format=%(refname)%00%(objectname)%00%(symref)".to_owned();
         if peel_tags {
@@ -1211,6 +1745,15 @@ impl GitRepo {
     /// Whether commit `ancestor` is reachable from commit `descendant`; a
     /// commit is its own ancestor.
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        self.route(
+            Helper::IsAncestor,
+            library::Purpose::Replaced,
+            |repo| repo.is_ancestor(ancestor, descendant),
+            || self.is_ancestor_git(ancestor, descendant),
+        )
+    }
+
+    fn is_ancestor_git(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         let output = self.run_unchecked(["merge-base", "--is-ancestor", ancestor, descendant])?;
         match output.code {
             0 => Ok(true),
@@ -1225,6 +1768,15 @@ impl GitRepo {
     /// A best common ancestor of two commits; `None` when their histories
     /// are unrelated.
     pub fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
+        self.route(
+            Helper::MergeBase,
+            library::Purpose::Replaced,
+            |repo| repo.merge_base(one, two),
+            || self.merge_base_git(one, two),
+        )
+    }
+
+    fn merge_base_git(&self, one: &str, two: &str) -> Result<Option<String>> {
         let output = self.run_unchecked(["merge-base", one, two])?;
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),
@@ -1346,8 +1898,31 @@ impl GitRepo {
         Ok(())
     }
 
+    /// Git checks a name without a repository, but it does enter the
+    /// directory, and takes no NUL in an argument.
+    fn name_needs_git(&self, name: &str) -> library::Answer<()> {
+        if name.contains('\0') {
+            Err(library::Doubt("NUL in the name"))
+        } else if !self.root.is_dir() {
+            Err(library::Doubt("the root is not a directory"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Whether `branch` is a name Git accepts below `refs/heads/`.
     pub fn is_valid_branch(&self, branch: &str) -> Result<bool> {
+        self.decide(
+            Helper::NameValidation,
+            || {
+                self.name_needs_git(branch)?;
+                Ok(library::valid_ref_name(&format!("refs/heads/{branch}")))
+            },
+            || self.is_valid_branch_git(branch),
+        )
+    }
+
+    fn is_valid_branch_git(&self, branch: &str) -> Result<bool> {
         let output = self.run_unchecked(["check-ref-format", &format!("refs/heads/{branch}")])?;
         match output.code {
             0 => Ok(true),
@@ -1360,25 +1935,67 @@ impl GitRepo {
     }
 
     pub fn validate_branch(&self, branch: &str) -> Result<()> {
+        self.decide(
+            Helper::NameValidation,
+            || {
+                self.name_needs_git(branch)?;
+                if library::valid_ref_name(&format!("refs/heads/{branch}")) {
+                    Ok(())
+                } else {
+                    // The error for a bad name stays the one Git's exit gives.
+                    Err(library::Doubt("the name is not valid"))
+                }
+            },
+            || self.validate_branch_git(branch),
+        )
+    }
+
+    fn validate_branch_git(&self, branch: &str) -> Result<()> {
         self.run(["check-ref-format", &format!("refs/heads/{branch}")])?;
         Ok(())
     }
 
     pub fn validate_remote_name(&self, remote: &str) -> Result<()> {
-        if remote.starts_with('-') || remote.chars().any(char::is_whitespace) {
-            return Err(Error::message(format!(
-                "unsafe Git remote name {remote:?}; configure a named remote"
-            )));
-        }
+        refuse_unsafe_remote_name(remote)?;
+        self.decide(
+            Helper::NameValidation,
+            || {
+                self.name_needs_git(remote)?;
+                let probe = format!("refs/remotes/{remote}/workspace-mgr-probe");
+                Ok(if library::valid_ref_name(&probe) {
+                    Ok(())
+                } else {
+                    Err(invalid_remote_name(remote))
+                })
+            },
+            || Ok(self.validate_remote_name_git(remote)),
+        )?
+    }
+
+    fn validate_remote_name_git(&self, remote: &str) -> Result<()> {
+        refuse_unsafe_remote_name(remote)?;
         let probe = format!("refs/remotes/{remote}/workspace-mgr-probe");
         let checked = self.run_unchecked(["check-ref-format", &probe])?;
         if !checked.success() {
-            return Err(Error::message(format!(
-                "invalid Git remote name {remote:?}; configure a named remote"
-            )));
+            return Err(invalid_remote_name(remote));
         }
         Ok(())
     }
+}
+
+fn refuse_unsafe_remote_name(remote: &str) -> Result<()> {
+    if remote.starts_with('-') || remote.chars().any(char::is_whitespace) {
+        return Err(Error::message(format!(
+            "unsafe Git remote name {remote:?}; configure a named remote"
+        )));
+    }
+    Ok(())
+}
+
+fn invalid_remote_name(remote: &str) -> Error {
+    Error::message(format!(
+        "invalid Git remote name {remote:?}; configure a named remote"
+    ))
 }
 
 /// Bounds the argument payload on all supported platforms. Input protocols are
@@ -1807,16 +2424,64 @@ mod tests {
     /// each environment, so that the Git processes of that run inherit it;
     /// the variables cannot be set here, where other tests run in parallel.
     /// True in such a process: the caller then runs its body.
-    fn rerun_with(module: &str, name: &str, environments: &[&[(&str, &str)]]) -> bool {
-        const MARK: &str = "WORKSPACE_MGR_TEST_RERUN";
-        if std::env::var_os(MARK).is_some() {
+    pub(super) fn rerun_with(module: &str, name: &str, environments: &[&[(&str, &str)]]) -> bool {
+        rerun(module, name, environments, false, MARK)
+    }
+
+    const MARK: &str = "WORKSPACE_MGR_TEST_RERUN";
+
+    /// [`rerun_with`] in processes that inherit no `GIT_` variable and no
+    /// backend choice and find no configuration of a user, so the outcome
+    /// does not depend on who runs the tests. The configuration of the
+    /// system stays: only a `GIT_` variable would hide it.
+    pub(super) fn rerun_apart_with(
+        module: &str,
+        name: &str,
+        environments: &[&[(&str, &str)]],
+    ) -> bool {
+        rerun(module, name, environments, true, MARK)
+    }
+
+    /// [`rerun_apart_with`] for a test that already runs in such a process
+    /// and starts further ones: those are told from it by `mark`.
+    pub(super) fn rerun_apart_marked(
+        module: &str,
+        name: &str,
+        environments: &[&[(&str, &str)]],
+        mark: &str,
+    ) -> bool {
+        rerun(module, name, environments, true, mark)
+    }
+
+    fn rerun(
+        module: &str,
+        name: &str,
+        environments: &[&[(&str, &str)]],
+        apart: bool,
+        mark: &str,
+    ) -> bool {
+        if std::env::var_os(mark).is_some() {
             return true;
         }
         let (_, module) = module.split_once("::").unwrap();
         for environment in environments {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
-                .env(MARK, "1")
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            let test = format!("{module}::{name}");
+            // The caller may be a test that runs only on request.
+            command.args(["--exact", &test, "--nocapture", "--include-ignored"]);
+            let home = tempfile::tempdir().unwrap();
+            if apart {
+                for (variable, _) in std::env::vars_os() {
+                    let inherited = variable.to_string_lossy();
+                    if inherited.starts_with("GIT_") || inherited == BACKEND_VARIABLE {
+                        command.env_remove(&variable);
+                    }
+                }
+                command.env("HOME", home.path());
+                command.env("XDG_CONFIG_HOME", home.path().join("none"));
+            }
+            let output = command
+                .env(mark, "1")
                 .envs(environment.iter().copied())
                 .output()
                 .unwrap();
@@ -1831,7 +2496,7 @@ mod tests {
     }
 
     /// Git's output without the lines `GIT_TRACE` adds, which carry the time.
-    fn untraced(text: &str) -> String {
+    pub(super) fn untraced(text: &str) -> String {
         text.lines()
             .filter(|line| !line.contains(" trace: "))
             .collect::<Vec<_>>()
@@ -3790,6 +4455,13 @@ mod tests {
         }
     }
 
+    /// Worker threads share one `GitRepo` and clone it freely.
+    #[test]
+    fn a_repository_handle_can_be_shared_between_threads() {
+        fn shared<T: Clone + Send + Sync>() {}
+        shared::<GitRepo>();
+    }
+
     /// Local read-only Git queries live behind `GitRepo`, so the backend can
     /// change in this file alone. This scan fails when production code in
     /// another file names one of those commands again.
@@ -3918,6 +4590,57 @@ mod tests {
                 "local read-only Git queries outside src/git.rs; add a typed helper to GitRepo:\n{}",
                 found.join("\n")
             );
+        }
+
+        fn sources(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+
+        /// The library's types stay in one file, tests included, so the
+        /// library can be replaced or dropped there.
+        #[test]
+        fn the_git_library_is_named_in_one_file_only() {
+            let directory = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+            let mut files = Vec::new();
+            sources(directory, &mut files);
+            assert!(
+                files.len() > 50,
+                "scanned only {} source files",
+                files.len()
+            );
+            let library = directory.join("git/library.rs");
+            assert!(files.contains(&library));
+            let named = concat!("gix", "::");
+            let found: Vec<_> = files
+                .iter()
+                .filter(|path| **path != library)
+                .filter(|path| fs::read_to_string(path).unwrap().contains(named))
+                .collect();
+            assert!(found.is_empty(), "{named} outside {library:?}: {found:?}");
+            assert!(fs::read_to_string(&library).unwrap().contains(named));
+        }
+
+        /// A repository handle lives for one call on one thread: a kept or
+        /// shared one could answer from what it read before a Git process
+        /// wrote.
+        #[test]
+        fn the_git_library_keeps_no_repository() {
+            let library = concat!(env!("CARGO_MANIFEST_DIR"), "/src/git/library.rs");
+            let source = fs::read_to_string(library).unwrap();
+            for kept in [
+                concat!("ThreadSafe", "Repository"),
+                concat!("into", "_sync"),
+                concat!("thread", "_local!"),
+            ] {
+                assert!(!source.contains(kept), "{kept} in {library}");
+            }
         }
 
         #[test]

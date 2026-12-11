@@ -5,6 +5,66 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.17] - 2026-12-11
+
+Local read-only Git queries are now answered inside the process by the `gix`
+library where it is sure of the answer. The `git` executable still answers
+everything else, is still required, and remains the reference: every query
+keeps its `git` body, and tests run both on the same repositories and require
+equal results.
+
+### Changed
+
+- Ref lookups, the current branch, ancestry and merge base, tree entries and
+  listings without sizes, file content at a revision, object kinds, blob
+  content, name validation and the Git directories of a checkout are read by
+  `gix` 0.91.0, pinned to that exact version and built without its network
+  features and without C code. The repository is opened anew for every query,
+  so nothing read from it is kept and a ref or object written by a `git`
+  process in between is seen. Ref listings, tree listings with sizes, the
+  worktree listing, on-disk object sizes, the index and work tree, every
+  write and every network operation still run `git`.
+- `git` answers whenever the library is not sure: a ref or object that does
+  not exist, any error, a ref file, `packed-refs` file, tree, commit, tag,
+  loose object or pack that is not in the form Git writes, and revisions
+  other than a full object ID, `HEAD` or a full ref name. It answers every
+  query that reads the repository (name validation reads none and is always
+  answered in the process) when a `GIT_` variable is set that could change a
+  read (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`,
+  `GIT_CEILING_DIRECTORIES`, `GIT_CONFIG_*` and any the program does not
+  know), and for a bare repository, reftable, `extensions.worktreeConfig` or
+  an unknown repository extension, replace refs, `info/grafts`, a `shallow`
+  file Git cannot read, alternates of alternates, a promisor remote, an
+  `include` or `core.maxTreeDepth` in the repository config, a root path that
+  is not UTF-8, and a repository the user does not own. Errors and "does not
+  exist" answers therefore read as before.
+- Git refuses to run with a configuration value it cannot read, in whichever
+  file it is. Before a read answered in the process is used, `git` is asked
+  once per repository whether it starts there (one `git rev-parse`), and
+  again when a Git config file of the repository, the user or `/etc` has
+  changed. If it does not start, the read goes to `git` and fails with Git's
+  message, as in 0.8.15.
+- `WORKSPACE_MGR_GIT_BACKEND=git` makes every local read run the `git`
+  executable as in 0.8.15. Use it when a command reads something other than
+  what `git` prints, and report the difference. `auto` (the default) lets the
+  library answer; any other value is an error.
+- Known differences from `git`: with a user or system Git config file that
+  Git cannot parse, branch and remote names are still validated in the
+  process, while every command that reads the repository or runs `git` fails
+  as before. `core.maxTreeDepth` set only in the user or system config is not
+  seen by tree reads in the process, which walk up to 256 levels. A value Git
+  refuses only inside one command and not at its start is not noticed, except
+  `core.hooksPath` without a value in the repository config.
+  `WORKSPACE_MGR_GIT_BACKEND=git` gives Git's answer in each case.
+- A single read takes about 0.2 to 0.8 ms instead of the 6 to 14 ms of one or
+  two `git` processes (Apple M4, Git 2.54.0). `refresh` over 1,200 changed
+  paths starts 35 Git processes instead of 87 and takes 0.47 s instead of
+  0.87 s. With 100,000 packed refs a read costs the same 6 ms either way.
+  The release binary grows from 10.1 MB to 11.7 MB.
+- The license allow list of `deny.toml` gained `Zlib`, the only license
+  `zlib-rs` and `foldhash` are offered under; both come with `gix`.
+
 ## [0.8.16] - 2026-12-09
 
 ### Security
