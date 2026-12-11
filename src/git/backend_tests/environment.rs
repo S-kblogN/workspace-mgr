@@ -5,7 +5,7 @@
 
 use super::objects::{owned, write_blob};
 use super::*;
-use crate::git::{TreeEntry, TreeRecord};
+use crate::git::{Expected, TreeEntry, TreeRecord};
 
 pub(super) const STAGE: &str = "WORKSPACE_MGR_TEST_STAGE";
 const CASE: &str = "WORKSPACE_MGR_TEST_CASE";
@@ -705,5 +705,73 @@ fn the_library_starts_no_git_process() {
             asked += 1;
         }
         assert_eq!(asked, 4);
+
+        // The same for what the library reads from the listing of the
+        // configuration and for what it writes: `git` lists once, and no
+        // question or write after that starts it again.
+        let repo = lab.copy("written");
+        git(&repo, ["remote", "add", "o", "https://e.invalid/o"]);
+        let unasked = begun(&trace);
+        let filemode = |repo: &GitRepo| {
+            let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
+            Ok(read.stdout)
+        };
+        ask(true, &repo, Expect::Library, filemode).unwrap();
+        let before = (begun(&trace), lines(&starts));
+        assert!(before.0 > unasked, "{format}");
+        let (second, third) = (lab.id("second").to_owned(), lab.id("third").to_owned());
+        let turn = std::cell::Cell::new(false);
+        type Step<'a> = &'a dyn Fn(&GitRepo) -> Result<String>;
+        let steps: [(&str, Step<'_>); 7] = [
+            ("config", &|repo| {
+                let name = repo.config_read(ConfigForm::Text, "user.name")?;
+                Ok(name.stdout)
+            }),
+            ("fetch url", &|repo| {
+                Ok(repo.remote_urls("o", false, true)?.stdout)
+            }),
+            ("push url", &|repo| {
+                Ok(repo.remote_urls("o", true, true)?.stdout)
+            }),
+            ("id", &|repo| {
+                repo.hash_object("blob", b"not stored\n", false)
+            }),
+            ("object", &|repo| {
+                repo.hash_object("blob", b"stored by the one asked\n", true)
+            }),
+            ("blob", &|repo| repo.write_blob(b"stored as a blob\n")),
+            ("ref", &|repo| {
+                let moved = if turn.replace(!turn.get()) {
+                    &third
+                } else {
+                    &second
+                };
+                repo.update_ref("refs/heads/moved", moved, Expected::Any, Some("moved"))?;
+                Ok(moved.clone())
+            }),
+        ];
+        let mut answers = Vec::new();
+        for (step, query) in steps {
+            answers.push(ask(true, &repo, Expect::Library, query).unwrap());
+            let after = (begun(&trace), lines(&starts));
+            assert_eq!(after, before, "{format} {step}");
+        }
+        assert_eq!(answers[1], "https://e.invalid/o\n");
+        assert_eq!(git(&repo, ["rev-parse", "refs/heads/moved"]), answers[6]);
+        // By `git`, each is a process of its own.
+        for (step, query) in steps {
+            let before = begun(&trace);
+            with_backend(Choice::Subprocess, || query(&repo)).unwrap();
+            assert_eq!(begun(&trace) - before, 1, "{format} {step}");
+        }
     }
+}
+
+/// The `git` processes the trace has seen begin.
+fn begun(trace: &Path) -> usize {
+    let events = fs::read_to_string(trace).unwrap_or_default();
+    events
+        .lines()
+        .filter(|line| line.contains("\"event\":\"start\""))
+        .count()
 }

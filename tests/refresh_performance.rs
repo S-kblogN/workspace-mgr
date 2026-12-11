@@ -36,14 +36,17 @@ fn count(commands: &[Vec<String>], name: &str) -> usize {
 }
 
 /// Refreshes the checkout with the given backend choice and gives what the
-/// command printed and the `git` processes it started. No `GIT_` variable of
-/// whoever runs the tests reaches the command: with some of them every read
-/// goes to `git`, and the two runs could not differ.
+/// command printed and the `git` processes it started. No `GIT_` variable
+/// and no configuration of whoever runs the tests reaches the command: with
+/// some of them every read or every write goes to `git`, and the two runs
+/// could not differ.
 fn refresh_traced(
     checkout: &std::path::Path,
     backend: &str,
 ) -> (serde_json::Value, Vec<Vec<String>>) {
     let trace = checkout.with_extension("trace.jsonl");
+    let home = checkout.with_extension("home");
+    std::fs::create_dir_all(&home).unwrap();
     let mut command = binary_command();
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
@@ -53,6 +56,9 @@ fn refresh_traced(
     let output = command
         .arg("refresh")
         .current_dir(checkout)
+        .env("XDG_CONFIG_HOME", home.join("none"))
+        .env("HOME", home)
+        .env("TZ", "UTC")
         .env("WORKSPACE_MGR_FORMAT", "json")
         .env("WORKSPACE_MGR_GIT_BACKEND", backend)
         .env("GIT_TRACE2_EVENT", &trace)
@@ -160,6 +166,20 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
             && library.iter().sum::<usize>() < subprocess.iter().sum(),
         "the library answered no read: {library:?} against {subprocess:?}\n{commands:?}"
     );
+    // The configuration is listed once and no value is asked for after
+    // that; `git` is asked for the one value the refresh reads.
+    let asked = |commands: &[Vec<String>], form: &str| {
+        let form = |argv: &&Vec<String>| argv.iter().any(|arg| arg == form);
+        let config = |argv: &&Vec<String>| argv.iter().any(|arg| arg == "config");
+        commands.iter().filter(config).filter(form).count()
+    };
+    assert_eq!(count(&commands, "config"), 1, "{commands:?}");
+    assert_eq!(asked(&commands, "--list"), 1, "{commands:?}");
+    assert_eq!(count(&commands_of_git, "config"), 1, "{commands_of_git:?}");
+    assert_eq!(asked(&commands_of_git, "--bool"), 1, "{commands_of_git:?}");
+    // The branch is moved once.
+    let moves = [&commands, &commands_of_git].map(|commands| count(commands, "update-ref"));
+    assert_eq!(moves, [1, 1]);
 }
 
 #[cfg(unix)]

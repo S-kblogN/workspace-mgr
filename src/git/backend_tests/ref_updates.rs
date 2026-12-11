@@ -1296,3 +1296,103 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
         }
     }
 }
+
+/// How many files the object store holds.
+fn stored_files(repo: &GitRepo) -> usize {
+    fn below(directory: &Path) -> usize {
+        let entries = fs::read_dir(directory).unwrap();
+        entries
+            .map(|entry| entry.unwrap().path())
+            .map(|path| if path.is_dir() { below(&path) } else { 1 })
+            .sum()
+    }
+    below(&repo.root.join(".git/objects"))
+}
+
+/// With a file `git` cannot parse among the user's configuration every
+/// `git` fails. The library never reads that file, and writes nothing
+/// either: whether `git` starts is asked before the first byte.
+#[test]
+fn a_configuration_git_cannot_read_stops_every_write() {
+    if !alone!() {
+        return;
+    }
+    let name = "a_configuration_git_cannot_read_stops_every_write";
+    let cases: [(&str, Variables); 1] = [("broken", |stage| home(stage, "unreadable", "[core\n"))];
+    let Some((stage, _)) = staged_in(module_path!(), name, &cases) else {
+        return;
+    };
+    let (_directory, twin) = scratch(&stage);
+    let refused = Route::Subprocess("git does not start with this configuration");
+    let unlisted = Route::Subprocess("git does not list its configuration");
+    let (old, new) = (stage.id("merge"), stage.id("third"));
+    for repo in twin.both() {
+        let config = repo.root.join(".git/config");
+        let mut settings = fs::read(&config).unwrap();
+        settings.extend_from_slice(b"[remote \"o\"]\n\turl = https://e.invalid/o\n");
+        fs::write(&config, settings).unwrap();
+        let main = repo.root.join(".git/refs/heads/main");
+        let before = (fs::read(&main).unwrap(), stored_files(repo));
+        assert_eq!(before.0, format!("{old}\n").into_bytes());
+        for choice in [Choice::Subprocess, Choice::Library] {
+            let update = Update::of(MAIN, &new, Expected::Value(&old));
+            let writes: [(Helper, &dyn Fn() -> bool); 5] = [
+                (Helper::RefUpdate, &|| update.run(repo).is_err()),
+                (Helper::ObjectWrite, &|| {
+                    repo.write_blob(b"never stored\n").is_err()
+                }),
+                (Helper::ObjectWrite, &|| {
+                    repo.hash_object("blob", b"nor this\n", true).is_err()
+                }),
+                (Helper::ObjectId, &|| {
+                    repo.hash_object("blob", b"nor this\n", false).is_err()
+                }),
+                (Helper::RemoteUrls, &|| {
+                    repo.remote_urls("o", false, true).is_err()
+                }),
+            ];
+            for (helper, write) in writes {
+                let (failed, taken) = routes(|| with_backend(choice, write));
+                assert!(failed, "{helper:?} by {choice:?}");
+                if choice == Choice::Library {
+                    // A read from the listing finds first that `git`
+                    // does not list.
+                    let doubt = match helper {
+                        Helper::RemoteUrls => unlisted,
+                        _ => refused,
+                    };
+                    assert_eq!(taken, [(helper, doubt)]);
+                }
+                let after = (fs::read(&main).unwrap(), stored_files(repo));
+                assert_eq!(after, before, "{helper:?} by {choice:?}");
+            }
+        }
+    }
+}
+
+/// `git` looks at the commit that stands in for the one a branch is set
+/// to, so with replace refs the update is its own. An object is stored
+/// as it is whatever stands in for it.
+#[test]
+fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let twin = Twin::of(&lab, "replacing", Form::Loose);
+        for repo in twin.both() {
+            git(repo, ["replace", lab.id("third"), lab.id("second")]);
+        }
+        let old = tip(&twin.library, UNRELATED).unwrap();
+        for new in [lab.id("third"), another(&lab, &old)] {
+            let update = Update::of(UNRELATED, new, Expected::Any);
+            assert_eq!(left(&twin, "replace refs", update), Ok(()));
+            assert_eq!(tip(&twin.library, UNRELATED).as_deref(), Some(new));
+        }
+        let stored = agree_written(&twin, Expect::Library, |repo| {
+            repo.write_blob(b"beside a replace ref\n")
+        });
+        stored.unwrap();
+    }
+}
