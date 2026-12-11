@@ -1322,7 +1322,7 @@ fn refs_in_a_namespace() {
 fn a_namespace_sends_ref_reads_to_git() {
     let name = "a_namespace_sends_ref_reads_to_git";
     let environments: [&[(&str, &str)]; 1] = [&[("GIT_NAMESPACE", "space")]];
-    if rerun_with(module_path!(), name, &environments) {
+    if rerun_apart_with(module_path!(), name, &environments) {
         refs_in_a_namespace();
     }
 }
@@ -1332,7 +1332,7 @@ fn a_namespace_sends_ref_reads_to_git() {
 /// or that it is no symbolic ref.
 #[test]
 fn a_head_that_is_gone_after_the_opening_is_no_answer() {
-    if library::environment().is_some() {
+    if !alone!() {
         return;
     }
     let lab = Lab::new("sha1");
@@ -1352,10 +1352,101 @@ fn a_head_that_is_gone_after_the_opening_is_no_answer() {
     }
 }
 
+/// One reading of the packed refs serves a whole call, but only for the
+/// refs whose loose file was missed before it: a ref that `git` packs after
+/// the reading is in neither place the call has seen.
+#[test]
+fn a_ref_packed_after_the_packed_refs_were_read_is_found() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let repo = lab.copy("packed-late");
+        let opened = library::Repo::open(&repo.root, Purpose::Replaced)
+            .unwrap_or_else(|doubt| panic!("{}", doubt.0));
+        let id = |name: &str| opened.ref_id(name).map_err(|doubt| doubt.0);
+        // A loose ref answers, and the packed refs are read to be checked.
+        assert_eq!(id("refs/heads/main").as_deref(), Ok(lab.id("merge")));
+        assert_eq!(id("refs/heads/absent"), Err(NO_REF));
+        git(&repo, ["pack-refs", "--all", "--prune"]);
+        assert!(!repo.root.join(".git/refs/heads/side").exists());
+        assert_eq!(id("refs/heads/side").as_deref(), Ok(lab.id("side")));
+        assert_eq!(id("refs/heads/main").as_deref(), Ok(lab.id("merge")));
+        assert_eq!(id("refs/tags/v1").as_deref(), Ok(lab.id("v1")));
+        // The file is gone: nothing read before answers for it.
+        fs::remove_file(repo.root.join(".git/packed-refs")).unwrap();
+        assert_eq!(id("refs/heads/unrelated"), Err(NO_REF));
+        // Missed before the last reading, so that reading answers.
+        assert_eq!(id("refs/heads/absent"), Err(NO_REF));
+    }
+}
+
+/// A replace ref is found wherever it is kept, also one that `git` packs
+/// or writes anew while the repository is open: the loose files are looked
+/// at first and the packed file after them.
+#[test]
+fn a_replace_ref_is_seen_loose_packed_or_both() {
+    if !alone!() {
+        return;
+    }
+    const REPLACE_REFS: &str = "replace refs";
+    let lab = Lab::new("sha1");
+    let (third, second) = (lab.id("third"), lab.id("second"));
+    let open = |repo: &GitRepo, purpose: Purpose| {
+        library::Repo::open(&repo.root, purpose).map_err(|doubt| doubt.0)
+    };
+    let seen = |opened: &library::Repo| opened.no_replace_refs().map_err(|doubt| doubt.0);
+    let kind = |opened: &library::Repo| opened.object_kind(third).map_err(|doubt| doubt.0);
+
+    let repo = lab.copy("replacing");
+    let plain = open(&repo, Purpose::Replaced).unwrap();
+    assert_eq!(seen(&plain), Ok(()));
+    assert_eq!(kind(&plain), Ok("commit"));
+
+    // Loose, written after the repository was opened: the packed refs
+    // were read before, and no object is read without a new look.
+    let early = open(&repo, Purpose::Replaced).unwrap();
+    git(&repo, ["replace", third, second]);
+    let loose = repo.root.join(".git/refs/replace").join(third);
+    assert!(loose.is_file());
+    assert_eq!(open(&repo, Purpose::Replaced).err(), Some(REPLACE_REFS));
+    git(&repo, ["pack-refs", "--all", "--prune"]);
+    assert_eq!(seen(&early), Err(REPLACE_REFS));
+    assert_eq!(kind(&early), Err(REPLACE_REFS));
+
+    // Packed only.
+    assert!(!loose.exists());
+    let packed = open(&repo, Purpose::Replaced).unwrap();
+    assert_eq!(kind(&packed), Err(REPLACE_REFS));
+    assert_eq!(seen(&packed), Err(REPLACE_REFS));
+
+    // Loose again over the packed one, while a repository is open.
+    let between = open(&repo, Purpose::Replaced).unwrap();
+    git(&repo, ["replace", "-f", third, lab.id("first")]);
+    assert!(loose.is_file());
+    assert_eq!(seen(&between), Err(REPLACE_REFS));
+    assert_eq!(open(&repo, Purpose::Replaced).err(), Some(REPLACE_REFS));
+
+    // Read as stored, the objects are the library's to answer for.
+    let stored = open(&repo, Purpose::Unreplaced).unwrap();
+    assert_eq!(seen(&stored), Ok(()));
+    assert_eq!(kind(&stored), Ok("commit"));
+    let both = |repo: &GitRepo| repo.unreplaced_object(third);
+    let (kind, _) = agree(&repo, Expect::Library, both).unwrap();
+    assert_eq!(kind, "commit");
+    let ids = [third.to_owned()];
+    let doubt = Expect::Git(REPLACE_REFS);
+    agree(&repo, doubt, |repo| repo.object_types(&ids)).unwrap();
+}
+
 /// A listing must not leave out a ref that exists, and the library's would
 /// when the refs are packed while it lists them.
 #[test]
 fn a_listing_of_refs_is_always_git_s() {
+    if !alone!() {
+        return;
+    }
     let lab = Lab::new("sha1");
     let (listed, taken) =
         routes(|| with_backend(Choice::Library, || lab.repo.refs_under("refs/heads/", true)));

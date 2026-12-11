@@ -9,18 +9,45 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::library::{self, Purpose};
-use super::tests::{rerun_apart_with, rerun_with, untraced};
+use super::tests::{rerun_apart_with, untraced};
 use super::{BACKEND_VARIABLE, Choice, GitRepo, Helper, Route, routes, with_backend};
 use crate::error::Result;
 
 mod ancestry;
 mod environment;
+mod fallbacks;
 mod objects;
 mod paths;
 mod refs;
 mod trees;
 
 pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];
+
+/// Runs the test it is called in once more in a process of its own, which
+/// inherits no `GIT_` variable, no backend choice and no configuration of
+/// a user; true in that process, where the test then runs its body. Run
+/// where it was started, a test would compare `git` with `git` under a
+/// variable that `git bisect run` or a hook sets, and would depend on the
+/// settings of whoever runs it.
+pub(super) fn alone_at(here: &str) -> bool {
+    let (module, name) = here
+        .strip_suffix("::here")
+        .and_then(|test| test.rsplit_once("::"))
+        .unwrap();
+    let alone = rerun_apart_with(module, name, &[&[]]);
+    if alone {
+        assert_eq!(library::environment(), None);
+    }
+    alone
+}
+
+macro_rules! alone {
+    () => {{
+        fn here() {}
+        $crate::git::backend_tests::alone_at(std::any::type_name_of_val(&here))
+    }};
+}
+pub(super) use alone;
 
 /// Who has to answer when the library is asked first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,15 +318,11 @@ impl Lab {
     }
 
     /// The same content in each shape of repository, with who has to answer
-    /// there. With a `GIT_` variable in the environment that the library
-    /// does not take, that is `git` everywhere.
+    /// there.
     pub(super) fn shapes(&self) -> Vec<Shape> {
+        assert_eq!(library::environment(), None);
         let mut shapes = Vec::new();
         let mut shape = |name: &'static str, repo: GitRepo, expect: Expect, unreplaced: Expect| {
-            let (expect, unreplaced) = match library::environment() {
-                Some(doubt) => (Expect::Git(doubt), Expect::Git(doubt)),
-                None => (expect, unreplaced),
-            };
             shapes.push(Shape {
                 name,
                 repo,
@@ -368,8 +391,9 @@ impl Lab {
         let bare = self.path("bare");
         let clone = ["clone", "-q", "--bare", text(&self.repo.root), text(&bare)];
         with_ref_files(&parent, &clone);
+        // Nothing is written there, so it needs no settings; with
+        // `safe.bareRepository=explicit` Git would refuse to set them.
         let bare = GitRepo::at(bare);
-        settle(&bare);
         shape("bare", bare, missing, missing);
 
         let subdirectory = self.copy("around").root.join("subdirectory");
@@ -517,6 +541,16 @@ fn a_format_the_library_would_misread_is_left_to_git() {
     probe("known", &with(known), Expect::Library);
     probe("old-known", "[extensions]\n\tnoop = 1\n", Expect::Library);
     probe("old-unknown", "[extensions]\n\tother = 1\n", extension);
+    probe(
+        "worktree-config",
+        "[extensions]\n\tworktreeConfig = true\n",
+        extension,
+    );
+    probe(
+        "worktree-config-off",
+        "[extensions]\n\tWORKTREECONFIG = false\n",
+        extension,
+    );
     probe(
         "old-format",
         "[extensions]\n\tobjectFormat = sha1\n",
@@ -669,6 +703,9 @@ const NAMES: [&str; 48] = [
 /// Each name as a branch and as a remote.
 #[test]
 fn names_are_judged_as_check_ref_format_judges_them() {
+    if !alone!() {
+        return;
+    }
     // Git judges a name in any directory; no repository is needed.
     let directory = tempfile::tempdir().unwrap();
     let repo = GitRepo::at(directory.path());
@@ -736,6 +773,9 @@ fn names_are_judged_as_check_ref_format_judges_them() {
 /// directory, and no argument can hold a NUL.
 #[test]
 fn names_git_cannot_be_asked_about_keep_its_error() {
+    if !alone!() {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let missing = GitRepo::at(directory.path().join("missing"));
     let file = directory.path().join("file");
@@ -761,9 +801,10 @@ fn the_backend_variable_chooses_who_answers() {
     let values = ["git", "auto", "", "library", "gix", "GIT"];
     let environments = values.map(|value| [(BACKEND_VARIABLE, value)]);
     let environments = environments.each_ref().map(|value| &value[..]);
-    if !rerun_with(module_path!(), name, &environments) {
+    if !rerun_apart_with(module_path!(), name, &environments) {
         return;
     }
+    assert_eq!(library::environment(), None);
     let value = std::env::var(BACKEND_VARIABLE).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let repo = init(directory.path(), "sha1");
@@ -772,15 +813,10 @@ fn the_backend_variable_chooses_who_answers() {
     let moved_route: Vec<_> = moved_route.into_iter().map(|(_, route)| route).collect();
     let other_route: Vec<_> = other_route.into_iter().map(|(_, route)| route).collect();
     let git = Route::Subprocess("the git backend is chosen");
-    // With a `GIT_` variable the library does not take, Git answers anyway.
-    let opened = match library::environment() {
-        Some(doubt) => Route::Subprocess(doubt),
-        None => Route::Library,
-    };
     let (expected_moved, expected_other) = match value.as_str() {
         "git" => (git, git),
         "auto" | "" => (Route::Library, Route::Subprocess("the query has not moved")),
-        "library" => (Route::Library, opened),
+        "library" => (Route::Library, Route::Library),
         _ => {
             let message = format!("{BACKEND_VARIABLE} must be `git` or `auto`, found {value:?}");
             assert_eq!(moved.unwrap_err().to_string(), message);
@@ -930,11 +966,11 @@ fn bench_backends() {
         race("file_text_at", [100, 1000], |call| {
             repo.file_text_at(&head, &paths[call])
         });
-        race("list_tree with sizes", [3, 3], |_| {
-            let listed = repo.list_tree(&head, &[], false, true)?;
+        race("list_tree of 1000 files", [3, 3], |_| {
+            let listed = repo.list_tree(&head, &[], false, false)?;
             Ok(listed
                 .into_iter()
-                .map(|record| (record.path, record.oid, record.size))
+                .map(|record| (record.path, record.oid))
                 .collect::<Vec<_>>())
         });
         race("common_dir", [100, 200], |_| repo.common_dir());
@@ -945,4 +981,30 @@ fn bench_backends() {
             repo.is_ancestor(&first, &head)
         });
     }
+
+    // Each reading of the packed refs costs in proportion to their number.
+    let tags: String = (0..100_000)
+        .map(|tag| format!("create refs/tags/t{tag:06} {head}\n"))
+        .collect();
+    git_fed(&repo, &["update-ref", "--stdin"], tags.as_bytes());
+    git(&repo, ["pack-refs", "--all", "--prune"]);
+    git(&repo, ["update-ref", "refs/heads/loose", &first]);
+    let size = fs::metadata(repo.root.join(".git/packed-refs")).unwrap();
+    println!("-- 101,000 packed refs, {} bytes", size.len());
+    race("current_branch", [50, 50], |_| repo.current_branch());
+    race("optional_oid, loose ref", [50, 50], |_| {
+        repo.optional_oid("refs/heads/loose")
+    });
+    race("optional_oid, packed ref", [50, 50], |call| {
+        repo.optional_oid(&format!("refs/tags/t{call:06}"))
+    });
+    race("is_ancestor, loose and packed", [50, 50], |_| {
+        repo.is_ancestor("refs/heads/loose", "refs/heads/main")
+    });
+    race("peel of 10 packed tags", [50, 50], |call| {
+        let tags: Vec<String> = (call..call + 10)
+            .map(|tag| format!("refs/tags/t{tag:06}"))
+            .collect();
+        repo.peel(&tags, false)
+    });
 }

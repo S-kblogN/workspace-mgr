@@ -3,9 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::objects::{
-    absent, has, library_route, or_doubt, other_format, owned, same, usable, write_blob,
-};
+use super::objects::{absent, has, other_format, owned, same, usable, write_blob};
 use super::*;
 use crate::git::{TreeEntry, TreeRecord};
 
@@ -17,16 +15,25 @@ const UNCLEAN_PATH: &str = "a path git would rewrite";
 const ODD_TREE: &str = "a tree the library does not vouch for";
 const ODD_OBJECT: &str = "a commit or tag the library does not vouch for";
 const DEEP_TREE: &str = "a tree is too deep";
-const LARGE_BLOB: &str = "the size of a large blob";
+const SIZES: &str = "sizes are read by git";
 const MANY_PREFIXES: &str = "more prefixes than one git call takes";
 const NO_REF: &str = "the library does not find the ref";
 const NOT_PLAIN: &str = "argument is not precomposed";
 
 const FLAGS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
 
-/// `git` for this doubt, unless the environment sends everything there.
 fn git_for(doubt: &'static str) -> Expect {
-    or_doubt(library_route(), doubt)
+    Expect::Git(doubt)
+}
+
+/// Who lists a tree: with sizes always `git`, which reads the size of a
+/// blob in its header where the library would read the blob.
+fn lister(expect: Expect, with_sizes: bool) -> Expect {
+    if with_sizes {
+        Expect::Git(SIZES)
+    } else {
+        expect
+    }
 }
 
 fn entry(mode: &str, kind: &str, id: &str) -> TreeEntry {
@@ -164,6 +171,9 @@ fn no_library(routes: &[Route], at: &str) {
 
 #[test]
 fn tree_entries_agree_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let paths = owned(&[&PRESENT[..], &ABSENT[..]].concat());
@@ -247,13 +257,16 @@ fn tree_entries_agree_in_every_shape() {
 
 #[test]
 fn tree_entries_agree_for_every_way_to_ask() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let packed = lab.copy("asked-packed");
         git(&packed, ["gc", "-q", "--prune=now"]);
         git(&packed, ["pack-refs", "--all"]);
         let merge = lab.id("merge");
-        let library = library_route();
+        let library = Expect::Library;
         for repo in [&lab.repo, &packed] {
             for path in PRESENT.into_iter().chain(ABSENT) {
                 let found = agree(repo, library, |repo| repo.tree_entry(merge, path));
@@ -360,6 +373,9 @@ fn tree_entries_agree_for_every_way_to_ask() {
 
 #[test]
 fn many_paths_are_looked_up_in_one_call() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let mut paths = owned(&PRESENT);
@@ -371,7 +387,7 @@ fn many_paths_are_looked_up_in_one_call() {
         }
         assert!(crate::git::pathspec_batches(&paths).len() > 1);
         let merge = lab.id("merge");
-        let library = library_route();
+        let library = Expect::Library;
         let found = agree(&lab.repo, library, |repo| repo.tree_entries(merge, &paths));
         assert_eq!(found.unwrap().len(), PRESENT.len(), "{format}");
         let found = agree(&lab.repo, library, |repo| repo.blob_ids(merge, &paths)).unwrap();
@@ -384,6 +400,9 @@ fn many_paths_are_looked_up_in_one_call() {
 /// of an object that is not stored is `git`'s error.
 #[test]
 fn entries_of_objects_that_are_not_stored_agree() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let Holes {
@@ -392,7 +411,7 @@ fn entries_of_objects_that_are_not_stored_agree() {
             broken,
             gone,
         } = holes(&lab, "holes");
-        let library = library_route();
+        let library = Expect::Library;
         let blob = lab.id("blob");
         for revision in [&holes, &broken] {
             let paths = owned(&["gone.txt", "lost", "co:lon.txt", "gone-dir", "top.txt"]);
@@ -465,6 +484,9 @@ fn entries_of_objects_that_are_not_stored_agree() {
 
 #[test]
 fn file_ids_agree_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let merge = lab.id("merge");
@@ -553,9 +575,7 @@ fn file_ids_agree_in_every_shape() {
             let paths = owned(&[path, "top.txt"]);
             // Git lists; whether the blobs exist the library knows.
             let (found, routes) = same(&lab.repo, format, |repo| repo.blob_ids(merge, &paths));
-            if library_route() == Expect::Library {
-                assert_eq!(routes[0], Route::Subprocess(UNCLEAN_PATH), "{path:?}");
-            }
+            assert_eq!(routes[0], Route::Subprocess(UNCLEAN_PATH), "{path:?}");
             if let Ok(found) = found {
                 assert_eq!(found[path], None, "{format} {path:?}");
             }
@@ -565,9 +585,7 @@ fn file_ids_agree_in_every_shape() {
             let (found, routes) = same(&lab.repo, format, |repo| {
                 repo.existing_paths(revision, &paths)
             });
-            if library_route() == Expect::Library {
-                assert_eq!(routes, [Route::Subprocess(doubt), Route::Library]);
-            }
+            assert_eq!(routes, [Route::Subprocess(doubt), Route::Library]);
             assert_eq!(found.unwrap().len(), 1, "{format} {revision}");
         }
         let gone = absent(merge);
@@ -615,6 +633,9 @@ fn paths_of(records: &[TreeRecord]) -> Vec<&[u8]> {
 
 #[test]
 fn list_tree_agrees_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let merge = lab.id("merge");
@@ -640,7 +661,8 @@ fn list_tree_agrees_in_every_shape() {
                 };
                 for (with_trees, with_sizes) in FLAGS {
                     for revision in revisions {
-                        let listed = agree(&shape.repo, shape.expect, |repo| {
+                        let expect = lister(shape.expect, with_sizes);
+                        let listed = agree(&shape.repo, expect, |repo| {
                             repo.list_tree(revision, &under, with_trees, with_sizes)
                         });
                         if !works {
@@ -658,10 +680,10 @@ fn list_tree_agrees_in_every_shape() {
             }
         }
 
-        let library = library_route();
+        let library = Expect::Library;
         let list = |under: &[&str], with_trees: bool, with_sizes: bool| {
             let under = owned(under);
-            agree(&lab.repo, library, |repo| {
+            agree(&lab.repo, lister(library, with_sizes), |repo| {
                 repo.list_tree(merge, &under, with_trees, with_sizes)
             })
             .unwrap()
@@ -706,7 +728,7 @@ fn list_tree_agrees_in_every_shape() {
 
         let none: Vec<String> = Vec::new();
         for revision in [lab.id("unrelated"), lab.id("empty-tree")] {
-            let listed = agree(&lab.repo, library, |repo| {
+            let listed = agree(&lab.repo, lister(library, true), |repo| {
                 repo.list_tree(revision, &none, true, true)
             });
             assert_eq!(listed, Ok(Vec::new()), "{format}");
@@ -720,7 +742,8 @@ fn list_tree_agrees_in_every_shape() {
         for path in UNCLEAN {
             let under = owned(&[path]);
             for (with_trees, with_sizes) in FLAGS {
-                let listed = agree(&lab.repo, git_for(UNCLEAN_PATH), |repo| {
+                let expect = lister(git_for(UNCLEAN_PATH), with_sizes);
+                let listed = agree(&lab.repo, expect, |repo| {
                     repo.list_tree(merge, &under, with_trees, with_sizes)
                 });
                 // Git lists the directory for `d/` and all for no path.
@@ -766,6 +789,9 @@ fn list_tree_agrees_in_every_shape() {
 
 #[test]
 fn list_tree_agrees_where_objects_are_not_stored() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let Holes {
@@ -774,7 +800,7 @@ fn list_tree_agrees_where_objects_are_not_stored() {
             broken,
             ..
         } = holes(&lab, "listed-holes");
-        let library = library_route();
+        let library = Expect::Library;
         let none: Vec<String> = Vec::new();
         for with_trees in [false, true] {
             let listed = agree(&repo, library, |repo| {
@@ -784,7 +810,7 @@ fn list_tree_agrees_where_objects_are_not_stored() {
             assert!(paths_of(&paths).contains(&&b"gone.txt"[..]), "{format}");
             assert!(paths_of(&paths).contains(&&b"lost"[..]), "{format}");
             // Git prints `BAD` for the size, and that is for Git to say.
-            let sized = agree(&repo, git_for(MISSING), |repo| {
+            let sized = agree(&repo, git_for(SIZES), |repo| {
                 repo.list_tree(&holes, &none, with_trees, true)
             });
             let sized = sized.unwrap();
@@ -792,20 +818,20 @@ fn list_tree_agrees_where_objects_are_not_stored() {
             assert_eq!(gone.unwrap().size, None, "{format}");
             let top = sized.iter().find(|record| record.path == b"top.txt");
             assert_eq!(top.unwrap().size, Some(8), "{format}");
-            // Away from the blob the library knows every size.
             let under = owned(&["d", "co:lon.txt", "lost"]);
-            let sized = agree(&repo, library, |repo| {
+            let sized = agree(&repo, git_for(SIZES), |repo| {
                 repo.list_tree(&holes, &under, with_trees, true)
             });
             assert!(sized.unwrap().len() >= 10, "{format}");
 
             for with_sizes in [false, true] {
-                let failed = agree(&repo, git_for(MISSING), |repo| {
+                let missing = lister(git_for(MISSING), with_sizes);
+                let failed = agree(&repo, missing, |repo| {
                     repo.list_tree(&broken, &none, with_trees, with_sizes)
                 });
                 assert!(failed.is_err(), "{format}: {failed:?}");
                 let under = owned(&["gone-dir/x"]);
-                let failed = agree(&repo, git_for(MISSING), |repo| {
+                let failed = agree(&repo, missing, |repo| {
                     repo.list_tree(&broken, &under, with_trees, with_sizes)
                 });
                 assert!(failed.is_err(), "{format}: {failed:?}");
@@ -822,12 +848,13 @@ fn list_tree_agrees_where_objects_are_not_stored() {
         let small = write_blob(&repo, &vec![b'x'; 1024 * 1024]);
         let listing = format!("100644 blob {large}\tlarge\n100644 blob {small}\tsmall\n");
         let tree = git_fed(&repo, &["mktree"], listing.as_bytes());
-        let sized = agree(&repo, git_for(LARGE_BLOB), |repo| {
+        // Whatever the size of a blob, the library reads none to list it.
+        let sized = agree(&repo, git_for(SIZES), |repo| {
             repo.list_tree(&tree, &none, false, true)
         });
         assert_eq!(sized.unwrap()[0].size, Some(1024 * 1024 + 1), "{format}");
         let under = owned(&["small"]);
-        let sized = agree(&repo, library, |repo| {
+        let sized = agree(&repo, git_for(SIZES), |repo| {
             repo.list_tree(&tree, &under, false, true)
         });
         assert_eq!(sized.unwrap()[0].size, Some(1024 * 1024), "{format}");
@@ -840,6 +867,9 @@ fn list_tree_agrees_where_objects_are_not_stored() {
 
 #[test]
 fn peel_agrees_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let (merge, tree, blob) = (lab.id("merge"), lab.id("tree"), lab.id("blob"));
@@ -891,7 +921,7 @@ fn peel_agrees_in_every_shape() {
         let packed = lab.copy("peeled-packed");
         git(&packed, ["gc", "-q", "--prune=now"]);
         git(&packed, ["pack-refs", "--all"]);
-        let library = library_route();
+        let library = Expect::Library;
         let first = lab.id("first");
         let first_tree = tree_of(&lab.repo, first);
         for repo in [&lab.repo, &packed] {
@@ -974,6 +1004,9 @@ fn peel_agrees_in_every_shape() {
 /// Git makes of them, the library must not answer in its place.
 #[test]
 fn odd_objects_are_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("odd");
@@ -1053,21 +1086,23 @@ fn odd_objects_are_left_to_git() {
                         let (_, routes) = same(&repo, &at, |repo| {
                             repo.list_tree(revision, under, with_trees, with_sizes)
                         });
-                        all.extend(routes);
+                        if with_sizes {
+                            assert_eq!(routes, [Route::Subprocess(SIZES)], "{at}");
+                        } else {
+                            all.extend(routes);
+                        }
                     }
                 }
-                if library_route() == Expect::Library {
-                    no_library(&all, &at);
-                    if !doubt.is_empty() {
-                        assert!(
-                            all.iter().all(|r| *r == Route::Subprocess(doubt)),
-                            "{at}: {all:?}"
-                        );
-                    }
+                no_library(&all, &at);
+                if !doubt.is_empty() {
+                    assert!(
+                        all.iter().all(|r| *r == Route::Subprocess(doubt)),
+                        "{at}: {all:?}"
+                    );
                 }
                 // Naming the tree does not read its entries, in Git either.
                 let revisions = owned(&[revision]);
-                let named = agree(&repo, library_route(), |repo| repo.peel(&revisions, true));
+                let named = agree(&repo, Expect::Library, |repo| repo.peel(&revisions, true));
                 assert_eq!(
                     named,
                     Ok(vec![Some((tree.clone(), "tree".to_owned()))]),
@@ -1078,7 +1113,7 @@ fn odd_objects_are_left_to_git() {
 
         // The well-formed neighbours of the above are read by the library.
         let fine = literal(&repo, "tree", &[a.clone(), b.clone(), sub.clone()].concat());
-        let found = agree(&repo, library_route(), |repo| {
+        let found = agree(&repo, Expect::Library, |repo| {
             repo.tree_entries(&fine, &paths)
         });
         assert_eq!(found.unwrap().len(), 4, "{format}");
@@ -1141,22 +1176,20 @@ fn odd_objects_are_left_to_git() {
             all.extend(routes);
             let (_, routes) = same(&repo, &at, |repo| repo.list_tree(&id, &[], true, false));
             all.extend(routes);
-            if library_route() == Expect::Library {
-                no_library(&all, &at);
-                if name.starts_with("tag-lies") {
-                    let doubt = Route::Subprocess(ODD_OBJECT);
-                    assert!(all.iter().all(|route| *route == doubt), "{at}: {all:?}");
-                }
+            no_library(&all, &at);
+            if name.starts_with("tag-lies") {
+                let doubt = Route::Subprocess(ODD_OBJECT);
+                assert!(all.iter().all(|route| *route == doubt), "{at}: {all:?}");
             }
         }
         // A tag and a commit as Git writes them, with nothing left out.
         let good = literal(&repo, "tag", tag(merge, "commit", &named).as_bytes());
         let revisions = owned(&[&good]);
-        let found = agree(&repo, library_route(), |repo| repo.peel(&revisions, true));
+        let found = agree(&repo, Expect::Library, |repo| repo.peel(&revisions, true));
         assert_eq!(found, Ok(vec![Some((tree.to_owned(), "tree".to_owned()))]));
         let parents = format!("tree {tree}\nparent {merge}\nparent {merge}\n");
         let good = literal(&repo, "commit", commit(&parents).as_bytes());
-        let found = agree(&repo, library_route(), |repo| {
+        let found = agree(&repo, Expect::Library, |repo| {
             repo.tree_entries(&good, &paths)
         });
         assert_eq!(found.unwrap().len(), 1, "{format}");
@@ -1167,6 +1200,9 @@ fn odd_objects_are_left_to_git() {
 /// changed, or is gone.
 #[test]
 fn a_damaged_tree_object_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let tree = lab.id("tree");
@@ -1209,11 +1245,9 @@ fn a_damaged_tree_object_is_left_to_git() {
             // it cannot read.
             assert_eq!(found.ok(), (name == "gone").then(|| vec![None]), "{at}");
             all.extend(routes);
-            if library_route() == Expect::Library {
-                no_library(&all, &at);
-            }
+            no_library(&all, &at);
             // The commit is whole, and names itself.
-            let found = agree(&repo, library_route(), |repo| repo.peel(&revisions, false));
+            let found = agree(&repo, Expect::Library, |repo| repo.peel(&revisions, false));
             assert_eq!(found.unwrap()[0].as_ref().unwrap().1, "commit", "{at}");
         }
     }
@@ -1221,6 +1255,9 @@ fn a_damaged_tree_object_is_left_to_git() {
 
 #[test]
 fn a_tree_deeper_than_the_library_walks_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     let lab = Lab::new("sha1");
     let repo = lab.copy("deep");
     let mut tree = git_fed(
@@ -1240,8 +1277,8 @@ fn a_tree_deeper_than_the_library_walks_is_left_to_git() {
         }
     }
     let none: Vec<String> = Vec::new();
-    let listed = agree(&repo, library_route(), |repo| {
-        repo.list_tree(&at_256, &none, true, true)
+    let listed = agree(&repo, Expect::Library, |repo| {
+        repo.list_tree(&at_256, &none, true, false)
     });
     assert_eq!(listed.unwrap().len(), 257);
     let listed = agree(&repo, git_for(DEEP_TREE), |repo| {
@@ -1249,18 +1286,16 @@ fn a_tree_deeper_than_the_library_walks_is_left_to_git() {
     });
     assert_eq!(listed.unwrap().len(), 1);
     let paths = owned(&["d"]);
-    let found = agree(&repo, library_route(), |repo| {
+    let found = agree(&repo, Expect::Library, |repo| {
         repo.existing_paths(&at_256, &paths)
     });
     assert_eq!(found.unwrap().len(), 1);
     let (found, routes) = same(&repo, "deep", |repo| repo.existing_paths(&tree, &paths));
     assert_eq!(found.unwrap().len(), 1);
-    if library_route() == Expect::Library {
-        assert_eq!(routes[0], Route::Subprocess(DEEP_TREE));
-    }
+    assert_eq!(routes[0], Route::Subprocess(DEEP_TREE));
     // An exact entry needs only the trees on the way to it.
     let leaf = owned(&[&format!("{}leaf", "d/".repeat(258))]);
-    let found = agree(&repo, library_route(), |repo| {
+    let found = agree(&repo, Expect::Library, |repo| {
         repo.tree_entries(&tree, &leaf)
     });
     assert_eq!(found.unwrap().len(), 1);
@@ -1393,6 +1428,9 @@ impl Grower<'_> {
 
 #[test]
 fn random_trees_read_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     const SEEDS: [u64; 24] = [
         1,
         2,
@@ -1451,7 +1489,7 @@ fn random_trees_read_the_same_through_both() {
                 stored_modes.insert(mode);
             }
         }
-        let library = library_route();
+        let library = Expect::Library;
         let at = format!("seed {seed} ({format})");
         let mut sets = vec![Vec::new()];
         for count in [1, 3, 6] {
@@ -1460,7 +1498,7 @@ fn random_trees_read_the_same_through_both() {
         for under in &sets {
             for (with_trees, with_sizes) in FLAGS {
                 for revision in [&commit, &tree] {
-                    let records = agree(&repo, library, |repo| {
+                    let records = agree(&repo, lister(library, with_sizes), |repo| {
                         repo.list_tree(revision, under, with_trees, with_sizes)
                     });
                     listed += records
@@ -1493,14 +1531,17 @@ fn random_trees_read_the_same_through_both() {
 /// exists, and the next read has to see it.
 #[test]
 fn tree_reads_see_what_git_wrote_since() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("fresh-trees");
-        let library = library_route();
+        let library = Expect::Library;
         let none: Vec<String> = Vec::new();
         let list = |revision: &str, step: &str| {
             let listed = agree(&repo, library, |repo| {
-                repo.list_tree(revision, &none, true, true)
+                repo.list_tree(revision, &none, true, false)
             });
             listed.unwrap_or_else(|error| panic!("{format} {step}: {error}"))
         };
@@ -1518,7 +1559,7 @@ fn tree_reads_see_what_git_wrote_since() {
         );
         let after = list(&commit, "new commit");
         let added = after.iter().find(|record| record.path == b"fresh.txt");
-        assert_eq!(added.unwrap().size, Some(32), "{format}");
+        assert_eq!(added.unwrap().oid, blob, "{format}");
         assert_eq!(after.len(), before.len() + 1, "{format}");
         let peeled = agree(&repo, library, |repo| {
             repo.peel(std::slice::from_ref(&commit), true)

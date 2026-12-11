@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::process::{
@@ -171,6 +171,59 @@ impl Choice {
     }
 }
 
+const GIT_REFUSES: &str = "git does not start with this configuration";
+
+/// What tells one file in one state from every other without reading it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileState {
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl FileState {
+    /// `Some(None)` for a file that does not exist, `None` when that
+    /// cannot be told.
+    fn of(file: &Path) -> Option<Option<Self>> {
+        let found = match fs::metadata(file) {
+            Ok(found) => found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            Err(_) => return None,
+        };
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (found.dev(), found.ino(), found.ctime(), found.ctime_nsec())
+        };
+        Some(Some(Self {
+            length: found.len(),
+            modified: found.modified().ok(),
+            #[cfg(unix)]
+            identity,
+            #[cfg(not(unix))]
+            path: file.to_path_buf(),
+        }))
+    }
+}
+
+/// The configuration files of the user and of the system that `git` reads
+/// in their usual places.
+fn user_config_files() -> Vec<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = set("HOME").map(PathBuf::from);
+    let mut files = vec![PathBuf::from("/etc/gitconfig")];
+    match (set("XDG_CONFIG_HOME"), &home) {
+        (Some(base), _) => files.push(PathBuf::from(base).join("git/config")),
+        (None, Some(home)) => files.push(home.join(".config/git/config")),
+        (None, None) => {}
+    }
+    files.extend(home.map(|home| home.join(".gitconfig")));
+    files
+}
+
 /// Who answered a query; for `git`, the library's reason to stand back.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,9 +282,16 @@ impl GitRepo {
         })?;
         // The library knows a top level when it opens one. Where Git
         // would search upwards or refuse, Git does.
-        Self::at(&candidate).decide(
+        let found = Self::at(&candidate);
+        found.decide(
             Helper::Discover,
-            || library::is_top_level(&candidate).map(|()| Self::at(&candidate)),
+            || {
+                library::is_top_level(&candidate)?;
+                // No object is read, so replace refs do not matter.
+                let repo = library::Repo::open(&candidate, library::Purpose::Unreplaced)?;
+                found.git_starts(&repo)?;
+                Ok(found.clone())
+            },
             || Self::discover_git(&candidate),
         )
     }
@@ -535,9 +595,50 @@ impl GitRepo {
     ) -> Result<T> {
         self.decide(
             helper,
-            || library(&library::Repo::open(&self.root, purpose)?),
+            || {
+                let repo = library::Repo::open(&self.root, purpose)?;
+                let answer = library(&repo)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                Ok(answer)
+            },
             subprocess,
         )
+    }
+
+    /// Whether `git` starts in the repository the library has opened, to be
+    /// asked before an answer of the library leaves: `git` refuses to run
+    /// with a configuration value it cannot read, from whichever file, and
+    /// the library reads few of them. `git` is asked once for each state of
+    /// the configuration files and again when one of them changes.
+    fn git_starts(&self, repo: &library::Repo) -> library::Answer<()> {
+        type State = Vec<Option<FileState>>;
+        static TAKEN: OnceLock<Mutex<std::collections::HashSet<State>>> = OnceLock::new();
+
+        let mut files = repo.config_files();
+        files.extend(user_config_files());
+        let state: Option<State> = files.iter().map(|file| FileState::of(file)).collect();
+        let taken = TAKEN.get_or_init(Mutex::default);
+        let known = |state: &State| taken.lock().is_ok_and(|taken| taken.contains(state));
+        if state.as_ref().is_some_and(known) {
+            return Ok(());
+        }
+        // The empty tree exists in every repository, so only what `git`
+        // makes of its configuration decides. Parsing a tree reads the
+        // settings `git` looks at late as well.
+        let empty_tree = match repo.hex_length() {
+            40 => "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            _ => "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+        };
+        let tree = format!("{empty_tree}^{{tree}}");
+        match self.run_unchecked(["rev-parse", "--verify", "-q", &tree]) {
+            Ok(output) if output.success() && output.stdout.trim() == empty_tree => {}
+            _ => return Err(library::Doubt(GIT_REFUSES)),
+        }
+        if let (Some(state), Ok(mut taken)) = (state, taken.lock()) {
+            taken.insert(state);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -802,8 +903,16 @@ impl GitRepo {
                 if !one_call {
                     return Err(library::Doubt("more prefixes than one git call takes"));
                 }
-                library::Repo::open(&self.root, library::Purpose::Replaced)?
-                    .list_tree(revision, under, with_trees, with_sizes)
+                // The size of a blob is in its header, which `git` reads
+                // alone; the library would read and hash every blob whole.
+                if with_sizes {
+                    return Err(library::Doubt("sizes are read by git"));
+                }
+                let repo = library::Repo::open(&self.root, library::Purpose::Replaced)?;
+                let listed = repo.list_tree(revision, under, with_trees)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                Ok(listed)
             },
             || self.list_tree_git(revision, under, with_trees, with_sizes),
         )
@@ -1286,7 +1395,11 @@ impl GitRepo {
         let answered = self.route(
             Helper::Blobs,
             library::Purpose::Replaced,
-            |repo| repo.visit_blobs(&oids, &mut visited, &mut visit).map(Some),
+            |repo| {
+                // Before a blob is handed over, not after the last one.
+                self.git_starts(repo)?;
+                repo.visit_blobs(&oids, &mut visited, &mut visit).map(Some)
+            },
             || Ok(None),
         )?;
         match answered {
@@ -2304,7 +2417,9 @@ mod tests {
     }
 
     /// [`rerun_with`] in processes that inherit no `GIT_` variable and no
-    /// backend choice, so the outcome does not depend on who runs the tests.
+    /// backend choice and find no configuration of a user, so the outcome
+    /// does not depend on who runs the tests. The configuration of the
+    /// system stays: only a `GIT_` variable would hide it.
     pub(super) fn rerun_apart_with(
         module: &str,
         name: &str,
@@ -2324,6 +2439,7 @@ mod tests {
             let test = format!("{module}::{name}");
             // The caller may be a test that runs only on request.
             command.args(["--exact", &test, "--nocapture", "--include-ignored"]);
+            let home = tempfile::tempdir().unwrap();
             if apart {
                 for (variable, _) in std::env::vars_os() {
                     let inherited = variable.to_string_lossy();
@@ -2331,6 +2447,8 @@ mod tests {
                         command.env_remove(&variable);
                     }
                 }
+                command.env("HOME", home.path());
+                command.env("XDG_CONFIG_HOME", home.path().join("none"));
             }
             let output = command
                 .env(MARK, "1")

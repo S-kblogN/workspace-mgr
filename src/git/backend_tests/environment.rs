@@ -11,6 +11,7 @@ const STAGE: &str = "WORKSPACE_MGR_TEST_STAGE";
 const CASE: &str = "WORKSPACE_MGR_TEST_CASE";
 const ENVIRONMENT: &str = "a Git environment variable is set";
 const NO_ENTRY: &str = "no .git entry in the root";
+const GIT_REFUSES: &str = "git does not start with this configuration";
 
 type Found<T> = std::result::Result<T, String>;
 
@@ -245,7 +246,7 @@ fn every_query(alone: bool, repo: &GitRepo, id: &dyn Fn(&str) -> String, who: Wh
             repo.blob_ids("refs/heads/main", &paths)
         }),
         listing: ask(alone, repo, replaced, |repo| {
-            repo.list_tree("refs/heads/main", &under, true, true)
+            repo.list_tree("refs/heads/main", &under, true, false)
         }),
         peeled: ask(alone, repo, replaced, |repo| {
             repo.peel(std::slice::from_ref(&third), true)
@@ -555,29 +556,45 @@ fn configuration_outside_the_repository_is_git_s_to_read() {
     }
 }
 
-// The recorded difference between the backends: with a file Git cannot
-// parse in its user's configuration, every `git` fails and the library,
-// which does not read that file, answers.
+// With a file Git cannot parse in its user's configuration every `git`
+// fails. The library does not read that file, and asks Git whether it
+// starts before it answers. A name is judged without a repository: that is
+// the recorded difference between the backends.
 #[test]
-fn a_user_configuration_git_cannot_parse_stops_git_and_not_the_library() {
-    let name = "a_user_configuration_git_cannot_parse_stops_git_and_not_the_library";
+fn a_user_configuration_git_cannot_parse_stops_every_read() {
+    let name = "a_user_configuration_git_cannot_parse_stops_every_read";
     let cases: [(&str, Variables); 1] =
         [("broken", |stage| vec![("HOME", stage.path("home/broken"))])];
     let Some((stage, _)) = staged(name, &cases) else {
         return;
     };
     let repo = stage.repo("loose");
-    let main = |repo: &GitRepo| repo.optional_oid("refs/heads/main");
-    with_backend(Choice::Subprocess, || main(&repo)).unwrap_err();
-    let (answer, taken) = routes(|| with_backend(Choice::Library, || main(&repo)));
-    assert_eq!(answer.unwrap(), Some(stage.id("merge")));
-    assert_eq!(taken, [(Helper::OptionalOid, Route::Library)]);
+    let refused = Expect::Git(GIT_REFUSES);
+    let (merge, blob) = (stage.id("merge"), stage.id("blob"));
+    let ids = [merge.clone(), blob.clone()];
+    let none: Vec<String> = Vec::new();
+    let main = "refs/heads/main";
+    agree(&repo, refused, |repo| repo.optional_oid(main)).unwrap_err();
+    agree(&repo, refused, GitRepo::current_branch).unwrap_err();
+    agree(&repo, refused, |repo| repo.object_types(&ids)).unwrap_err();
+    agree(&repo, refused, |repo| repo.read_blobs(&ids[1..])).unwrap_err();
+    agree(&repo, refused, |repo| repo.unreplaced_object(&blob)).unwrap_err();
+    agree(&repo, refused, |repo| repo.is_ancestor(&merge, &merge)).unwrap_err();
+    agree(&repo, refused, |repo| {
+        repo.list_tree(main, &none, false, false)
+    })
+    .unwrap_err();
+    agree(&repo, refused, GitRepo::common_dir).unwrap_err();
+    let top = |repo: &GitRepo| GitRepo::discover(&repo.root).map(|found| found.root);
+    agree(&repo, refused, top).unwrap_err();
     // A query the library leaves to Git fails as Git does.
-    let absent = |repo: &GitRepo| repo.optional_oid("refs/heads/absent");
-    let (answer, taken) = routes(|| with_backend(Choice::Library, || absent(&repo)));
-    answer.unwrap_err();
-    let doubt = Route::Subprocess("the library does not find the ref");
-    assert_eq!(taken, [(Helper::OptionalOid, doubt)]);
+    let doubt = Expect::Git("the library does not find the ref");
+    agree(&repo, doubt, |repo| repo.optional_oid("refs/heads/absent")).unwrap_err();
+    let valid = |repo: &GitRepo| repo.is_valid_branch("feature/x");
+    with_backend(Choice::Subprocess, || valid(&repo)).unwrap_err();
+    let (answer, taken) = routes(|| with_backend(Choice::Library, || valid(&repo)));
+    assert!(answer.unwrap());
+    assert_eq!(taken, [(Helper::NameValidation, Route::Library)]);
 }
 
 fn lines(path: &Path) -> usize {
@@ -636,9 +653,15 @@ fn the_library_starts_no_git_process() {
             if !["loose", "packed", "loose-over-packed", "alternates"].contains(&shape.name) {
                 continue;
             }
-            let before = (lines(&trace), lines(&starts));
-            assert!(before.0 > 1);
+            // Git is asked once whether it starts in the repository, and
+            // not again while its configuration files stay as they are.
             let who = Who::all(Expect::Library);
+            let unasked = (lines(&trace), lines(&starts));
+            let first = with_backend(Choice::Library, || shape.repo.current_branch());
+            assert_eq!(first.unwrap().as_deref(), Some("main"));
+            let before = (lines(&trace), lines(&starts));
+            assert!(before.0 > unasked.0, "{}", shape.name);
+            assert!(before.0 > 1);
             let answers = every_query(true, &shape.repo, &|name| lab.id(name).to_owned(), who);
             assert_eq!((lines(&trace), lines(&starts)), before, "{}", shape.name);
             assert_eq!(answers.base, Ok(Some(lab.id("first").to_owned())));

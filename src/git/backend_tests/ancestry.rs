@@ -1,7 +1,7 @@
 //! Ancestry: whether one commit is reachable from another, and their best
 //! common ancestor.
 
-use super::objects::{absent, library_route, or_doubt, other_format};
+use super::objects::{absent, or_doubt, other_format};
 use super::trees::literal;
 use super::*;
 
@@ -75,6 +75,9 @@ fn walked(shape: &Shape) -> Expect {
 
 #[test]
 fn ancestry_agrees_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         for shape in lab.shapes() {
@@ -109,6 +112,9 @@ fn ancestry_agrees_in_every_shape() {
 /// the answer and every error text are those of `git`.
 #[test]
 fn revisions_the_library_does_not_resolve_are_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let merge = lab.id("merge");
@@ -133,7 +139,7 @@ fn revisions_the_library_does_not_resolve_are_left_to_git() {
             ),
         ];
         for (revision, doubt, works) in cases {
-            let expect = or_doubt(library_route(), doubt);
+            let expect = Expect::Git(doubt);
             for (one, two) in [(revision, merge), (merge, revision)] {
                 let (ancestor, base) = ask(&lab.repo, expect, one, two);
                 let at = format!("{format} {one} {two}");
@@ -144,7 +150,7 @@ fn revisions_the_library_does_not_resolve_are_left_to_git() {
         // An unborn `HEAD` names nothing.
         let unborn = lab.copy("unborn");
         git(&unborn, ["symbolic-ref", "HEAD", "refs/heads/unborn"]);
-        let expect = or_doubt(library_route(), "the library does not find the ref");
+        let expect = Expect::Git("the library does not find the ref");
         let (ancestor, base) = ask(&unborn, expect, "HEAD", merge);
         assert!(ancestor.is_err() && base.is_err());
     }
@@ -154,6 +160,9 @@ fn revisions_the_library_does_not_resolve_are_left_to_git() {
 /// first; the library names one only when there is no other.
 #[test]
 fn a_criss_cross_history_is_left_to_git_for_its_base() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("criss-cross");
@@ -175,18 +184,18 @@ fn a_criss_cross_history_is_left_to_git_for_its_base() {
             if !state.is_empty() {
                 repo.run(state.iter().copied()).unwrap();
             }
-            let several = or_doubt(library_route(), SEVERAL_BASES);
+            let several = Expect::Git(SEVERAL_BASES);
             for (first, second) in [(&one, &two), (&two, &one), (&above, &two)] {
                 let base = agree(&repo, several, |repo| repo.merge_base(first, second));
                 let base = base.unwrap().unwrap();
                 assert!(base == left || base == right, "{format} {state:?}");
-                let ancestor = agree(&repo, library_route(), |repo| {
+                let ancestor = agree(&repo, Expect::Library, |repo| {
                     repo.is_ancestor(first, second)
                 });
                 assert_eq!(ancestor, Ok(false), "{format} {state:?}");
             }
             for (first, second, base) in [(&one, &left, &left), (&right, &two, &right)] {
-                let found = ask(&repo, library_route(), first, second);
+                let found = ask(&repo, Expect::Library, first, second);
                 let ancestor = first == base;
                 assert_eq!(found, (Ok(ancestor), Ok(Some(base.clone()))), "{format}");
             }
@@ -199,13 +208,16 @@ fn a_criss_cross_history_is_left_to_git_for_its_base() {
 /// is met.
 #[test]
 fn a_history_with_a_commit_that_is_not_stored_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("hole");
         let first = lab.id("first");
         let path = repo.root.join(".git/objects").join(&first[..2]);
         fs::remove_file(path.join(&first[2..])).unwrap();
-        let doubt = or_doubt(library_route(), MISSING);
+        let doubt = Expect::Git(MISSING);
         for (one, two) in [
             ("unrelated", "merge"),
             ("merge", "unrelated"),
@@ -218,7 +230,7 @@ fn a_history_with_a_commit_that_is_not_stored_is_left_to_git() {
             assert_eq!(ancestor.is_ok(), base.is_ok(), "{format} {one} {two}");
         }
         // Nothing below the commit asked about is needed here.
-        let found = ask(&repo, library_route(), lab.id("merge"), lab.id("merge"));
+        let found = ask(&repo, Expect::Library, lab.id("merge"), lab.id("merge"));
         assert_eq!(found, (Ok(true), Ok(Some(lab.id("merge").to_owned()))));
     }
 }
@@ -227,6 +239,9 @@ fn a_history_with_a_commit_that_is_not_stored_is_left_to_git() {
 /// by rules of its own, and the time orders its walk.
 #[test]
 fn a_commit_git_would_not_write_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("odd");
@@ -281,7 +296,7 @@ fn a_commit_git_would_not_write_is_left_to_git() {
             } else {
                 ODD_OBJECT
             };
-            let doubt = or_doubt(library_route(), doubt);
+            let doubt = Expect::Git(doubt);
             for (one, two) in [
                 (first, above.as_str()),
                 (above.as_str(), lab.id("side")),
@@ -297,7 +312,7 @@ fn a_commit_git_would_not_write_is_left_to_git() {
              committer {who} 7 +0000\n\ntwice\n"
         );
         let twice = literal(&repo, "commit", twice.as_bytes());
-        let found = ask(&repo, library_route(), first, &twice);
+        let found = ask(&repo, Expect::Library, first, &twice);
         assert_eq!(found, (Ok(true), Ok(Some(first.to_owned()))), "{format}");
     }
 }
@@ -306,7 +321,7 @@ fn a_commit_git_would_not_write_is_left_to_git() {
 /// what it answers.
 #[test]
 fn a_damaged_commit_graph_file_does_not_reach_the_library() {
-    if library_route() != Expect::Library {
+    if !alone!() {
         return;
     }
     for format in FORMATS {
@@ -339,6 +354,9 @@ fn a_damaged_commit_graph_file_does_not_reach_the_library() {
 /// of that is the library's.
 #[test]
 fn a_long_history_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let repo = init(directory.path(), "sha1");
     let tree = git_fed(&repo, &["mktree"], b"");
@@ -361,18 +379,18 @@ fn a_long_history_is_left_to_git() {
     let root = git(&repo, ["rev-list", "--max-parents=0", "refs/heads/long"]);
     let near = git(&repo, ["rev-parse", "refs/heads/long~500"]);
     let other = commit(&repo, &tree, "other", &[]);
-    let long = or_doubt(library_route(), LONG_HISTORY);
+    let long = Expect::Git(LONG_HISTORY);
     assert_eq!(
         ask(&repo, long, &root, &tip),
         (Ok(true), Ok(Some(root.clone())))
     );
     assert_eq!(ask(&repo, long, &other, &tip), (Ok(false), Ok(None)));
     assert_eq!(
-        ask(&repo, library_route(), &near, &tip),
+        ask(&repo, Expect::Library, &near, &tip),
         (Ok(true), Ok(Some(near.clone())))
     );
     assert_eq!(
-        ask(&repo, library_route(), &tip, &near),
+        ask(&repo, Expect::Library, &tip, &near),
         (Ok(false), Ok(Some(near)))
     );
 }
@@ -381,15 +399,18 @@ fn a_long_history_is_left_to_git() {
 /// `git` walks, as do a grafts file and a `shallow` file.
 #[test]
 fn a_grafted_history_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let (first, side, merge) = (lab.id("first"), lab.id("side"), lab.id("merge"));
         let stored = (Ok(true), Ok(Some(side.to_owned())));
-        assert_eq!(ask(&lab.repo, library_route(), side, merge), stored);
+        assert_eq!(ask(&lab.repo, Expect::Library, side, merge), stored);
 
         let replaced = lab.copy("replace-graft");
         git(&replaced, ["replace", "--graft", merge, first]);
-        let doubt = or_doubt(library_route(), "replace refs");
+        let doubt = Expect::Git("replace refs");
         let grafted = (Ok(false), Ok(Some(first.to_owned())));
         assert_eq!(ask(&replaced, doubt, side, merge), grafted, "{format}");
 
@@ -397,13 +418,13 @@ fn a_grafted_history_is_left_to_git() {
         fs::create_dir_all(grafts.root.join(".git/info")).unwrap();
         let graft = format!("{merge} {first}\n");
         fs::write(grafts.root.join(".git/info/grafts"), graft).unwrap();
-        let doubt = or_doubt(library_route(), "grafts file");
+        let doubt = Expect::Git("grafts file");
         assert_eq!(ask(&grafts, doubt, side, merge), grafted, "{format}");
 
         // A history cut at a commit whose parents are all stored.
         let cut = lab.copy("shallow-file");
         fs::write(cut.root.join(".git/shallow"), format!("{merge}\n")).unwrap();
-        let doubt = or_doubt(library_route(), SHALLOW);
+        let doubt = Expect::Git(SHALLOW);
         assert_eq!(
             ask(&cut, doubt, side, merge),
             (Ok(false), Ok(None)),
@@ -417,13 +438,16 @@ fn a_grafted_history_is_left_to_git() {
 /// nothing.
 #[test]
 fn ancestry_follows_what_git_writes_in_between() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("fresh");
         let tree = lab.id("empty-tree");
         let main = "refs/heads/main";
         let side = "refs/heads/side";
-        let route = library_route();
+        let route = Expect::Library;
         let merge = lab.id("merge").to_owned();
         assert_eq!(
             ask(&repo, route, main, side),

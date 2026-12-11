@@ -1,7 +1,7 @@
 //! Where a checkout keeps its repository, and which directory is the top
 //! level of a checkout.
 
-use super::objects::{library_route, or_doubt, same, usable};
+use super::objects::{or_doubt, same, usable};
 use super::*;
 
 const NO_ENTRY: &str = "no .git entry in the root";
@@ -59,9 +59,12 @@ fn both<T: Clone>(value: T) -> (T, T) {
 
 #[test]
 fn main_and_linked_checkouts_name_their_directories() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let (_guard, base) = base();
-        let route = library_route();
+        let route = Expect::Library;
         let main = seeded(&base.join("main"), format);
         let store = main.root.join(".git");
         assert_eq!(directories(&main, route), Ok(both(store.clone())));
@@ -94,8 +97,11 @@ fn main_and_linked_checkouts_name_their_directories() {
 
 #[test]
 fn a_separate_git_directory_is_named_by_its_real_path() {
+    if !alone!() {
+        return;
+    }
     let (_guard, base) = base();
-    let route = library_route();
+    let route = Expect::Library;
     let root = base.join("checkout");
     let store = base.join("store.git");
     fs::create_dir(&root).unwrap();
@@ -134,8 +140,11 @@ fn a_separate_git_directory_is_named_by_its_real_path() {
 #[cfg(unix)]
 #[test]
 fn symbolic_links_on_the_way_are_resolved_as_git_resolves_them() {
+    if !alone!() {
+        return;
+    }
     let (_guard, base) = base();
-    let route = library_route();
+    let route = Expect::Library;
     let main = seeded(&base.join("main"), "sha1");
     let store = main.root.join(".git");
     let other = linked(&main, &base.join("other"));
@@ -192,8 +201,11 @@ fn symbolic_links_on_the_way_are_resolved_as_git_resolves_them() {
 
 #[test]
 fn a_checkout_git_places_or_refuses_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     let (_guard, base) = base();
-    let route = library_route();
+    let route = Expect::Library;
 
     let plain = base.join("plain");
     fs::create_dir(&plain).unwrap();
@@ -275,6 +287,9 @@ fn a_checkout_git_places_or_refuses_is_left_to_git() {
 /// directory.
 #[test]
 fn paths_spelled_in_another_way_are_found_alike() {
+    if !alone!() {
+        return;
+    }
     let (_guard, base) = base();
     for name in [
         "x-a\u{308}",
@@ -291,7 +306,7 @@ fn paths_spelled_in_another_way_are_found_alike() {
         });
         if name == "with space" {
             assert_eq!(found, Ok(root.clone()));
-            assert!(library_route() != Expect::Library || taken == [Route::Library]);
+            assert_eq!(taken, [Route::Library]);
         }
         if name == "end " {
             assert!(!taken.contains(&Route::Library), "{at}");

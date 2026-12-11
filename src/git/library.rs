@@ -7,10 +7,11 @@
 //! nothing is shared between threads.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 /// Why the library does not answer. It is never shown to the user: the answer
@@ -44,8 +45,14 @@ pub(super) struct Repo {
     root: PathBuf,
     /// Why a pack did not pass [`packs_are_sound`], once that was asked.
     packs_unsound: OnceCell<Option<&'static str>>,
-    /// Whether the packed refs were read, and so checked, in this call.
-    packed_checked: Cell<bool>,
+    /// The packed refs as this call last read them.
+    packed: RefCell<Option<Rc<Packed>>>,
+    /// Orders the reads of ref files within this call.
+    clock: Cell<u64>,
+    /// When each name was first found to have no loose file.
+    missed: RefCell<HashMap<String, u64>>,
+    /// Whether an answer needs the repository to have no replace ref.
+    replaced: bool,
 }
 
 /// Variables that cannot change what a read answers. Any other `GIT_` name,
@@ -112,6 +119,10 @@ impl Repo {
         if let Some(reason) = environment() {
             return doubt(reason);
         }
+        // Every `git` gets the root as text, and fails for another one.
+        if root.to_str().is_none() {
+            return doubt("the root is not text");
+        }
         // Without it `git` searches upwards, or is in a bare repository
         // where `safe.bareRepository` decides.
         let entry = root.join(".git");
@@ -167,23 +178,74 @@ impl Repo {
         if !matches!(common.join("info/grafts").try_exists(), Ok(false)) {
             return doubt("grafts file");
         }
-        match purpose {
-            // Without a replace ref `core.useReplaceRefs`, wherever it is
-            // set, changes nothing.
-            Purpose::Replaced => {
-                let references = inner.references()?;
-                if references.prefixed("refs/replace/")?.next().is_some() {
-                    return doubt("replace refs");
+        shallow_file_is_sound(&common.join("shallow"), hex)?;
+        // `git` follows a chain of alternates for a few stores only and
+        // reads the file of a borrowed store by rules of its own. One
+        // level is read alike.
+        if !matches!(
+            common.join("objects/info/alternates").try_exists(),
+            Ok(false)
+        ) {
+            for store in inner.objects.store_ref().alternate_db_paths()? {
+                if !matches!(store.join("info/alternates").try_exists(), Ok(false)) {
+                    return doubt("nested alternates");
                 }
             }
-            Purpose::Unreplaced => inner.objects.ignore_replacements = true,
         }
-        Ok(Self {
+        // The library's own list of replace refs is read in an order that
+        // can miss one while `git` packs the refs, so it is never used.
+        inner.objects.ignore_replacements = true;
+        let repo = Self {
             inner,
             root: root.to_path_buf(),
             packs_unsound: OnceCell::new(),
-            packed_checked: Cell::new(false),
-        })
+            packed: RefCell::new(None),
+            clock: Cell::new(0),
+            missed: RefCell::new(HashMap::new()),
+            replaced: purpose == Purpose::Replaced,
+        };
+        // Without a replace ref `core.useReplaceRefs`, wherever it is set,
+        // changes nothing. Replace refs are looked for as `git` reads refs,
+        // the loose files first and the packed file after them:
+        // `git pack-refs` writes the packed file before it removes the
+        // loose ones, so in this order a ref that exists is found.
+        if repo.replaced {
+            match std::fs::read_dir(repo.inner.common_dir().join("refs/replace")) {
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        return doubt(REPLACE_REFS);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return doubt(REPLACE_REFS),
+            }
+        }
+        Ok(repo)
+    }
+
+    /// The second half of the look for replace refs, to be passed before an
+    /// object is read and before an answer leaves: no packed ref is one.
+    /// Any reading of the packed refs in this call came after the look at
+    /// the loose files.
+    pub(super) fn no_replace_refs(&self) -> Answer<()> {
+        if self.replaced && self.packed_since(0)?.replace {
+            return doubt(REPLACE_REFS);
+        }
+        Ok(())
+    }
+
+    /// The configuration files of this repository that `git` reads.
+    pub(super) fn config_files(&self) -> Vec<PathBuf> {
+        let (own, common) = (self.inner.git_dir(), self.inner.common_dir());
+        vec![
+            common.join("config"),
+            common.join("config.worktree"),
+            own.join("config.worktree"),
+        ]
+    }
+
+    pub(super) fn hex_length(&self) -> usize {
+        self.inner.object_hash().len_in_hex()
     }
 
     #[cfg(test)]
@@ -196,7 +258,39 @@ impl Repo {
     }
 }
 
+const REPLACE_REFS: &str = "replace refs";
 const MISSING: &str = "the library does not find the object";
+const LARGE_OBJECT: &str = "the kind of a large object";
+
+/// To know the kind of an object the library reads all of it and hashes
+/// it, where `git` reads its header. Above this size that is left to `git`.
+const KIND_WHOLE: u64 = 1024 * 1024;
+
+/// `git` reads the `shallow` file when it parses a commit and fails on a
+/// line that is no object id. A file of full ids, one a line, is read alike.
+fn shallow_file_is_sound(file: &Path, hex: usize) -> Answer<()> {
+    const UNSOUND: &str = "a shallow file the library does not vouch for";
+    let content = match std::fs::read(file) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return doubt(UNSOUND),
+    };
+    let Some(lines) = content.strip_suffix(b"\n") else {
+        return if content.is_empty() {
+            Ok(())
+        } else {
+            doubt(UNSOUND)
+        };
+    };
+    if lines
+        .split(|byte| *byte == b'\n')
+        .all(|line| lower_hex(line, hex))
+    {
+        Ok(())
+    } else {
+        doubt(UNSOUND)
+    }
+}
 const UNSOUND_PACK: &str = "a pack does not match its index";
 
 fn kind_name(kind: gix::objs::Kind) -> &'static str {
@@ -223,7 +317,14 @@ impl Repo {
     /// index of a pack may name a place where another object is, or none,
     /// and what `git` makes of that place is for `git` to say.
     pub(super) fn object_kind(&self, hex: &str) -> Answer<&'static str> {
+        self.no_replace_refs()?;
         let id = self.id(hex)?;
+        let Some(header) = self.inner.try_find_header(id)? else {
+            return doubt(MISSING);
+        };
+        if header.size() > KIND_WHOLE {
+            return doubt(LARGE_OBJECT);
+        }
         match self.inner.try_find_object(id)? {
             Some(object) => {
                 self.vouch_content(&id, object.kind, &object.data)?;
@@ -235,6 +336,7 @@ impl Repo {
 
     /// The kind and the body of an object.
     pub(super) fn object(&self, hex: &str) -> Answer<(&'static str, Vec<u8>)> {
+        self.no_replace_refs()?;
         let id = self.id(hex)?;
         match self.inner.try_find_object(id)? {
             Some(object) => {
@@ -254,6 +356,7 @@ impl Repo {
         visited: &mut usize,
         visit: &mut impl FnMut(&str, &[u8]) -> crate::error::Result<()>,
     ) -> Answer<crate::error::Result<()>> {
+        self.no_replace_refs()?;
         for hex in ids {
             let id = self.id(hex)?;
             let Some(object) = self.inner.try_find_object(id)? else {
@@ -412,23 +515,60 @@ fn parse_loose(content: &[u8], hex: usize) -> Option<Loose> {
     ))
 }
 
-/// The id `name` has in the bytes of a packed-refs file, when every line of
-/// the file is one `git` writes: an optional header, then records in
-/// ascending order of their names, each optionally followed by the peeled
-/// id. `git` fails on some damaged files, sorts others and reads some
-/// differently from the library, so any other file is a doubt.
-fn scan_packed(content: &[u8], name: &[u8], hex: usize) -> Answer<Option<String>> {
+/// A packed-refs file read once: its bytes, checked, and where its records
+/// are.
+struct Packed {
+    content: Vec<u8>,
+    /// The start of each record's line, in ascending order of the names.
+    records: Vec<usize>,
+    /// The library's reading of the same bytes; none for no file.
+    theirs: Option<gix::refs::packed::Buffer>,
+    /// Whether a record is a replace ref.
+    replace: bool,
+    /// When the file was read.
+    taken: u64,
+}
+
+impl Packed {
+    fn name(&self, record: usize, hex: usize) -> &[u8] {
+        let rest = &self.content[record + hex + 1..];
+        let end = rest.iter().position(|byte| *byte == b'\n');
+        &rest[..end.unwrap_or(rest.len())]
+    }
+
+    /// The id of the record of exactly this name.
+    fn find(&self, name: &[u8], hex: usize) -> Option<String> {
+        let at = self
+            .records
+            .binary_search_by(|record| self.name(*record, hex).cmp(name))
+            .ok()?;
+        let record = self.records[at];
+        std::str::from_utf8(&self.content[record..record + hex])
+            .ok()
+            .map(str::to_owned)
+    }
+}
+
+/// Where the records of a packed-refs file start, when every line of the
+/// file is one `git` writes: an optional header, then records in ascending
+/// order of their names, each optionally followed by the peeled id. `git`
+/// fails on some damaged files, sorts others and reads some differently
+/// from the library, so any other file is a doubt.
+fn packed_records(content: &[u8], hex: usize) -> Answer<Vec<usize>> {
     let Some(lines) = content.strip_suffix(b"\n") else {
         return if content.is_empty() {
-            Ok(None)
+            Ok(Vec::new())
         } else {
             doubt(PACKED_REFS)
         };
     };
-    let mut found = None;
+    let mut records = Vec::new();
     let mut previous: Option<&[u8]> = None;
     let mut peelable = false;
+    let mut start = 0;
     for (index, line) in lines.split(|byte| *byte == b'\n').enumerate() {
+        let at = start;
+        start += line.len() + 1;
         if line.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
             return doubt(PACKED_REFS);
         }
@@ -448,18 +588,17 @@ fn scan_packed(content: &[u8], name: &[u8], hex: usize) -> Answer<Option<String>
         if !lower_hex(id, hex) || record.is_empty() || previous.is_some_and(|name| name >= record) {
             return doubt(PACKED_REFS);
         }
-        if record == name {
-            found = std::str::from_utf8(id).ok().map(str::to_owned);
-        }
+        records.push(at);
         previous = Some(record);
         peelable = true;
     }
-    Ok(found)
+    Ok(records)
 }
 
 impl Repo {
-    fn hex_length(&self) -> usize {
-        self.inner.object_hash().len_in_hex()
+    fn tick(&self) -> u64 {
+        self.clock.set(self.clock.get() + 1);
+        self.clock.get()
     }
 
     /// The file a loose ref of this name is, in this checkout: `HEAD` and
@@ -518,29 +657,72 @@ impl Repo {
         if own != theirs {
             return doubt(REF_DISAGREES);
         }
+        if own.is_none() {
+            let now = self.tick();
+            self.missed
+                .borrow_mut()
+                .entry(name.to_owned())
+                .or_insert(now);
+        }
         Ok(own)
+    }
+
+    /// The packed refs, read and checked after the moment `since`. The file
+    /// is large in a repository with many refs, so one reading serves every
+    /// question of this call that it may answer.
+    fn packed_since(&self, since: u64) -> Answer<Rc<Packed>> {
+        if let Some(packed) = self.packed.borrow().as_ref()
+            && packed.taken > since
+        {
+            return Ok(Rc::clone(packed));
+        }
+        let taken = self.tick();
+        let (content, theirs) = match std::fs::read(self.inner.refs.packed_refs_path()) {
+            Ok(content) => {
+                let hash = self.inner.object_hash();
+                let theirs = gix::refs::packed::Buffer::from_bytes(&content, hash)?;
+                (content, Some(theirs))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
+            Err(_) => return doubt(PACKED_REFS),
+        };
+        let hex = self.hex_length();
+        let records = packed_records(&content, hex)?;
+        let mut packed = Packed {
+            content,
+            records,
+            theirs,
+            replace: false,
+            taken,
+        };
+        packed.replace = packed
+            .records
+            .iter()
+            .any(|record| packed.name(*record, hex).starts_with(b"refs/replace/"));
+        let packed = Rc::new(packed);
+        *self.packed.borrow_mut() = Some(Rc::clone(&packed));
+        Ok(packed)
     }
 
     /// The id of the packed ref of exactly this name, to be asked only
     /// after [`Self::loose`] found no file: `git pack-refs` writes the
     /// packed file before it removes the loose one, so in this order a ref
-    /// that exists is always found. The file is read anew on every call.
+    /// that exists is always found. A reading of the file answers only for
+    /// names whose loose file was missed before it.
     fn packed(&self, name: &str) -> Answer<Option<String>> {
         ref_name(name)?;
         if name == "HEAD" {
             return doubt(NO_REF);
         }
-        self.packed_checked.set(true);
-        let content = match std::fs::read(self.inner.refs.packed_refs_path()) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return doubt(PACKED_REFS),
+        let missed = self.missed.borrow().get(name).copied();
+        let packed = self.packed_since(missed.unwrap_or(self.clock.get()))?;
+        let own = packed.find(name.as_bytes(), self.hex_length());
+        let theirs = match &packed.theirs {
+            Some(theirs) => theirs
+                .try_find(name)?
+                .map(|record| record.target.to_string()),
+            None => None,
         };
-        let own = scan_packed(&content, name.as_bytes(), self.hex_length())?;
-        let buffer = gix::refs::packed::Buffer::from_bytes(&content, self.inner.object_hash())?;
-        let theirs = buffer
-            .try_find(name)?
-            .map(|record| record.target.to_string());
         if own != theirs {
             return doubt(REF_DISAGREES);
         }
@@ -549,13 +731,21 @@ impl Repo {
 
     /// `git` reads the packed refs for nearly every question about a ref,
     /// also when a loose file answers it, and fails when it cannot. So an
-    /// answer found without that file still needs the file to be sound.
+    /// answer found without that file still needs the file to be sound,
+    /// whenever in this call it was read.
     fn packed_refs_are_sound(&self) -> Answer<()> {
-        if !self.packed_checked.get() {
-            // Any name will do: a lookup checks the whole file.
-            self.packed("refs/heads/main")?;
+        self.packed_since(0).map(drop)
+    }
+
+    /// Looks for the loose files of the refs among `revisions` before any
+    /// of them is resolved, so that one reading of the packed refs answers
+    /// for all of them. What is found is asked again by who resolves.
+    fn prime(&self, revisions: &[&str]) {
+        for revision in revisions {
+            if *revision == "HEAD" || revision.starts_with("refs/") {
+                let _ = self.chain(revision);
+            }
         }
-        Ok(())
     }
 
     /// The id a ref resolves to, as `git rev-parse --verify` prints it: a
@@ -578,6 +768,13 @@ impl Repo {
     }
 
     fn chain_end(&self, name: &str) -> Answer<End> {
+        let end = self.chain(name)?;
+        self.packed_refs_are_sound()?;
+        Ok(end)
+    }
+
+    /// [`Self::chain_end`] without the look at the packed refs.
+    fn chain(&self, name: &str) -> Answer<End> {
         let mut last = None;
         let mut name = name.to_owned();
         for _ in 0..CHAIN {
@@ -587,7 +784,6 @@ impl Repo {
                     name = target;
                 }
                 found => {
-                    self.packed_refs_are_sound()?;
                     return Ok(match (last, found) {
                         (Some(last), _) => End::Symbolic(last),
                         (None, Some(_)) => End::Direct,
@@ -616,9 +812,12 @@ impl Repo {
     /// short one could be read as another ref, so the branch is an answer
     /// only when nothing exists that it could be taken for.
     pub(super) fn current_branch(&self) -> Answer<Option<String>> {
-        let target = match self.chain_end("HEAD")? {
+        let target = match self.chain("HEAD")? {
             End::Missing => return doubt(NO_REF),
-            End::Direct => return Ok(None),
+            End::Direct => {
+                self.packed_refs_are_sound()?;
+                return Ok(None);
+            }
             End::Symbolic(target) => target,
         };
         let Some(branch) = target.strip_prefix("refs/heads/") else {
@@ -630,13 +829,21 @@ impl Repo {
                 _ => return doubt(AMBIGUOUS),
             }
         }
-        for candidate in [
+        let candidates = [
             format!("refs/{branch}"),
             format!("refs/tags/{branch}"),
             format!("refs/remotes/{branch}"),
             format!("refs/remotes/{branch}/HEAD"),
-        ] {
-            if self.loose(&candidate)?.is_some() || self.packed(&candidate)?.is_some() {
+        ];
+        // Every loose file first: the packed refs are then read once, which
+        // also shows them to be sound.
+        for candidate in &candidates {
+            if self.loose(candidate)?.is_some() {
+                return doubt(AMBIGUOUS);
+            }
+        }
+        for candidate in &candidates {
+            if self.packed(candidate)?.is_some() {
                 return doubt(AMBIGUOUS);
             }
         }
@@ -650,15 +857,9 @@ const UNCLEAN_PATH: &str = "a path git would rewrite";
 const ODD_TREE: &str = "a tree the library does not vouch for";
 const ODD_OBJECT: &str = "a commit or tag the library does not vouch for";
 const DEEP_TREE: &str = "a tree is too deep";
-const LARGE_BLOB: &str = "the size of a large blob";
-
-/// `git` stops much deeper (`core.maxTreeDepth`); no tree it would refuse
-/// is walked here.
+/// By default `git` stops much deeper, so no tree it would refuse is walked
+/// here. A repository that sets `core.maxTreeDepth` is left to `git`.
 const TREE_DEPTH: usize = 256;
-
-/// To know the size of a blob the library reads all of it, where `git`
-/// reads its header. Above this size that is left to `git`.
-const SIZED_WHOLE: u64 = 1024 * 1024;
 
 type EntryKind = gix::objs::tree::EntryKind;
 
@@ -834,7 +1035,6 @@ struct Listing<'a> {
     repo: &'a Repo,
     under: &'a [String],
     with_trees: bool,
-    with_sizes: bool,
     records: Vec<super::TreeRecord>,
 }
 
@@ -859,16 +1059,12 @@ impl Listing<'_> {
             let entered = is_tree && (selected || prefixes().any(|prefix| below(prefix, path)));
             if entered && self.with_trees || selected && !is_tree {
                 let (mode, kind) = entry_text(entry.kind);
-                let size = match kind {
-                    "blob" if self.with_sizes => Some(self.repo.blob_size(entry.id)?),
-                    _ => None,
-                };
                 self.records.push(super::TreeRecord {
                     path: path.clone(),
                     mode: mode.to_owned(),
                     kind: kind.to_owned(),
                     oid: entry.id.to_hex().to_string(),
-                    size,
+                    size: None,
                 });
             }
             if entered {
@@ -884,6 +1080,7 @@ impl Listing<'_> {
 impl Repo {
     /// The kind and the body of an object the library vouches for.
     fn read(&self, id: gix::ObjectId) -> Answer<(gix::objs::Kind, Vec<u8>)> {
+        self.no_replace_refs()?;
         match self.inner.try_find_object(id)? {
             Some(object) => {
                 self.vouch_content(&id, object.kind, &object.data)?;
@@ -977,18 +1174,6 @@ impl Repo {
         }
     }
 
-    /// The size `git ls-tree -l` prints for an entry it calls a blob: that
-    /// of the object, whatever its kind.
-    fn blob_size(&self, id: gix::ObjectId) -> Answer<u64> {
-        let Some(header) = self.inner.try_find_header(id)? else {
-            return doubt(MISSING);
-        };
-        if header.size() > SIZED_WHOLE {
-            return doubt(LARGE_BLOB);
-        }
-        Ok(self.read(id)?.1.len() as u64)
-    }
-
     /// The entries at exactly the given paths; a path the tree does not
     /// have is left out.
     pub(super) fn tree_entries(
@@ -1043,13 +1228,12 @@ impl Repo {
     }
 
     /// Every entry of the tree, or those at and below the prefixes, in the
-    /// order of the stored trees.
+    /// order of the stored trees, without sizes.
     pub(super) fn list_tree(
         &self,
         revision: &str,
         under: &[String],
         with_trees: bool,
-        with_sizes: bool,
     ) -> Answer<Vec<super::TreeRecord>> {
         for prefix in under {
             clean_path(prefix)?;
@@ -1059,7 +1243,6 @@ impl Repo {
             repo: self,
             under,
             with_trees,
-            with_sizes,
             records: Vec::new(),
         };
         listing.walk(root, &mut Vec::new(), 0)?;
@@ -1073,6 +1256,8 @@ impl Repo {
         revisions: &[String],
         to_tree: bool,
     ) -> Answer<Vec<Option<(String, String)>>> {
+        let names: Vec<&str> = revisions.iter().map(String::as_str).collect();
+        self.prime(&names);
         let mut peeled = Vec::new();
         for revision in revisions {
             let end = self.peeled(self.commitish(revision)?, to_tree)?;
@@ -1250,6 +1435,7 @@ impl Repo {
     /// own ancestor.
     pub(super) fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Answer<bool> {
         self.whole_history()?;
+        self.prime(&[ancestor, descendant]);
         let ancestor = self.commit(ancestor)?;
         let descendant = self.commit(descendant)?;
         self.walk(|graph| {
@@ -1263,6 +1449,7 @@ impl Repo {
         use gix::revision::plumbing::merge_base;
 
         self.whole_history()?;
+        self.prime(&[one, two]);
         let one = self.commit(one)?;
         let two = self.commit(two)?;
         let best = self.walk(|graph| {
@@ -1318,8 +1505,7 @@ pub(super) fn is_top_level(candidate: &Path) -> Answer<()> {
     if !candidate.to_str().is_some_and(as_printed) {
         return doubt(ODD_PATH);
     }
-    // No object is read, so replace refs do not matter.
-    Repo::open(candidate, Purpose::Unreplaced).map(drop)
+    Ok(())
 }
 
 impl Repo {
@@ -1329,10 +1515,6 @@ impl Repo {
     /// directory, real paths when it is a file. The directory a `.git` file
     /// names is an answer only when the file spells its real path.
     pub(super) fn directories(&self) -> Answer<(PathBuf, PathBuf)> {
-        // The root goes to `git` as text.
-        if self.root.to_str().is_none() {
-            return doubt(ODD_PATH);
-        }
         let entry = self.root.join(".git");
         let kind = entry.metadata()?;
         if kind.is_dir() {
@@ -1455,7 +1637,9 @@ fn check_config(repo: &gix::Repository) -> Answer<()> {
                 for key in section.value_names() {
                     let values = section.values(&key);
                     let known = match (version, key.to_ascii_lowercase().as_str()) {
-                        (_, "noop" | "preciousobjects" | "worktreeconfig") => true,
+                        // With `worktreeConfig` a second file decides, among
+                        // other things, whether there is a work tree.
+                        (_, "noop" | "preciousobjects") => true,
                         (1, "objectformat") => {
                             !values.is_empty()
                                 && values
@@ -1473,6 +1657,14 @@ fn check_config(repo: &gix::Repository) -> Answer<()> {
                 }
             }
             b"include" | b"includeif" => return doubt("config include"),
+            // `git` refuses a tree deeper than this, and counts the depth
+            // in its own way for each command.
+            b"core"
+                if header.subsection_name().is_none()
+                    && keys().any(|key| key == "maxtreedepth") =>
+            {
+                return doubt("tree depth limit");
+            }
             // `git` fetches an object it misses from a promisor remote.
             b"remote" if keys().any(|key| key == "promisor" || key == "partialclonefilter") => {
                 return doubt("promisor remote");
@@ -1584,6 +1776,23 @@ mod tests {
         assert_eq!(verdict(b"OTHER_\xff"), None);
     }
 
+    /// The id `name` has in the bytes of a packed-refs file.
+    fn scan_packed(
+        content: &[u8],
+        name: &str,
+        hex: usize,
+    ) -> std::result::Result<Option<String>, &'static str> {
+        let records = packed_records(content, hex).map_err(|doubt| doubt.0)?;
+        let packed = Packed {
+            content: content.to_vec(),
+            records,
+            theirs: None,
+            replace: false,
+            taken: 0,
+        };
+        Ok(packed.find(name.as_bytes(), hex))
+    }
+
     #[test]
     fn a_loose_ref_is_read_only_in_its_plain_forms() {
         let id = "0123456789abcdef0123456789abcdef01234567";
@@ -1634,9 +1843,7 @@ mod tests {
     fn packed_refs_are_read_only_as_git_writes_them() {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         let header = "# pack-refs with: peeled fully-peeled sorted \n";
-        let scan = |content: &str, name: &str| {
-            scan_packed(content.as_bytes(), name.as_bytes(), 40).map_err(|doubt| doubt.0)
-        };
+        let scan = |content: &str, name: &str| scan_packed(content.as_bytes(), name, 40);
         let records = format!("{a} refs/heads/a\n{b} refs/tags/t\n^{a}\n");
         for content in [format!("{header}{records}"), records.clone()] {
             assert_eq!(scan(&content, "refs/heads/a"), Ok(Some(a.clone())));
@@ -1681,7 +1888,7 @@ mod tests {
             );
         }
         let long = format!("{} refs/heads/a\n", "a".repeat(64));
-        let found = scan_packed(long.as_bytes(), b"refs/heads/a", 64).map_err(|doubt| doubt.0);
+        let found = scan_packed(long.as_bytes(), "refs/heads/a", 64);
         assert_eq!(found, Ok(Some("a".repeat(64))));
     }
 

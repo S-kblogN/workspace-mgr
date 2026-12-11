@@ -20,14 +20,6 @@ pub(super) fn or_doubt(expect: Expect, doubt: &'static str) -> Expect {
     }
 }
 
-/// The library, unless the environment of this process sends all to `git`.
-pub(super) fn library_route() -> Expect {
-    match library::environment() {
-        Some(doubt) => Expect::Git(doubt),
-        None => Expect::Library,
-    }
-}
-
 pub(super) fn owned(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
 }
@@ -70,7 +62,7 @@ pub(super) fn write_blob(repo: &GitRepo, content: &[u8]) -> String {
 
 /// Makes the blobs reachable from `refs/heads/<branch>`, so that no `gc`
 /// prunes them.
-fn keep(repo: &GitRepo, branch: &str, blobs: &[String]) -> String {
+pub(super) fn keep(repo: &GitRepo, branch: &str, blobs: &[String]) -> String {
     let mut listing = String::new();
     for (index, id) in blobs.iter().enumerate() {
         listing.push_str(&format!("100644 blob {id}\tfile-{index:04}\n"));
@@ -132,6 +124,9 @@ fn seen_of(blobs: &[(String, Vec<u8>)]) -> Seen {
 
 #[test]
 fn object_kinds_agree_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     const KINDS: [(&str, &str); 6] = [
         ("merge", "commit"),
         ("tree", "tree"),
@@ -231,6 +226,9 @@ fn object_kinds_agree_in_every_shape() {
 /// the empty blob is an object like any other.
 #[test]
 fn an_object_that_is_not_stored_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let directory = tempfile::tempdir().unwrap();
         let repo = init(directory.path(), format);
@@ -247,14 +245,14 @@ fn an_object_that_is_not_stored_is_left_to_git() {
             .remove(id)
             .unwrap()
         };
-        let missing = or_doubt(library_route(), MISSING);
+        let missing = Expect::Git(MISSING);
         assert_eq!(
-            kinds(&empty_tree, library_route()).as_deref(),
+            kinds(&empty_tree, Expect::Library).as_deref(),
             Some("tree"),
             "{format}"
         );
         assert_eq!(kinds(&empty_blob, missing), None, "{format}");
-        let body = agree(&repo, library_route(), |repo| {
+        let body = agree(&repo, Expect::Library, |repo| {
             repo.unreplaced_object(&empty_tree)
         });
         assert_eq!(body, Ok(("tree".to_owned(), Vec::new())), "{format}");
@@ -300,10 +298,13 @@ fn replace_file(path: &Path, content: &[u8]) {
 /// reports an error for it, which must not become an answer.
 #[test]
 fn a_damaged_loose_object_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("damaged");
-        let doubt = or_doubt(library_route(), LIBRARY_ERROR);
+        let doubt = Expect::Git(LIBRARY_ERROR);
         let whole = lab.id("blob");
         for (name, content) in [("garbage", &b"not an object\n"[..]), ("empty", b"")] {
             let at = format!("{format} {name}");
@@ -392,7 +393,7 @@ fn loose_object_damaged_anywhere(format: &'static str) {
             }
         }
         replace_file(&path, &file);
-        let whole = agree(&repo, library_route(), |repo| repo.unreplaced_object(id));
+        let whole = agree(&repo, Expect::Library, |repo| repo.unreplaced_object(id));
         assert_eq!(whole, Ok((kind.to_owned(), body)), "{format} {kind}");
     }
     // No damaged file passes for the object, not even for its kind, which
@@ -404,7 +405,7 @@ fn loose_object_damaged_anywhere(format: &'static str) {
     let other = write_blob(&repo, b"filed under another id\n");
     let file = fs::read(loose_path(&repo, &other)).unwrap();
     replace_file(&loose_path(&repo, &small), &file);
-    let doubt = or_doubt(library_route(), "a damaged loose object");
+    let doubt = Expect::Git("a damaged loose object");
     let ids = owned(&[&small]);
     let read = agree(&repo, doubt, |repo| repo.read_blobs(&ids)).unwrap();
     assert_eq!(read[&small], b"filed under another id\n", "{format}");
@@ -416,11 +417,17 @@ fn loose_object_damaged_anywhere(format: &'static str) {
 
 #[test]
 fn a_sha1_loose_object_damaged_anywhere_reads_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     loose_object_damaged_anywhere("sha1");
 }
 
 #[test]
 fn a_sha256_loose_object_damaged_anywhere_reads_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     loose_object_damaged_anywhere("sha256");
 }
 
@@ -492,13 +499,11 @@ fn pack_damaged_anywhere(format: &'static str, everywhere: bool) {
         }
         replace_file(&path, &file);
     }
-    let whole = agree(&repo, library_route(), |repo| repo.read_blobs(&blobs)).unwrap();
+    let whole = agree(&repo, Expect::Library, |repo| repo.read_blobs(&blobs)).unwrap();
     assert_eq!(whole[lab.id("binary-blob")], b"\x00binary\xff\n");
     println!("{format}: {answered} read by the library, {refused} refused by git");
     assert!(refused > 0, "{format}");
-    if library::environment().is_none() {
-        assert!(answered > 0 && unsound_seen > 0, "{format}");
-    }
+    assert!(answered > 0 && unsound_seen > 0, "{format}");
 }
 
 /// The index of a pack says where in the pack each object is. With a place
@@ -506,6 +511,9 @@ fn pack_damaged_anywhere(format: &'static str, everywhere: bool) {
 /// finds there, also the kind of another object, or fails.
 #[test]
 fn an_index_that_names_another_place_reads_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("misplaced");
@@ -551,7 +559,7 @@ fn an_index_that_names_another_place_reads_the_same_through_both() {
             let id = id_at(entry);
             let ids = owned(&[&id]);
             // Git and the library know the empty tree without reading it.
-            let known = id == lab.id("empty-tree") && library::environment().is_none();
+            let known = id == lab.id("empty-tree");
             let (_, route) = same(&repo, &at, |repo| repo.object_types(&ids));
             assert_eq!(route == [Route::Library], known, "{at}");
             let (_, route) = same(&repo, &at, |repo| repo.unreplaced_object(&id));
@@ -565,19 +573,23 @@ fn an_index_that_names_another_place_reads_the_same_through_both() {
         }
         replace_file(&path, &file);
         println!("{format}: {left} misplaced reads left to git, {answered} others answered");
-        if library::environment().is_none() {
-            assert!(answered > 0, "{format}");
-        }
+        assert!(answered > 0, "{format}");
     }
 }
 
 #[test]
 fn a_sha1_pack_damaged_anywhere_reads_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     pack_damaged_anywhere("sha1", false);
 }
 
 #[test]
 fn a_sha256_pack_damaged_anywhere_reads_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     pack_damaged_anywhere("sha256", false);
 }
 
@@ -585,18 +597,27 @@ fn a_sha256_pack_damaged_anywhere_reads_the_same_through_both() {
 #[test]
 #[ignore = "slow"]
 fn a_sha1_pack_damaged_at_every_byte_reads_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     pack_damaged_anywhere("sha1", true);
 }
 
 #[test]
 #[ignore = "slow"]
 fn a_sha256_pack_damaged_at_every_byte_reads_the_same_through_both() {
+    if !alone!() {
+        return;
+    }
     pack_damaged_anywhere("sha256", true);
 }
 
 /// The library has not been compared with Git on a multi-pack index.
 #[test]
 fn a_multi_pack_index_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("multi-pack-index");
@@ -606,7 +627,7 @@ fn a_multi_pack_index_is_left_to_git() {
         git(&repo, ["repack", "-d", "-q"]);
         git(&repo, ["multi-pack-index", "write"]);
         assert_eq!(count(&repo, "packs"), 2);
-        let doubt = or_doubt(library_route(), "multi-pack index");
+        let doubt = Expect::Git("multi-pack index");
         let ids = owned(&[&blob, lab.id("blob")]);
         let read = agree(&repo, doubt, |repo| repo.read_blobs(&ids)).unwrap();
         assert_eq!(read[&blob], b"in a second pack\n", "{format}");
@@ -619,6 +640,9 @@ fn a_multi_pack_index_is_left_to_git() {
 
 #[test]
 fn blob_reads_agree_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let contents: [(&str, &[u8]); 3] = [
@@ -726,6 +750,9 @@ fn blob_store(lab: &Lab) -> ([GitRepo; 2], Vec<(String, Vec<u8>)>) {
 
 #[test]
 fn blob_batches_agree_loose_and_packed() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let (repos, blobs) = blob_store(&lab);
@@ -735,7 +762,7 @@ fn blob_batches_agree_loose_and_packed() {
         let tree = lab.id("tree").to_owned();
         for (repo, state) in repos.iter().zip(["loose", "packed"]) {
             let at = format!("{format} {state}");
-            let library = library_route();
+            let library = Expect::Library;
 
             let mut ids = all.clone();
             ids.extend([all[7].clone(), all[1003].to_ascii_uppercase()]);
@@ -805,6 +832,9 @@ fn blob_batches_agree_loose_and_packed() {
 
 #[test]
 fn objects_as_stored_agree_in_every_shape() {
+    if !alone!() {
+        return;
+    }
     const KINDS: [(&str, &str); 7] = [
         ("merge", "commit"),
         ("third", "commit"),
@@ -864,6 +894,9 @@ fn objects_as_stored_agree_in_every_shape() {
 /// Git shows in place of an object is Git's to say.
 #[test]
 fn replaced_objects_are_read_as_stored_by_the_library_and_as_shown_by_git() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("replaced");
@@ -874,7 +907,7 @@ fn replaced_objects_are_read_as_stored_by_the_library_and_as_shown_by_git() {
         git(&repo, ["replace", blob, binary]);
         // Not `v2`: it is a tag of `v1`, and Git would follow the two forever.
         git(&repo, ["replace", tag, lab.id("tree-tag")]);
-        let library = library_route();
+        let library = Expect::Library;
         let replaced = or_doubt(library, "replace refs");
         for packed in [false, true] {
             let at = format!("{format} packed: {packed}");
@@ -910,10 +943,13 @@ fn replaced_objects_are_read_as_stored_by_the_library_and_as_shown_by_git() {
 /// to be seen by the next read.
 #[test]
 fn object_reads_see_what_git_wrote_since() {
+    if !alone!() {
+        return;
+    }
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("fresh");
-        let library = library_route();
+        let library = Expect::Library;
         let missing = or_doubt(library, MISSING);
         let read = |id: &str, content: &[u8], step: &str| {
             let ids = owned(&[id]);
