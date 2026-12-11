@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::library::{self, Purpose};
-use super::tests::{rerun_apart_with, untraced};
+use super::tests::{rerun_apart_marked, rerun_apart_with, untraced};
 use super::{BACKEND_VARIABLE, Choice, GitRepo, Helper, Route, routes, with_backend};
 use crate::error::Result;
 
@@ -35,7 +35,8 @@ pub(super) fn alone_at(here: &str) -> bool {
         .and_then(|test| test.rsplit_once("::"))
         .unwrap();
     let alone = rerun_apart_with(module, name, &[&[]]);
-    if alone {
+    // A case of `environment::staged` sets its variables on purpose.
+    if alone && std::env::var_os(environment::STAGE).is_none() {
         assert_eq!(library::environment(), None);
     }
     alone
@@ -1000,6 +1001,8 @@ fn bench_backends() {
     let size = fs::metadata(repo.root.join(".git/packed-refs")).unwrap();
     println!("-- 101,000 packed refs, {} bytes", size.len());
     race("current_branch", [50, 50], |_| repo.current_branch());
+    // An object read looks at the packed refs too, for replace refs.
+    race("blob_text", [50, 50], |call| repo.blob_text(&ids[call]));
     race("optional_oid, loose ref", [50, 50], |_| {
         repo.optional_oid("refs/heads/loose")
     });

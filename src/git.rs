@@ -2413,8 +2413,10 @@ mod tests {
     /// the variables cannot be set here, where other tests run in parallel.
     /// True in such a process: the caller then runs its body.
     pub(super) fn rerun_with(module: &str, name: &str, environments: &[&[(&str, &str)]]) -> bool {
-        rerun(module, name, environments, false)
+        rerun(module, name, environments, false, MARK)
     }
+
+    const MARK: &str = "WORKSPACE_MGR_TEST_RERUN";
 
     /// [`rerun_with`] in processes that inherit no `GIT_` variable and no
     /// backend choice and find no configuration of a user, so the outcome
@@ -2425,12 +2427,28 @@ mod tests {
         name: &str,
         environments: &[&[(&str, &str)]],
     ) -> bool {
-        rerun(module, name, environments, true)
+        rerun(module, name, environments, true, MARK)
     }
 
-    fn rerun(module: &str, name: &str, environments: &[&[(&str, &str)]], apart: bool) -> bool {
-        const MARK: &str = "WORKSPACE_MGR_TEST_RERUN";
-        if std::env::var_os(MARK).is_some() {
+    /// [`rerun_apart_with`] for a test that already runs in such a process
+    /// and starts further ones: those are told from it by `mark`.
+    pub(super) fn rerun_apart_marked(
+        module: &str,
+        name: &str,
+        environments: &[&[(&str, &str)]],
+        mark: &str,
+    ) -> bool {
+        rerun(module, name, environments, true, mark)
+    }
+
+    fn rerun(
+        module: &str,
+        name: &str,
+        environments: &[&[(&str, &str)]],
+        apart: bool,
+        mark: &str,
+    ) -> bool {
+        if std::env::var_os(mark).is_some() {
             return true;
         }
         let (_, module) = module.split_once("::").unwrap();
@@ -2451,7 +2469,7 @@ mod tests {
                 command.env("XDG_CONFIG_HOME", home.path().join("none"));
             }
             let output = command
-                .env(MARK, "1")
+                .env(mark, "1")
                 .envs(environment.iter().copied())
                 .output()
                 .unwrap();

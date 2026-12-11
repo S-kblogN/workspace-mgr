@@ -7,7 +7,7 @@ use super::objects::{owned, write_blob};
 use super::*;
 use crate::git::{TreeEntry, TreeRecord};
 
-const STAGE: &str = "WORKSPACE_MGR_TEST_STAGE";
+pub(super) const STAGE: &str = "WORKSPACE_MGR_TEST_STAGE";
 const CASE: &str = "WORKSPACE_MGR_TEST_CASE";
 const ENVIRONMENT: &str = "a Git environment variable is set";
 const NO_ENTRY: &str = "no .git entry in the root";
@@ -122,10 +122,10 @@ impl Stage {
 
 type Variables = fn(&Stage) -> Vec<(&'static str, String)>;
 
-/// In the test's own process: builds a stage per object format and runs the
-/// test again for each case, with the variables of the case and nothing
-/// else that `git` reads from the environment or from the user's files.
-/// In such a run: the stage and the name of the case.
+/// In the process the test runs alone in: builds a stage per object format
+/// and runs the test again for each case, with the variables of the case
+/// and nothing else that `git` reads from the environment or from the
+/// user's files. In such a run: the stage and the name of the case.
 fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
     if let Some(base) = std::env::var_os(STAGE) {
         let case = std::env::var(CASE).unwrap();
@@ -157,7 +157,7 @@ fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
             })
             .collect();
         let borrowed: Vec<&[(&str, &str)]> = borrowed.iter().map(Vec::as_slice).collect();
-        assert!(!rerun_apart_with(module_path!(), name, &borrowed));
+        assert!(!rerun_apart_marked(module_path!(), name, &borrowed, STAGE));
     }
     None
 }
@@ -309,6 +309,9 @@ fn git_for_the_environment() -> Who {
 
 #[test]
 fn variables_that_place_the_repository_are_git_s_to_read() {
+    if !alone!() {
+        return;
+    }
     let name = "variables_that_place_the_repository_are_git_s_to_read";
     let cases: [(&str, Variables); 9] = [
         ("dir", |stage| vec![("GIT_DIR", stage.path("other/.git"))]),
@@ -351,6 +354,9 @@ fn variables_that_place_the_repository_are_git_s_to_read() {
 
 #[test]
 fn variables_that_place_the_objects_are_git_s_to_read() {
+    if !alone!() {
+        return;
+    }
     let name = "variables_that_place_the_objects_are_git_s_to_read";
     let cases: [(&str, Variables); 2] = [
         ("objects", |stage| {
@@ -399,6 +405,9 @@ fn assert_replacement(stage: &Stage, answers: &Answers, replaced: bool) {
 
 #[test]
 fn configuration_from_the_environment_is_git_s_to_read() {
+    if !alone!() {
+        return;
+    }
     let name = "configuration_from_the_environment_is_git_s_to_read";
     let cases: [(&str, Variables); 8] = [
         ("count", |_| {
@@ -444,6 +453,9 @@ fn configuration_from_the_environment_is_git_s_to_read() {
 
 #[test]
 fn files_that_cut_the_history_are_git_s_to_read() {
+    if !alone!() {
+        return;
+    }
     let name = "files_that_cut_the_history_are_git_s_to_read";
     let cases: [(&str, Variables); 2] = [
         ("grafts", |stage| {
@@ -464,6 +476,9 @@ fn files_that_cut_the_history_are_git_s_to_read() {
 
 #[test]
 fn variables_that_change_no_read_keep_the_library() {
+    if !alone!() {
+        return;
+    }
     let name = "variables_that_change_no_read_keep_the_library";
     let cases: [(&str, Variables); 6] = [
         ("trace", |_| vec![("GIT_TRACE", "1".to_owned())]),
@@ -495,6 +510,9 @@ fn variables_that_change_no_read_keep_the_library() {
 /// repository or in the question.
 #[test]
 fn configuration_outside_the_repository_is_git_s_to_read() {
+    if !alone!() {
+        return;
+    }
     let name = "configuration_outside_the_repository_is_git_s_to_read";
     let cases: [(&str, Variables); 5] = [
         ("none", |_| Vec::new()),
@@ -562,6 +580,9 @@ fn configuration_outside_the_repository_is_git_s_to_read() {
 // the recorded difference between the backends.
 #[test]
 fn a_user_configuration_git_cannot_parse_stops_every_read() {
+    if !alone!() {
+        return;
+    }
     let name = "a_user_configuration_git_cannot_parse_stops_every_read";
     let cases: [(&str, Variables); 1] =
         [("broken", |stage| vec![("HOME", stage.path("home/broken"))])];
