@@ -630,6 +630,24 @@ impl GitRepo {
         revision: &str,
         paths: &[String],
     ) -> Result<BTreeMap<String, TreeEntry>> {
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        // The library knows the entries of a tree it has read, and so the
+        // paths that tree does not have.
+        self.route(
+            Helper::TreeEntries,
+            library::Purpose::Replaced,
+            |repo| repo.tree_entries(revision, paths),
+            || self.tree_entries_git(revision, paths),
+        )
+    }
+
+    fn tree_entries_git(
+        &self,
+        revision: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, TreeEntry>> {
         let requested = paths.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let literal = paths
             .iter()
@@ -744,6 +762,35 @@ impl GitRepo {
         with_trees: bool,
         with_sizes: bool,
     ) -> Result<Vec<TreeRecord>> {
+        // Prefixes that need more than one `git` call are listed call by
+        // call, and that order is the one of the `git` body.
+        let one_call = under.is_empty() || {
+            let literal = under
+                .iter()
+                .map(|path| format!(":(literal){path}"))
+                .collect::<Vec<_>>();
+            pathspec_batches(&literal).len() == 1
+        };
+        self.decide(
+            Helper::ListTree,
+            || {
+                if !one_call {
+                    return Err(library::Doubt("more prefixes than one git call takes"));
+                }
+                library::Repo::open(&self.root, library::Purpose::Replaced)?
+                    .list_tree(revision, under, with_trees, with_sizes)
+            },
+            || self.list_tree_git(revision, under, with_trees, with_sizes),
+        )
+    }
+
+    fn list_tree_git(
+        &self,
+        revision: &str,
+        under: &[String],
+        with_trees: bool,
+        with_sizes: bool,
+    ) -> Result<Vec<TreeRecord>> {
         let mut options = vec!["ls-tree".to_owned(), "-r".to_owned()];
         if with_trees {
             options.push("-t".to_owned());
@@ -789,6 +836,29 @@ impl GitRepo {
     /// its tree), following annotated tags. One answer per input, in order:
     /// the object ID and kind, or `None` when Git finds no such object.
     pub(crate) fn peel(
+        &self,
+        revisions: &[String],
+        to_tree: bool,
+    ) -> Result<Vec<Option<(String, String)>>> {
+        if revisions.is_empty() {
+            return Ok(Vec::new());
+        }
+        for revision in revisions {
+            if revision.is_empty() || revision.chars().any(char::is_whitespace) {
+                return Err(Error::message(format!("invalid Git revision {revision:?}")));
+            }
+        }
+        // The library knows what an object it has read names. That there
+        // is no such object is for `git` to say, for all revisions at once.
+        self.route(
+            Helper::Peel,
+            library::Purpose::Replaced,
+            |repo| repo.peel(revisions, to_tree),
+            || self.peel_git(revisions, to_tree),
+        )
+    }
+
+    fn peel_git(
         &self,
         revisions: &[String],
         to_tree: bool,
@@ -1008,6 +1078,39 @@ impl GitRepo {
         verify_existence: bool,
         blobs_only: bool,
     ) -> Result<BTreeMap<String, Option<String>>> {
+        let mut found = if paths.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.route(
+                Helper::FileIds,
+                library::Purpose::Replaced,
+                |repo| repo.file_ids(revision, paths, regular_only, blobs_only),
+                || self.file_ids_git(revision, paths, regular_only, blobs_only),
+            )?
+        };
+        if verify_existence {
+            let objects =
+                self.object_types(&found.values().filter_map(Clone::clone).collect::<Vec<_>>())?;
+            for oid in found.values_mut() {
+                if oid.as_ref().is_some_and(|oid| {
+                    let kind = objects.get(oid).and_then(Option::as_deref);
+                    kind.is_none() || (blobs_only && kind != Some("blob"))
+                }) {
+                    *oid = None;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The tree listing behind [`Self::file_ids`].
+    fn file_ids_git(
+        &self,
+        revision: &str,
+        paths: &[String],
+        regular_only: bool,
+        blobs_only: bool,
+    ) -> Result<BTreeMap<String, Option<String>>> {
         let mut found = paths
             .iter()
             .map(|path| (path.clone(), None))
@@ -1047,18 +1150,6 @@ impl GitRepo {
                     && let Some(value) = found.get_mut(path)
                 {
                     *value = Some((*oid).to_owned());
-                }
-            }
-        }
-        if verify_existence {
-            let objects =
-                self.object_types(&found.values().filter_map(Clone::clone).collect::<Vec<_>>())?;
-            for oid in found.values_mut() {
-                if oid.as_ref().is_some_and(|oid| {
-                    let kind = objects.get(oid).and_then(Option::as_deref);
-                    kind.is_none() || (blobs_only && kind != Some("blob"))
-                }) {
-                    *oid = None;
                 }
             }
         }

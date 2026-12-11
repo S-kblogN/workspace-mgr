@@ -15,6 +15,7 @@ use crate::error::Result;
 
 mod objects;
 mod refs;
+mod trees;
 
 pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];
 

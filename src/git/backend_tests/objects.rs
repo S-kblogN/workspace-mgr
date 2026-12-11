@@ -13,7 +13,7 @@ const NOT_A_BLOB: &str = "the object is not a blob";
 const LIBRARY_ERROR: &str = "the library reported an error";
 
 /// `expect`, or `git` for this doubt where the library would have answered.
-fn or_doubt(expect: Expect, doubt: &'static str) -> Expect {
+pub(super) fn or_doubt(expect: Expect, doubt: &'static str) -> Expect {
     match expect {
         Expect::Library => Expect::Git(doubt),
         other => other,
@@ -21,28 +21,28 @@ fn or_doubt(expect: Expect, doubt: &'static str) -> Expect {
 }
 
 /// The library, unless the environment of this process sends all to `git`.
-fn library_route() -> Expect {
+pub(super) fn library_route() -> Expect {
     match library::environment() {
         Some(doubt) => Expect::Git(doubt),
         None => Expect::Library,
     }
 }
 
-fn owned(ids: &[&str]) -> Vec<String> {
+pub(super) fn owned(ids: &[&str]) -> Vec<String> {
     ids.iter().map(|id| (*id).to_owned()).collect()
 }
 
 /// An id no object has, of the length of `like`.
-fn absent(like: &str) -> String {
+pub(super) fn absent(like: &str) -> String {
     "1234567890".repeat(7)[..like.len()].to_owned()
 }
 
 /// A well-formed id of the object format the repository does not use.
-fn other_format(like: &str) -> String {
+pub(super) fn other_format(like: &str) -> String {
     "a".repeat(if like.len() == 40 { 64 } else { 40 })
 }
 
-fn has(repo: &GitRepo, id: &str) -> bool {
+pub(super) fn has(repo: &GitRepo, id: &str) -> bool {
     repo.run_unchecked(["--no-replace-objects", "cat-file", "-e", id])
         .unwrap()
         .success()
@@ -51,7 +51,7 @@ fn has(repo: &GitRepo, id: &str) -> bool {
 /// Whether `git` works there at all: not with an extension it does not
 /// know, and in a bare repository only if the configuration of whoever runs
 /// the tests lets it.
-fn usable(repo: &GitRepo) -> bool {
+pub(super) fn usable(repo: &GitRepo) -> bool {
     repo.run_unchecked(["rev-parse", "--git-dir"])
         .unwrap()
         .success()
@@ -63,7 +63,7 @@ fn stored(repo: &GitRepo, kind: &str, id: &str) -> Vec<u8> {
         .stdout
 }
 
-fn write_blob(repo: &GitRepo, content: &[u8]) -> String {
+pub(super) fn write_blob(repo: &GitRepo, content: &[u8]) -> String {
     let write = ["hash-object", "-w", "--no-filters", "--stdin"];
     git_fed(repo, &write, content)
 }
@@ -277,7 +277,7 @@ fn an_object_that_is_not_stored_is_left_to_git() {
 
 /// Both backends on the same repository, as [`agree`] runs them, for a case
 /// where the test does not say who answers: the result and who did.
-fn same<T: PartialEq + Debug>(
+pub(super) fn same<T: PartialEq + Debug>(
     repo: &GitRepo,
     at: &str,
     query: impl Fn(&GitRepo) -> Result<T>,

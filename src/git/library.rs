@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -640,6 +641,446 @@ impl Repo {
             }
         }
         Ok(Some(branch.to_owned()))
+    }
+}
+
+const NOT_A_REVISION: &str = "not a full object id or ref name";
+const NOT_A_TREE: &str = "the revision does not name a tree";
+const UNCLEAN_PATH: &str = "a path git would rewrite";
+const ODD_TREE: &str = "a tree the library does not vouch for";
+const ODD_OBJECT: &str = "a commit or tag the library does not vouch for";
+const DEEP_TREE: &str = "a tree is too deep";
+const LARGE_BLOB: &str = "the size of a large blob";
+
+/// `git` stops much deeper (`core.maxTreeDepth`); no tree it would refuse
+/// is walked here.
+const TREE_DEPTH: usize = 256;
+
+/// To know the size of a blob the library reads all of it, where `git`
+/// reads its header. Above this size that is left to `git`.
+const SIZED_WHOLE: u64 = 1024 * 1024;
+
+type EntryKind = gix::objs::tree::EntryKind;
+
+struct Entry {
+    kind: EntryKind,
+    name: Vec<u8>,
+    id: gix::ObjectId,
+}
+
+/// The mode and the kind `git ls-tree` prints, which are the canonical
+/// ones whatever mode is stored.
+fn entry_text(kind: EntryKind) -> (&'static str, &'static str) {
+    match kind {
+        EntryKind::Tree => ("040000", "tree"),
+        EntryKind::Blob => ("100644", "blob"),
+        EntryKind::BlobExecutable => ("100755", "blob"),
+        EntryKind::Link => ("120000", "blob"),
+        EntryKind::Commit => ("160000", "commit"),
+    }
+}
+
+/// A path `git` compares as it is given. From others it removes a trailing
+/// slash and `.` components, and an empty one it reads as the whole tree.
+fn clean_path(path: &str) -> Answer<()> {
+    plain(path)?;
+    let odd = |component: &str| matches!(component, "" | "." | "..");
+    if path.len() > 4096 || path.contains('\0') || path.split('/').any(odd) {
+        return doubt(UNCLEAN_PATH);
+    }
+    Ok(())
+}
+
+/// The entries of a tree `git` writes: the modes it writes (and the mode of
+/// a group-writable file, which old versions wrote), names without a slash,
+/// each once, in the order of `git`. `git` reads other trees too, and what
+/// it lists of them depends on how it walks them.
+fn parse_tree(data: &[u8], hash: gix::hash::Kind) -> Answer<Vec<Entry>> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut names = HashSet::new();
+    let mut rest = data;
+    for entry in gix::objs::TreeRefIter::from_bytes(data, hash) {
+        let entry = entry?;
+        let mode: &[u8] = match entry.mode.value() {
+            0o040000 => b"40000",
+            0o100644 => b"100644",
+            0o100664 => b"100664",
+            0o100755 => b"100755",
+            0o120000 => b"120000",
+            0o160000 => b"160000",
+            _ => return doubt(ODD_TREE),
+        };
+        let name: &[u8] = entry.filename;
+        // What the library read has to be what is stored, byte for byte.
+        let stored = [mode, b" ", name, b"\0", entry.oid.as_bytes()].concat();
+        let Some(after) = rest.strip_prefix(stored.as_slice()) else {
+            return doubt(ODD_TREE);
+        };
+        rest = after;
+        let kind = entry.mode.kind();
+        let ordered = entries.last().is_none_or(|last| {
+            let (last_tree, tree) = (last.kind == EntryKind::Tree, kind == EntryKind::Tree);
+            gix::objs::tree::name_order(&last.name, last_tree, name, tree).is_lt()
+        });
+        if name.is_empty() || name.contains(&b'/') || !ordered || !names.insert(name) {
+            return doubt(ODD_TREE);
+        }
+        entries.push(Entry {
+            kind,
+            name: name.to_vec(),
+            id: entry.oid.to_owned(),
+        });
+    }
+    if !rest.is_empty() {
+        return doubt(ODD_TREE);
+    }
+    Ok(entries)
+}
+
+fn kind_of(name: &[u8]) -> Option<gix::objs::Kind> {
+    match name {
+        b"blob" => Some(gix::objs::Kind::Blob),
+        b"tree" => Some(gix::objs::Kind::Tree),
+        b"commit" => Some(gix::objs::Kind::Commit),
+        b"tag" => Some(gix::objs::Kind::Tag),
+        _ => None,
+    }
+}
+
+/// The tree a commit names, when the commit starts as `git` requires of
+/// one it parses: the tree, then the parents, then something more.
+fn commit_tree(data: &[u8], hex: usize) -> Option<&[u8]> {
+    let (tree, mut rest) = data.strip_prefix(b"tree ")?.split_at_checked(hex)?;
+    rest = rest.strip_prefix(b"\n")?;
+    while let Some(parent) = rest.strip_prefix(b"parent ") {
+        let (parent, after) = parent.split_at_checked(hex)?;
+        rest = after.strip_prefix(b"\n")?;
+        if !lower_hex(parent, hex) {
+            return None;
+        }
+    }
+    (lower_hex(tree, hex) && !rest.is_empty()).then_some(tree)
+}
+
+/// The object a tag names and the kind the tag says it has, when the tag
+/// starts as `git` requires of one it parses.
+fn tag_target(data: &[u8], hex: usize) -> Option<(&[u8], gix::objs::Kind)> {
+    let (target, rest) = data.strip_prefix(b"object ")?.split_at_checked(hex)?;
+    let rest = rest.strip_prefix(b"\ntype ")?;
+    let end = rest.iter().position(|byte| *byte == b'\n')?;
+    let kind = kind_of(&rest[..end])?;
+    let name = rest[end + 1..].strip_prefix(b"tag ")?;
+    (lower_hex(target, hex) && name.contains(&b'\n')).then_some((target, kind))
+}
+
+/// One call's view of the trees it looks paths up in, each read once.
+struct Lookup<'repo> {
+    repo: &'repo Repo,
+    trees: HashMap<gix::ObjectId, HashMap<Vec<u8>, (EntryKind, gix::ObjectId)>>,
+    /// Trees known to be readable with all that is below them.
+    whole: HashSet<gix::ObjectId>,
+}
+
+impl Lookup<'_> {
+    /// The entry at exactly this path; `None` when the tree has none, also
+    /// for a path below a file or below a submodule.
+    fn entry(
+        &mut self,
+        root: gix::ObjectId,
+        path: &str,
+    ) -> Answer<Option<(EntryKind, gix::ObjectId)>> {
+        clean_path(path)?;
+        let mut tree = root;
+        let mut components = path.split('/').peekable();
+        while let Some(component) = components.next() {
+            if !self.trees.contains_key(&tree) {
+                let entries = self.repo.tree(tree)?;
+                let named = entries
+                    .into_iter()
+                    .map(|entry| (entry.name, (entry.kind, entry.id)))
+                    .collect();
+                self.trees.insert(tree, named);
+            }
+            match self.trees[&tree].get(component.as_bytes()) {
+                None => return Ok(None),
+                Some(found) if components.peek().is_none() => return Ok(Some(*found)),
+                Some((EntryKind::Tree, below)) => tree = *below,
+                Some(_) => return Ok(None),
+            }
+        }
+        doubt(UNCLEAN_PATH)
+    }
+
+    /// Reads every tree below `tree`, as a recursive listing by `git` does,
+    /// which fails when one of them is missing.
+    fn read_whole(&mut self, tree: gix::ObjectId, depth: usize) -> Answer<()> {
+        if depth > TREE_DEPTH {
+            return doubt(DEEP_TREE);
+        }
+        if self.whole.contains(&tree) {
+            return Ok(());
+        }
+        for entry in self.repo.tree(tree)? {
+            if entry.kind == EntryKind::Tree {
+                self.read_whole(entry.id, depth + 1)?;
+            }
+        }
+        self.whole.insert(tree);
+        Ok(())
+    }
+}
+
+struct Listing<'a> {
+    repo: &'a Repo,
+    under: &'a [String],
+    with_trees: bool,
+    with_sizes: bool,
+    records: Vec<super::TreeRecord>,
+}
+
+impl Listing<'_> {
+    fn walk(&mut self, tree: gix::ObjectId, path: &mut Vec<u8>, depth: usize) -> Answer<()> {
+        if depth > TREE_DEPTH {
+            return doubt(DEEP_TREE);
+        }
+        for entry in self.repo.tree(tree)? {
+            let start = path.len();
+            path.extend_from_slice(&entry.name);
+            let below = |longer: &[u8], shorter: &[u8]| {
+                longer.len() > shorter.len()
+                    && longer.starts_with(shorter)
+                    && longer[shorter.len()] == b'/'
+            };
+            let prefixes = || self.under.iter().map(String::as_bytes);
+            let selected = self.under.is_empty()
+                || prefixes().any(|prefix| path == prefix || below(path, prefix));
+            let is_tree = entry.kind == EntryKind::Tree;
+            // A tree on the way to a prefix is entered, and listed as one.
+            let entered = is_tree && (selected || prefixes().any(|prefix| below(prefix, path)));
+            if entered && self.with_trees || selected && !is_tree {
+                let (mode, kind) = entry_text(entry.kind);
+                let size = match kind {
+                    "blob" if self.with_sizes => Some(self.repo.blob_size(entry.id)?),
+                    _ => None,
+                };
+                self.records.push(super::TreeRecord {
+                    path: path.clone(),
+                    mode: mode.to_owned(),
+                    kind: kind.to_owned(),
+                    oid: entry.id.to_hex().to_string(),
+                    size,
+                });
+            }
+            if entered {
+                path.push(b'/');
+                self.walk(entry.id, path, depth + 1)?;
+            }
+            path.truncate(start);
+        }
+        Ok(())
+    }
+}
+
+impl Repo {
+    /// The kind and the body of an object the library vouches for.
+    fn read(&self, id: gix::ObjectId) -> Answer<(gix::objs::Kind, Vec<u8>)> {
+        match self.inner.try_find_object(id)? {
+            Some(object) => {
+                self.vouch_content(&id, object.kind, &object.data)?;
+                Ok((object.kind, object.detach().data))
+            }
+            None => doubt(MISSING),
+        }
+    }
+
+    /// The object a revision names when it is a full id, `HEAD` or a full
+    /// ref name. The other ways to name a revision are for `git` to read.
+    fn commitish(&self, revision: &str) -> Answer<gix::ObjectId> {
+        plain(revision)?;
+        if matches!(revision.len(), 40 | 64) && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return self.id(revision);
+        }
+        if revision != "HEAD" && !revision.starts_with("refs/") {
+            return doubt(NOT_A_REVISION);
+        }
+        self.id(&self.ref_id(revision)?)
+    }
+
+    /// Follows tags to the object they finally name, and with `to_tree` a
+    /// commit to its tree: the id, the kind and the body of that object, or
+    /// `None` for a blob when a tree was asked for. `git` parses every tag
+    /// and commit on the way, and requires of a tag that its target has the
+    /// kind the tag states.
+    fn peeled(
+        &self,
+        mut id: gix::ObjectId,
+        to_tree: bool,
+    ) -> Answer<Option<(gix::ObjectId, gix::objs::Kind, Vec<u8>)>> {
+        use gix::objs::Kind;
+        let hash = self.inner.object_hash();
+        let mut stated = None;
+        loop {
+            let (kind, data) = self.read(id)?;
+            if stated.is_some_and(|stated| stated != kind) {
+                return doubt(ODD_OBJECT);
+            }
+            let next = match kind {
+                Kind::Tag => {
+                    let Some((target, kind)) = tag_target(&data, self.hex_length()) else {
+                        return doubt(ODD_OBJECT);
+                    };
+                    let theirs = gix::objs::TagRefIter::from_bytes(&data, hash).target_id()?;
+                    (target, kind, theirs)
+                }
+                Kind::Commit => {
+                    let Some(tree) = commit_tree(&data, self.hex_length()) else {
+                        return doubt(ODD_OBJECT);
+                    };
+                    if !to_tree {
+                        return Ok(Some((id, kind, data)));
+                    }
+                    let theirs = gix::objs::CommitRefIter::from_bytes(&data, hash).tree_id()?;
+                    (tree, Kind::Tree, theirs)
+                }
+                Kind::Blob if to_tree => return Ok(None),
+                Kind::Blob | Kind::Tree => return Ok(Some((id, kind, data))),
+            };
+            let (own, kind, theirs) = next;
+            if theirs.to_hex().to_string().as_bytes() != own {
+                return doubt(ODD_OBJECT);
+            }
+            stated = Some(kind);
+            id = theirs;
+        }
+    }
+
+    fn tree(&self, id: gix::ObjectId) -> Answer<Vec<Entry>> {
+        let (kind, data) = self.read(id)?;
+        if kind != gix::objs::Kind::Tree {
+            return doubt(ODD_TREE);
+        }
+        parse_tree(&data, self.inner.object_hash())
+    }
+
+    fn root_tree(&self, revision: &str) -> Answer<gix::ObjectId> {
+        match self.peeled(self.commitish(revision)?, true)? {
+            Some((tree, _, _)) => Ok(tree),
+            None => doubt(NOT_A_TREE),
+        }
+    }
+
+    fn lookup(&self) -> Lookup<'_> {
+        Lookup {
+            repo: self,
+            trees: HashMap::new(),
+            whole: HashSet::new(),
+        }
+    }
+
+    /// The size `git ls-tree -l` prints for an entry it calls a blob: that
+    /// of the object, whatever its kind.
+    fn blob_size(&self, id: gix::ObjectId) -> Answer<u64> {
+        let Some(header) = self.inner.try_find_header(id)? else {
+            return doubt(MISSING);
+        };
+        if header.size() > SIZED_WHOLE {
+            return doubt(LARGE_BLOB);
+        }
+        Ok(self.read(id)?.1.len() as u64)
+    }
+
+    /// The entries at exactly the given paths; a path the tree does not
+    /// have is left out.
+    pub(super) fn tree_entries(
+        &self,
+        revision: &str,
+        paths: &[String],
+    ) -> Answer<BTreeMap<String, super::TreeEntry>> {
+        let root = self.root_tree(revision)?;
+        let mut lookup = self.lookup();
+        let mut found = BTreeMap::new();
+        for path in paths {
+            if let Some((kind, id)) = lookup.entry(root, path)? {
+                let (mode, kind) = entry_text(kind);
+                let entry = super::TreeEntry {
+                    mode: mode.to_owned(),
+                    kind: kind.to_owned(),
+                    oid: id.to_hex().to_string(),
+                };
+                found.insert(path.clone(), entry);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The id at each path, or `None` where the tree has no entry there or
+    /// one the filters leave out. As in the recursive listing of `git`,
+    /// every tree below a requested directory is read.
+    pub(super) fn file_ids(
+        &self,
+        revision: &str,
+        paths: &[String],
+        regular_only: bool,
+        blobs_only: bool,
+    ) -> Answer<BTreeMap<String, Option<String>>> {
+        let root = self.root_tree(revision)?;
+        let mut lookup = self.lookup();
+        let mut found = BTreeMap::new();
+        for path in paths {
+            let entry = lookup.entry(root, path)?;
+            if let Some((EntryKind::Tree, tree)) = entry {
+                lookup.read_whole(tree, 0)?;
+            }
+            let id = entry.and_then(|(kind, id)| {
+                let (mode, kind) = entry_text(kind);
+                let kept = (!blobs_only || kind == "blob")
+                    && (!regular_only || matches!(mode, "100644" | "100755"));
+                kept.then(|| id.to_hex().to_string())
+            });
+            found.insert(path.clone(), id);
+        }
+        Ok(found)
+    }
+
+    /// Every entry of the tree, or those at and below the prefixes, in the
+    /// order of the stored trees.
+    pub(super) fn list_tree(
+        &self,
+        revision: &str,
+        under: &[String],
+        with_trees: bool,
+        with_sizes: bool,
+    ) -> Answer<Vec<super::TreeRecord>> {
+        for prefix in under {
+            clean_path(prefix)?;
+        }
+        let root = self.root_tree(revision)?;
+        let mut listing = Listing {
+            repo: self,
+            under,
+            with_trees,
+            with_sizes,
+            records: Vec::new(),
+        };
+        listing.walk(root, &mut Vec::new(), 0)?;
+        Ok(listing.records)
+    }
+
+    /// What each revision finally names, as an id and a kind; with
+    /// `to_tree`, `None` for one that ends in a blob.
+    pub(super) fn peel(
+        &self,
+        revisions: &[String],
+        to_tree: bool,
+    ) -> Answer<Vec<Option<(String, String)>>> {
+        let mut peeled = Vec::new();
+        for revision in revisions {
+            let end = self.peeled(self.commitish(revision)?, to_tree)?;
+            peeled.push(
+                end.map(|(id, kind, _)| (id.to_hex().to_string(), kind_name(kind).to_owned())),
+            );
+        }
+        Ok(peeled)
     }
 }
 
