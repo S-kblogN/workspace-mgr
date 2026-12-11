@@ -141,6 +141,7 @@ const MOVED: &[Helper] = &[
     Helper::Directories,
     Helper::Discover,
     Helper::ConfigRead,
+    Helper::ObjectId,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
