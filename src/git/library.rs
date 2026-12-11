@@ -1363,17 +1363,19 @@ impl Repo {
             name: edited,
             deref: through_head,
         };
-        // As long as `git` waits by default.
-        let wait = |milliseconds| {
-            gix::lock::acquire::Fail::AfterDurationWithBackoff(std::time::Duration::from_millis(
-                milliseconds,
-            ))
-        };
+        #[cfg(test)]
+        super::before_ref_locks(&self.root);
+        // The library takes the lock of the packed refs first, then the
+        // one of `HEAD`, then the one of the ref; `git` takes them the
+        // other way round. Waiting for one while holding another, the two
+        // could keep each other out until both give up. So a lock that is
+        // not free at once is left to `git`, which waits in its order.
+        let at_once = gix::lock::acquire::Fail::Immediately;
         let Ok(transaction) = self
             .inner
             .refs
             .transaction()
-            .prepare([edit], wait(100), wait(1000))
+            .prepare([edit], at_once, at_once)
         else {
             return doubt(UNLOCKED);
         };
@@ -1407,6 +1409,9 @@ impl Repo {
                 return Err(reason);
             }
         };
+
+        #[cfg(test)]
+        super::before_ref_commit(&self.root);
 
         // From here on `git` is not asked: the library has begun to write.
         let signature = gix::actor::SignatureRef {

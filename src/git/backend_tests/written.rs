@@ -122,7 +122,7 @@ fn mode(entry: &fs::Metadata) -> String {
 }
 
 /// A reflog with the seconds of each line replaced by `T`, and the seconds.
-fn masked(log: &[u8]) -> (String, Vec<u64>) {
+pub(super) fn masked(log: &[u8]) -> (String, Vec<u64>) {
     let log = String::from_utf8_lossy(log);
     let mut seconds = Vec::new();
     let mut text = String::new();
@@ -169,7 +169,11 @@ impl Walk<'_> {
                 self.whole(&format!("{relative}/{child}"));
             }
         } else if entry.is_file() {
-            let content = fs::read(&path).unwrap();
+            let Ok(content) = fs::read(&path) else {
+                let unreadable = format!("{} unreadable", mode(&entry));
+                self.state.insert(name, unreadable);
+                return;
+            };
             let logged = relative.starts_with("logs/") || relative.contains("/logs/");
             let content = if logged {
                 let (content, seconds) = masked(&content);
@@ -292,7 +296,7 @@ pub(super) fn snapshot(repo: &GitRepo) -> Snapshot {
 }
 
 /// `text` with the root of `repo` replaced, in the forms `git` prints it.
-fn rootless(text: &str, repo: &GitRepo) -> String {
+pub(super) fn rootless(text: &str, repo: &GitRepo) -> String {
     let mut text = untraced(text);
     let real = repo.root.canonicalize().ok();
     for root in real.iter().chain([&repo.root]) {

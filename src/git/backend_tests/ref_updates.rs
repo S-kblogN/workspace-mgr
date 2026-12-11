@@ -39,13 +39,13 @@ const DATED: &str = "the committer date is set";
 const ZONE: &str = "a time zone the library does not vouch for";
 const INCLUDES: &str = "configuration includes";
 
-const MAIN: &str = "refs/heads/main";
-const SIDE: &str = "refs/heads/side";
-const UNRELATED: &str = "refs/heads/unrelated";
+pub(super) const MAIN: &str = "refs/heads/main";
+pub(super) const SIDE: &str = "refs/heads/side";
+pub(super) const UNRELATED: &str = "refs/heads/unrelated";
 
 /// The library, on a machine whose time zone it can tell; where it cannot,
 /// `git` writes every reflog line.
-fn by_library() -> Expect {
+pub(super) fn by_library() -> Expect {
     let odd = std::env::var_os("TZ").is_some_and(|zone| zone.is_empty() || zone.to_str().is_none());
     if !odd && jiff::tz::TimeZone::try_system().is_ok() {
         Expect::Library
@@ -55,15 +55,15 @@ fn by_library() -> Expect {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Update<'a> {
-    name: &'a str,
-    new: &'a str,
-    expected: Expected<'a>,
-    message: Option<&'a str>,
+pub(super) struct Update<'a> {
+    pub(super) name: &'a str,
+    pub(super) new: &'a str,
+    pub(super) expected: Expected<'a>,
+    pub(super) message: Option<&'a str>,
 }
 
 impl<'a> Update<'a> {
-    fn of(name: &'a str, new: &'a str, expected: Expected<'a>) -> Self {
+    pub(super) fn of(name: &'a str, new: &'a str, expected: Expected<'a>) -> Self {
         Self {
             name,
             new,
@@ -72,37 +72,37 @@ impl<'a> Update<'a> {
         }
     }
 
-    fn said(self, message: Option<&'a str>) -> Self {
+    pub(super) fn said(self, message: Option<&'a str>) -> Self {
         Self { message, ..self }
     }
 
-    fn run(&self, repo: &GitRepo) -> Result<()> {
+    pub(super) fn run(&self, repo: &GitRepo) -> Result<()> {
         repo.update_ref(self.name, self.new, self.expected, self.message)
     }
 }
 
 /// The id the ref of exactly this name resolves to.
-fn tip(repo: &GitRepo, name: &str) -> Option<String> {
+pub(super) fn tip(repo: &GitRepo, name: &str) -> Option<String> {
     let found = repo
         .run_unchecked(["rev-parse", "--verify", "-q", name])
         .unwrap();
     found.success().then(|| found.stdout.trim().to_owned())
 }
 
-fn log_file(repo: &GitRepo, name: &str) -> PathBuf {
+pub(super) fn log_file(repo: &GitRepo, name: &str) -> PathBuf {
     let path = git(repo, ["rev-parse", "--git-path", &format!("logs/{name}")]);
     repo.root.join(path)
 }
 
 /// The lines of the reflog of `name` in the work tree of `repo`.
-fn log(repo: &GitRepo, name: &str) -> Vec<String> {
+pub(super) fn log(repo: &GitRepo, name: &str) -> Vec<String> {
     let content = fs::read(log_file(repo, name)).unwrap_or_default();
     let content = String::from_utf8(content).unwrap();
     content.split_inclusive('\n').map(str::to_owned).collect()
 }
 
 /// The update is made by the library and leaves what `git` leaves.
-fn done(twin: &Twin, update: Update<'_>) {
+pub(super) fn done(twin: &Twin, update: Update<'_>) {
     let made = agree_written(twin, by_library(), |repo| update.run(repo));
     assert_eq!(made, Ok(()), "{update:?}");
     assert_eq!(
@@ -113,20 +113,24 @@ fn done(twin: &Twin, update: Update<'_>) {
 }
 
 /// The update is left to `git` for `doubt`, with whatever `git` makes of it.
-fn left(twin: &Twin, doubt: &'static str, update: Update<'_>) -> std::result::Result<(), String> {
+pub(super) fn left(
+    twin: &Twin,
+    doubt: &'static str,
+    update: Update<'_>,
+) -> std::result::Result<(), String> {
     agree_written(twin, Expect::Git(doubt), |repo| update.run(repo))
 }
 
 /// The files of a repository. `git` leaves the directories it made for a
 /// lock it then did not take.
-fn files(repo: &GitRepo) -> Snapshot {
+pub(super) fn files(repo: &GitRepo) -> Snapshot {
     let mut found = snapshot(repo);
     found.state.retain(|name, _| !name.ends_with('/'));
     found
 }
 
 /// `git` refuses the update, and no file has changed in either repository.
-fn refused(twin: &Twin, doubt: &'static str, update: Update<'_>) -> String {
+pub(super) fn refused(twin: &Twin, doubt: &'static str, update: Update<'_>) -> String {
     let before = files(&twin.library);
     let refusal = left(twin, doubt, update);
     let what = format!("changed by {update:?}");
@@ -965,7 +969,7 @@ fn a_ref_found_changed_under_the_locks_is_left_as_it_is() {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) {
+pub(super) fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -1064,14 +1068,14 @@ fn a_reflog_that_cannot_be_written_fails_the_update() {
     }
 }
 
-fn scratch(stage: &Stage) -> (tempfile::TempDir, Twin) {
+pub(super) fn scratch(stage: &Stage) -> (tempfile::TempDir, Twin) {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
     let twin = Twin::copy(&stage.base.join("loose"), &base.join("twin"), Form::Loose);
     (directory, twin)
 }
 
-fn home(stage: &Stage, name: &str, content: &str) -> Vec<(&'static str, String)> {
+pub(super) fn home(stage: &Stage, name: &str, content: &str) -> Vec<(&'static str, String)> {
     let home = stage.base.join("home").join(name);
     fs::create_dir_all(&home).unwrap();
     fs::write(home.join(".gitconfig"), content).unwrap();

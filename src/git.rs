@@ -332,6 +332,33 @@ fn after_ref_locks(root: &Path) {
     }
 }
 
+#[cfg(test)]
+type RefUpdateHook = std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run once with the root when the library has looked at everything
+    /// and is about to take the locks of a ref update.
+    static BEFORE_REF_LOCKS: RefUpdateHook = const { std::cell::RefCell::new(None) };
+    /// Run once with the root while the library holds the locks of a ref
+    /// update and has found nothing against writing it.
+    static BEFORE_REF_COMMIT: RefUpdateHook = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_ref_locks(root: &Path) {
+    if let Some(meddle) = BEFORE_REF_LOCKS.take() {
+        meddle(root);
+    }
+}
+
+#[cfg(test)]
+fn before_ref_commit(root: &Path) {
+    if let Some(pause) = BEFORE_REF_COMMIT.take() {
+        pause(root);
+    }
+}
+
 /// Runs `body` with `choice` in place of the environment's, on this thread.
 #[cfg(test)]
 fn with_backend<T>(choice: Choice, body: impl FnOnce() -> T) -> T {

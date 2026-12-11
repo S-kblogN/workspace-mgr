@@ -20,6 +20,7 @@ mod fallbacks;
 mod objects;
 mod objects_written;
 mod paths;
+mod ref_contention;
 mod ref_updates;
 mod refs;
 mod trees;
