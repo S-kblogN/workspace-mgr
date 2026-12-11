@@ -116,6 +116,7 @@ enum Helper {
     ConfigRead,
     ObjectId,
     ObjectWrite,
+    RefUpdate,
     #[cfg(test)]
     Probe,
 }
@@ -275,6 +276,17 @@ pub(crate) enum ConfigForm {
     Path,
 }
 
+/// What a ref has to hold for an update to take place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expected<'a> {
+    /// Whatever it holds, or nothing.
+    Any,
+    /// The ref does not exist.
+    Absent,
+    /// This object id.
+    Value(&'a str),
+}
+
 /// Who answered a query; for `git`, the library's reason to stand back.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +314,21 @@ thread_local! {
 fn after_object_write(file: &Path) {
     if let Some(spoil) = AFTER_OBJECT_WRITE.take() {
         spoil(file);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once with the root while the library holds the locks of a ref
+    /// update, before it looks at the ref again.
+    static AFTER_REF_LOCKS: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_ref_locks(root: &Path) {
+    if let Some(meddle) = AFTER_REF_LOCKS.take() {
+        meddle(root);
     }
 }
 
@@ -887,6 +914,53 @@ impl GitRepo {
     fn write_blob_git(&self, bytes: &[u8]) -> Result<String> {
         let output = self.run_bytes(["hash-object", "-w", "--stdin"], Some(bytes))?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Sets the ref `name` to the object `new` when it holds what is
+    /// `expected`, with `message` in its reflog.
+    pub(crate) fn update_ref(
+        &self,
+        name: &str,
+        new: &str,
+        expected: Expected<'_>,
+        message: Option<&str>,
+    ) -> Result<()> {
+        self.route_write(
+            Helper::RefUpdate,
+            library::Purpose::Replaced,
+            |repo, facts| repo.update_ref(name, new, expected, message, facts),
+            // The class and the exit code `git` gives a ref it could not
+            // write, so callers tell it as before.
+            |text| Error::Command {
+                command: "git".to_owned(),
+                code: 128,
+                detail: format!("fatal: update_ref failed for ref '{name}': {text}"),
+            },
+            || self.update_ref_git(name, new, expected, message),
+        )
+    }
+
+    fn update_ref_git(
+        &self,
+        name: &str,
+        new: &str,
+        expected: Expected<'_>,
+        message: Option<&str>,
+    ) -> Result<()> {
+        let mut args = vec!["update-ref"];
+        if let Some(message) = message {
+            args.extend(["-m", message]);
+        }
+        args.extend([name, new]);
+        // Forty digits in every object format: where ids are longer `git`
+        // refuses the value, as it always did for these callers.
+        let absent = "0".repeat(40);
+        match expected {
+            Expected::Any => {}
+            Expected::Absent => args.push(&absent),
+            Expected::Value(old) => args.push(old),
+        }
+        self.run(args).map(drop)
     }
 
     fn config_read_git(&self, form: ConfigForm, key: &str) -> Result<CommandOutput> {

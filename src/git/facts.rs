@@ -30,7 +30,6 @@ fn doubt<T>(reason: &'static str) -> Answer<T> {
 }
 
 struct Entry {
-    #[cfg_attr(not(test), allow(dead_code))]
     local: bool,
     /// The file the entry stands in, below the root when `git` printed it
     /// relative.
@@ -225,7 +224,6 @@ impl Facts {
 }
 
 /// What the writes of the library depend on.
-#[cfg_attr(not(test), allow(dead_code))]
 impl Facts {
     /// Every value of `key` in the order `git` read them. The key is spelt
     /// as the listing spells it.

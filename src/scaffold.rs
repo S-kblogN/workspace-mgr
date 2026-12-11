@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::config::{CONFIG_NAME, Config, S3Config};
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{Expected, GitRepo};
 use crate::instructions::BOOTSTRAP;
 use crate::lock::RepositoryLock;
 use crate::manifest::{
@@ -975,14 +975,12 @@ pub fn create_task(options: &TaskCreateOptions) -> Result<TaskCreateReport> {
         None
     };
     if !options.dry_run {
-        repo.run([
-            "update-ref",
-            "-m",
-            &format!("workspace-mgr task create {task_id}"),
+        repo.update_ref(
             &format!("refs/heads/{branch}"),
             &base_oid,
-            &"0".repeat(40),
-        ])?;
+            Expected::Absent,
+            Some(&format!("workspace-mgr task create {task_id}")),
+        )?;
         let created = match options.kind {
             TaskKind::Deliverable => {
                 write_task_files(&task_dir, TASK_MANIFEST_NAME, &readme, &manifest)

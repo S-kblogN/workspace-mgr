@@ -20,6 +20,7 @@ mod fallbacks;
 mod objects;
 mod objects_written;
 mod paths;
+mod ref_updates;
 mod refs;
 mod trees;
 mod written;
@@ -990,6 +991,36 @@ fn bench_backends() {
     race("write_blob, written again", [100, 300], |call| {
         repo.write_blob(format!("{{\"claim\":{call}}}").as_bytes())
     });
+    // Each backend moves the branch to and fro: `main`, which `HEAD`
+    // names, and one apart from it.
+    for name in ["refs/heads/main", "refs/heads/apart"] {
+        git(&repo, ["update-ref", name, &head]);
+        for (choice, calls) in [(Choice::Subprocess, 100), (Choice::Library, 300)] {
+            let started = std::time::Instant::now();
+            let ((), taken) = routes(|| {
+                for call in 0..calls {
+                    let (new, old) = match call % 2 {
+                        0 => (&first, &head),
+                        _ => (&head, &first),
+                    };
+                    let expected = super::Expected::Value(old);
+                    with_backend(choice, || {
+                        repo.update_ref(name, new, expected, Some("bench"))
+                    })
+                    .unwrap();
+                }
+            });
+            let each = started.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
+            let answered = taken
+                .iter()
+                .filter(|(_, route)| *route == Route::Library)
+                .count();
+            println!(
+                "update_ref of {name} by {choice:?}: {each:.1} us x{calls} \
+                 ({answered} by the library)"
+            );
+        }
+    }
     for state in ["loose", "packed"] {
         if state == "packed" {
             git(&repo, ["gc", "-q", "--prune=now"]);

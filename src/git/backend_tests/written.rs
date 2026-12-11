@@ -265,6 +265,28 @@ fn observe(repo: &GitRepo) -> (Snapshot, Stamps) {
     (Snapshot { state }, stamps)
 }
 
+impl Snapshot {
+    /// The entries that are not the same in `other`, for a failure to show.
+    pub(super) fn differences(&self, other: &Self) -> String {
+        let mut lines = String::new();
+        let names: std::collections::BTreeSet<&String> =
+            self.state.keys().chain(other.state.keys()).collect();
+        for name in names {
+            let (here, there) = (self.state.get(name), other.state.get(name));
+            if here != there {
+                lines.push_str(&format!("\n{name}\n   here: {here:?}\n  there: {there:?}"));
+            }
+        }
+        lines
+    }
+}
+
+/// Fails with the entries in which the two differ.
+#[track_caller]
+pub(super) fn assert_same(here: &Snapshot, there: &Snapshot, what: &str) {
+    assert!(here == there, "{what}:{}", here.differences(there));
+}
+
 pub(super) fn snapshot(repo: &GitRepo) -> Snapshot {
     observe(repo).0
 }
@@ -279,23 +301,72 @@ fn rootless(text: &str, repo: &GitRepo) -> String {
     text
 }
 
+/// What one write gave in both twins, once the repositories were found
+/// equal before it and after it.
+pub(super) struct Written<T> {
+    pub(super) result: std::result::Result<T, String>,
+    /// Who answered in the twin where the library is asked first.
+    pub(super) routes: Vec<Route>,
+    /// The seconds of each reflog line that appeared, with its file.
+    stamps: Vec<(String, u64)>,
+    /// The seconds at which the write began and ended.
+    ran: (u64, u64),
+    at: String,
+}
+
+impl<T> Written<T> {
+    /// The route is judged as in [`agree`].
+    pub(super) fn routed(self, expect: Expect) -> Self {
+        let (at, taken) = (&self.at, &self.routes);
+        let expected = match expect {
+            Expect::Library => Some(Route::Library),
+            Expect::Git(doubt) => Some(Route::Subprocess(doubt)),
+            Expect::Unrouted => None,
+        };
+        match expected {
+            Some(route) => assert!(
+                !taken.is_empty() && taken.iter().all(|taken| *taken == route),
+                "expected {route:?} at {at}, took {taken:?}"
+            ),
+            None => assert!(taken.is_empty(), "expected no query at {at}: {taken:?}"),
+        }
+        self
+    }
+
+    /// Every reflog line that appeared carries a time at which the write
+    /// ran.
+    pub(super) fn timed(self) -> Self {
+        let (started, ended) = self.ran;
+        for (log, stamp) in &self.stamps {
+            assert!(
+                (started..=ended).contains(stamp),
+                "{log} at {}: {stamp} is not within {started}..={ended}",
+                self.at
+            );
+        }
+        self
+    }
+}
+
 /// Runs `write` with `git` on one twin and with the library asked first on
 /// the other. The results have to be equal, and so the repositories
-/// afterwards; the route is judged as in [`agree`]. Every reflog line that
-/// appeared carries a time at which the write ran.
-pub(super) fn agree_written<T: PartialEq + Debug>(
+/// afterwards, but for the seconds in their reflogs.
+pub(super) fn compare_written<T: PartialEq + Debug>(
     twin: &Twin,
-    expect: Expect,
     write: impl Fn(&GitRepo) -> Result<T>,
-) -> std::result::Result<T, String> {
-    let at = twin.library.root.display();
+) -> Written<T> {
+    let at = twin.library.root.display().to_string();
     let seconds = |moment: SystemTime| {
         let since = moment.duration_since(SystemTime::UNIX_EPOCH).unwrap();
         since.as_secs()
     };
     let (git_before, git_stamps) = observe(&twin.git);
     let (library_before, library_stamps) = observe(&twin.library);
-    assert_eq!(library_before, git_before, "the twins differ at {at}");
+    assert_same(
+        &library_before,
+        &git_before,
+        &format!("the library's twin differs from git's at {at}"),
+    );
     let started = seconds(SystemTime::now());
     let by_git = with_backend(Choice::Subprocess, || write(&twin.git))
         .map_err(|error| rootless(&error.to_string(), &twin.git));
@@ -303,35 +374,34 @@ pub(super) fn agree_written<T: PartialEq + Debug>(
     let by_library = by_library.map_err(|error| rootless(&error.to_string(), &twin.library));
     let ended = seconds(SystemTime::now());
     assert_eq!(by_library, by_git, "the backends disagree at {at}");
-    let taken: Vec<Route> = taken.into_iter().map(|(_, route)| route).collect();
-    let expected = match expect {
-        Expect::Library => Some(Route::Library),
-        Expect::Git(doubt) => Some(Route::Subprocess(doubt)),
-        Expect::Unrouted => None,
-    };
-    match expected {
-        Some(route) => assert!(
-            !taken.is_empty() && taken.iter().all(|taken| *taken == route),
-            "expected {route:?} at {at}, took {taken:?}"
-        ),
-        None => assert!(taken.is_empty(), "expected no query at {at}: {taken:?}"),
-    }
     let (git_after, git_now) = observe(&twin.git);
     let (library_after, library_now) = observe(&twin.library);
-    assert_eq!(
-        library_after, git_after,
-        "the repositories differ after the write at {at}"
+    assert_same(
+        &library_after,
+        &git_after,
+        &format!("after the write the library's twin differs from git's at {at}"),
     );
+    let mut stamps = Vec::new();
     for (before, now) in [(git_stamps, git_now), (library_stamps, library_now)] {
-        for (log, stamps) in now {
+        for (log, found) in now {
             let known = before.get(&log).map_or(0, Vec::len);
-            for stamp in stamps.iter().skip(known) {
-                assert!(
-                    (started..=ended).contains(stamp),
-                    "{log} at {at}: {stamp} is not within {started}..={ended}"
-                );
-            }
+            stamps.extend(found.iter().skip(known).map(|stamp| (log.clone(), *stamp)));
         }
     }
-    by_library
+    Written {
+        result: by_library,
+        routes: taken.into_iter().map(|(_, route)| route).collect(),
+        stamps,
+        ran: (started, ended),
+        at,
+    }
+}
+
+/// [`compare_written`] with the route judged and the reflog times checked.
+pub(super) fn agree_written<T: PartialEq + Debug>(
+    twin: &Twin,
+    expect: Expect,
+    write: impl Fn(&GitRepo) -> Result<T>,
+) -> std::result::Result<T, String> {
+    compare_written(twin, write).routed(expect).timed().result
 }
