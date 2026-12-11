@@ -876,7 +876,7 @@ fn a_refresh_moves_the_branch_and_rolls_it_back_alike() {
     // Four by the refreshes, three by the task that made the commit.
     assert_eq!(compared.counts(&["update-ref"]), [7, 0, 7]);
     assert_eq!(compared.counts(&STORED), [3, 0, 0]);
-    assert_eq!(compared.counts(&["remote", "get-url"]), [2, 0, 2]);
+    assert_eq!(compared.counts(&["remote", "get-url"]), [2, 0, 0]);
 }
 
 const SOURCE: &str = "20260712-120000-completed";
