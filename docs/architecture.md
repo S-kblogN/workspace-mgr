@@ -263,7 +263,7 @@ The library answers:
   and the current branch;
 - the kind of an object, blob content, and an object as stored (ignoring
   replace refs);
-- tree entries at given paths, recursive tree listings with blob sizes, the
+- tree entries at given paths, recursive tree listings without sizes, the
   content of a file at a revision, and the object or tree a revision finally
   names;
 - whether one commit is an ancestor of another, and their merge base;
@@ -271,9 +271,13 @@ The library answers:
   directory is the top level of one.
 
 The library opens the repository for one query and drops it afterwards, as a
-`git` process would. Nothing is cached between queries, so a ref, object or
-pack that a `git` process wrote in between is seen, and a handle is never
-shared between threads.
+`git` process would. Nothing read from the repository is kept between
+queries, so a ref, object or pack that a `git` process wrote in between is
+seen, and a handle is never shared between threads. Within one query the
+`packed-refs` file is read once for all the refs whose loose file was looked
+for before that reading, and again for any ref looked for later: `git
+pack-refs` writes the packed file before it removes a loose one, so in this
+order a ref that exists is found.
 
 `git` answers whenever the library has a doubt:
 
@@ -288,12 +292,16 @@ shared between threads.
   object must be one whole stream that hashes to its ID, and every pack must
   match its index. Ref files, `packed-refs`, trees, commits and tags must be
   in the form Git writes. Anything else is a doubt.
-- A repository with a multi-pack index, an object above 512 MiB, a sized
-  listing that meets a blob above 1 MiB, a tree deeper than 256 levels, an
-  ancestry walk that reads more than 512 commits and a pair of commits with
-  several best common ancestors are left to `git`.
+- A repository with a multi-pack index, an object above 512 MiB, a tree
+  deeper than 256 levels, an ancestry walk that reads more than 512 commits
+  and a pair of commits with several best common ancestors are left to `git`.
+- A tree listing with sizes and the kind of an object above 1 MiB are left to
+  `git`, which reads the header of an object where the library would read and
+  hash all of it.
 
-These cases use `git` for every query:
+These cases use `git` for every query that reads the repository. Name
+validation opens no repository and is answered in the process whatever the
+environment and the repository are:
 
 - A `GIT_` environment variable that is not on a short list of variables
   known to change no read (`GIT_TRACE*`, author and committer identity,
@@ -305,11 +313,21 @@ These cases use `git` for every query:
   thought of send the query to `git`.
 - A bare repository, and a root that is a subdirectory of a checkout or lies
   inside a Git directory.
+- A root whose path is not UTF-8: `git` is given the root as text.
 - `extensions.refStorage = reftable`, a `reftable` directory, a repository
-  format version above 1 and any extension other than `objectFormat`, `noop`,
-  `preciousObjects` and `worktreeConfig`.
-- Replace refs, except for the read that ignores them by definition.
-- An `info/grafts` file. A shallow repository for ancestry.
+  format version above 1 and any extension other than `objectFormat`, `noop`
+  and `preciousObjects`. `extensions.worktreeConfig` is among them: its second
+  config file can call a checkout bare or move its work tree.
+- Replace refs, except for the read that ignores them by definition. They
+  are looked for in Git's order, loose files before `packed-refs`, and the
+  library's own replacement list is not used.
+- An `info/grafts` file. A shallow repository for ancestry, and for every
+  query a `shallow` file that is not a list of full object IDs, one a line.
+- An alternate object store that has alternates of its own. Git follows such
+  a chain through a few stores only; one level is read alike.
+- `core.maxTreeDepth` in the repository's own config file, and
+  `core.hooksPath` there without a value.
+- A configuration Git refuses to start with; see below.
 - A promisor remote (a partial clone), because Git would fetch a missing
   object.
 - An `include` or `includeIf` section in the repository's own config file.
@@ -324,18 +342,48 @@ between could be missing from a listing that protects S3 data), the worktree
 listing, on-disk object sizes, everything that touches the index or the work
 tree, every write, and every network operation.
 
-The library reads the repository's config file only. It never starts `git`
-and never reads the user's, the system's or the installation's Git config.
-The keys there that could change a read (`core.useReplaceRefs`,
-`core.precomposeUnicode`, `safe.directory`, `safe.bareRepository`) are covered
-by the rules above. One difference is known: a global or system Git config
-file that Git cannot parse stops every `git` command, while the reads
-answered in the process still answer. A command that also runs `git`, which
-nearly every command does, fails there as before.
+The library reads the repository's config file only, and never the user's,
+the system's or the installation's Git config. The keys there that could
+change a read (`core.useReplaceRefs`, `core.precomposeUnicode`,
+`safe.directory`, `safe.bareRepository`) are covered by the rules above.
+
+Git reads its whole configuration before every command and refuses to run
+with a value it cannot read (`core.filemode = maybe`, a `user.name` without a
+value, a file it cannot parse), in whichever file the value is. The library
+reads few of those keys. So before an answer of the library leaves, `git` is
+asked whether it starts in that repository: `git rev-parse --verify -q
+<empty tree>^{tree}`, which reads the configuration and no object of the
+repository. If it fails, the query goes to `git` and the user sees Git's
+error. A success is remembered for the process and asked again when one of
+these files has changed (size, times, inode): the repository's `config` and
+`config.worktree`, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` (or
+`~/.config/git/config`) and `/etc/gitconfig`. A command therefore starts one
+extra `git` process per repository; the library itself starts none.
+
+Differences that are known and left:
+
+- Name validation does not ask. With a user or system config file Git cannot
+  parse, `git check-ref-format` fails and the in-process check still answers.
+  A command that also reads the repository or runs `git`, which nearly every
+  command does, fails there as before.
+- `core.maxTreeDepth` set only in the user's or the system's config is not
+  seen: the library lists a tree up to 256 levels deep that such a Git would
+  refuse.
+- A value Git refuses only inside one command, not at its start, is seen only
+  if it is among those probed for this release. `core.hooksPath` without a
+  value is the one found, and it is handled when it is in the repository's
+  own file, not when it is in the user's.
+- A config file that changes during one command in a place not listed above
+  (an included file, a system file elsewhere) is not asked about again.
+
+`WORKSPACE_MGR_GIT_BACKEND=git` gives Git's answer in each of these cases.
 
 Comparison tests in `src/git/backend_tests.rs` run every query through both
 bodies on the same temporary repositories, in SHA-1 and SHA-256 and in every
 repository shape above, and require equal results and the expected route.
+Each test runs in a process of its own without `GIT_` variables and with an
+empty home directory, so a variable set by `git bisect run` or a hook and the
+settings of whoever runs the tests decide nothing.
 
 ## Update observation boundary
 

@@ -20,9 +20,10 @@ run independent computation or network requests concurrently.
   their smudge filters.
 - Git's version is asked once per process, with one `git version` before the
   first Git command; a command that runs no Git, such as a help page, does not
-  ask. A local read that the library answers starts no Git process; the
-  process counts of writes, index and work-tree operations and network
-  operations are unchanged.
+  ask. A local read that the library answers starts no Git process, except
+  that Git is asked once per repository and process whether it starts with
+  the configuration it finds (one `rev-parse`); the process counts of writes,
+  index and work-tree operations and network operations are unchanged.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.
@@ -238,24 +239,44 @@ a release build, on a repository with 1,000 small blobs in 20 directories and
 
 | Query, time per call | `git`, loose | Library, loose | `git`, packed | Library, packed |
 | --- | --- | --- | --- | --- |
-| Blob content by ID | 6.4 ms | 0.20 ms | 6.4 ms | 0.27 ms |
-| 1,000 blobs in one batch | 52 ms | 35 ms | 10 ms | 2.1 ms |
-| ID of an existing ref | 5.9 ms | 0.20 ms | 5.9 ms | 0.24 ms |
-| ID of an absent ref (left to `git`) | 6.8 ms | 6.1 ms | 6.0 ms | 6.9 ms |
-| Tree entry at a path | 6.5 ms | 0.33 ms | 7.6 ms | 0.30 ms |
-| File content at a revision | 13.6 ms | 0.54 ms | 14.3 ms | 0.64 ms |
-| Recursive listing of 1,000 files with sizes | 26 ms | 55 ms | 8.6 ms | 2.3 ms |
-| Common Git directory | 5.8 ms | 0.13 ms | 6.6 ms | 0.16 ms |
-| Ancestry over 20 commits | 7.0 ms | 1.0 ms | 7.3 ms | 0.35 ms |
+| Blob content by ID | 8.4 ms | 0.27 ms | 6.5 ms | 0.37 ms |
+| 1,000 blobs in one batch | 61 ms | 44 ms | 9.8 ms | 2.2 ms |
+| ID of an existing ref | 6.2 ms | 0.18 ms | 5.9 ms | 0.28 ms |
+| ID of an absent ref (left to `git`) | 5.9 ms | 6.2 ms | 6.2 ms | 6.3 ms |
+| Tree entry at a path | 6.7 ms | 0.36 ms | 6.9 ms | 0.38 ms |
+| File content at a revision | 13.4 ms | 0.56 ms | 13.5 ms | 0.75 ms |
+| Recursive listing of 1,000 files, no sizes | 8.1 ms | 1.4 ms | 7.8 ms | 0.71 ms |
+| Common Git directory | 5.8 ms | 0.14 ms | 5.8 ms | 0.17 ms |
+| Ancestry over 20 commits | 7.6 ms | 0.97 ms | 6.5 ms | 0.55 ms |
 
 A single read costs the library a fraction of a millisecond where a `git`
-process costs about 6 ms. The one slower case is a sized listing over loose
-objects: the library reads and hashes every blob to state its size, where
-`git` reads the object header. In the refresh regression below, the command
-starts 34 Git processes instead of 87 (no `rev-parse`, `ls-tree`, `cat-file`,
-`check-ref-format`, `merge-base` or `symbolic-ref`) and takes 0.47 s instead
-of 0.87 s. The release binary grew from 10.1 MB to 11.7 MB, and a clean
-release build from 29 s to 39 s.
+process costs about 6 ms. These times leave out the one `git rev-parse` per
+repository and process that asks Git whether it starts (about 6 ms).
+
+Two reads stay on `git` because Git reads an object header where the library
+would read and hash the whole object: a tree listing with sizes, and the kind
+of an object above 1 MiB. Measured before that decision, a sized listing of
+300 packed blobs of 900 KiB took the library 142 ms against 8 ms for `git`,
+and the kind of one 400 MiB loose blob 0.3 to 3 s and several times the
+blob's size in memory against 0.1 s.
+
+The cost of a ref read grows with the `packed-refs` file, which is read and
+checked whole once per query. With 101,000 packed refs (6 MB) the library is
+as fast as a `git` process and no faster:
+
+| Query, time per call | `git` | Library |
+| --- | --- | --- |
+| Current branch | 6.0 ms | 6.8 ms |
+| ID of a loose ref | 6.1 ms | 6.2 ms |
+| ID of a packed ref | 5.9 ms | 6.1 ms |
+| Ancestry between a loose and a packed ref | 6.6 ms | 6.4 ms |
+| What 10 packed tags name | 6.8 ms | 6.6 ms |
+
+In the refresh regression below, the command starts 35 Git processes instead
+of 87 (the one `rev-parse` that asks whether Git starts, and no `ls-tree`,
+`cat-file`, `check-ref-format`, `merge-base` or `symbolic-ref`) and takes
+0.47 s instead of 0.87 s. The release binary grew from 10.1 MB to 11.7 MB,
+and a clean release build from 29 s to 39 s.
 
 Refresh regressions cover 1,205 paths, including long names, tabs, newlines,
 glob characters, executable files, symlinks and Git filters. The Git trace
