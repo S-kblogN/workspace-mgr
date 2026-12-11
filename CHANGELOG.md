@@ -5,6 +5,51 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+Local read-only Git queries are now answered inside the process by the `gix`
+library where it is sure of the answer. The `git` executable still answers
+everything else, is still required, and remains the reference: every query
+keeps its `git` body, and tests run both on the same repositories and require
+equal results.
+
+### Changed
+
+- Ref lookups, the current branch, ancestry and merge base, tree entries and
+  listings, file content at a revision, object kinds, blob content, name
+  validation and the Git directories of a checkout are read by `gix` 0.91.0,
+  pinned to that exact version and built without its network features and
+  without C code. The repository is opened anew for every query, so nothing
+  is cached and a ref or object written by a `git` process in between is
+  seen. Ref listings, the worktree listing, on-disk object sizes, the index
+  and work tree, every write and every network operation still run `git`.
+- `git` answers whenever the library is not sure: a ref or object that does
+  not exist, any error, a ref file, `packed-refs` file, tree, commit, tag,
+  loose object or pack that is not in the form Git writes, and revisions
+  other than a full object ID, `HEAD` or a full ref name. It answers every
+  query when a `GIT_` variable is set that could change a read (`GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`,
+  `GIT_CEILING_DIRECTORIES`, `GIT_CONFIG_*` and any the program does not
+  know), and for a bare repository, reftable or an unknown repository
+  extension, replace refs, `info/grafts`, a promisor remote, an `include` in
+  the repository config, and a repository the user does not own. Errors and
+  "does not exist" answers therefore read as before.
+- `WORKSPACE_MGR_GIT_BACKEND=git` makes every local read run the `git`
+  executable as in 0.8.15. Use it when a command reads something other than
+  what `git` prints, and report the difference. `auto` (the default) lets the
+  library answer; any other value is an error.
+- One difference is known: a global or system Git config file that Git cannot
+  parse stops every `git` command, while the reads answered in the process
+  still answer. Commands that also run `git` fail there as before.
+- A single read takes about 0.2 to 0.6 ms instead of the 6 to 14 ms of one or
+  two `git` processes (Apple M4, Git 2.54.0). `refresh` over 1,200 changed
+  paths starts 34 Git processes instead of 87 and takes 0.47 s instead of
+  0.87 s. The release binary grows from 10.1 MB to 11.7 MB. A recursive
+  listing with sizes over 1,000 loose blobs is slower (55 ms against 26 ms),
+  because the library hashes each blob before it states a size; packed, it
+  takes 2.3 ms against 8.6 ms.
+- The license allow list of `deny.toml` gained `Zlib`, the only license
+  `zlib-rs` and `foldhash` are offered under; both come with `gix`.
+
 ## [0.8.15] - 2026-12-08
 
 This release prepares the replacement of the `git` executable by a Git

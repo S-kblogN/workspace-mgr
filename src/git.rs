@@ -496,7 +496,8 @@ impl GitRepo {
 
     /// Answers `helper` from the library when the backend choice allows it
     /// and the library is sure, and from `git` otherwise. A doubt is not an
-    /// answer: every error, and every "absent", is the one `git` gives.
+    /// answer: every error, and every absent ref or object, is the one `git`
+    /// gives.
     fn decide<T>(
         &self,
         helper: Helper,

@@ -6,7 +6,10 @@ run independent computation or network requests concurrently.
 
 ## Shared work
 
-- Git trees and immutable blobs are read with `ls-tree -z` and `cat-file --batch`.
+- Git trees and immutable blobs are read inside the process by the Git
+  library, and with `ls-tree -z` and `cat-file --batch` where the library
+  leaves the read to `git` (see
+  [Git access](architecture.md#queries-answered-in-the-process)).
   Blob IDs, modes, framing, missing objects, and requested paths are checked.
   Index removal and staging use NUL-delimited batches, including unusual paths.
 - Refresh compares overlay paths with bounded literal tree and filtered hash
@@ -17,7 +20,9 @@ run independent computation or network requests concurrently.
   their smudge filters.
 - Git's version is asked once per process, with one `git version` before the
   first Git command; a command that runs no Git, such as a help page, does not
-  ask. Every other Git process count is as before.
+  ask. A local read that the library answers starts no Git process; the
+  process counts of writes, index and work-tree operations and network
+  operations are unchanged.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.
@@ -224,6 +229,33 @@ An earlier run against release 0.8.4 during concurrent integration tests measure
 affects these timings.
 Updated full-workspace timings require a stable target workspace and are not
 inferred from these benchmarks.
+
+Local reads through the Git library were measured against the same reads
+through the `git` executable on an Apple M4 with macOS 27.2 and Git 2.54.0, in
+a release build, on a repository with 1,000 small blobs in 20 directories and
+1,000 refs (`bench_backends` in `src/git/backend_tests.rs`; run it with
+`cargo test --release --all-features bench_backends -- --ignored --nocapture`):
+
+| Query, time per call | `git`, loose | Library, loose | `git`, packed | Library, packed |
+| --- | --- | --- | --- | --- |
+| Blob content by ID | 6.4 ms | 0.20 ms | 6.4 ms | 0.27 ms |
+| 1,000 blobs in one batch | 52 ms | 35 ms | 10 ms | 2.1 ms |
+| ID of an existing ref | 5.9 ms | 0.20 ms | 5.9 ms | 0.24 ms |
+| ID of an absent ref (left to `git`) | 6.8 ms | 6.1 ms | 6.0 ms | 6.9 ms |
+| Tree entry at a path | 6.5 ms | 0.33 ms | 7.6 ms | 0.30 ms |
+| File content at a revision | 13.6 ms | 0.54 ms | 14.3 ms | 0.64 ms |
+| Recursive listing of 1,000 files with sizes | 26 ms | 55 ms | 8.6 ms | 2.3 ms |
+| Common Git directory | 5.8 ms | 0.13 ms | 6.6 ms | 0.16 ms |
+| Ancestry over 20 commits | 7.0 ms | 1.0 ms | 7.3 ms | 0.35 ms |
+
+A single read costs the library a fraction of a millisecond where a `git`
+process costs about 6 ms. The one slower case is a sized listing over loose
+objects: the library reads and hashes every blob to state its size, where
+`git` reads the object header. In the refresh regression below, the command
+starts 34 Git processes instead of 87 (no `rev-parse`, `ls-tree`, `cat-file`,
+`check-ref-format`, `merge-base` or `symbolic-ref`) and takes 0.47 s instead
+of 0.87 s. The release binary grew from 10.1 MB to 11.7 MB, and a clean
+release build from 29 s to 39 s.
 
 Refresh regressions cover 1,205 paths, including long names, tabs, newlines,
 glob characters, executable files, symlinks and Git filters. The Git trace

@@ -212,7 +212,10 @@ release, a repository declares the oldest compatible release in
 
 ## Git access
 
-Every Git operation runs the `git` executable; no Git library is linked.
+Git is reached in two ways: local read-only queries are answered inside the
+process by the `gix` library when it is sure of the answer, and everything
+else runs the `git` executable. The rules for the first are under
+[Queries answered in the process](#queries-answered-in-the-process).
 
 - Git 2.36.0 or newer is required. The version is asked once per process,
   before the first Git command, and an older Git is refused with one error.
@@ -244,6 +247,95 @@ Every Git operation runs the `git` executable; no Git library is linked.
   including the absent and error cases.
 - Writes, index and work-tree operations, and network operations (`fetch`,
   `push`, `ls-remote`) call Git with their argument lists as before.
+
+### Queries answered in the process
+
+The `gix` library (pinned to one exact version, built without its network
+features and without C code) is named only in `src/git/library.rs`. Each query
+there has the `git` body next to it in `src/git.rs`, and a library body
+returns either the value `git` would print or a doubt; on a doubt the `git`
+body runs, so every error a user sees is still Git's.
+
+The library answers:
+
+- whether a branch or remote name is valid;
+- the ID a full ref name or `HEAD` resolves to, the target of a symbolic ref,
+  and the current branch;
+- the kind of an object, blob content, and an object as stored (ignoring
+  replace refs);
+- tree entries at given paths, recursive tree listings with blob sizes, the
+  content of a file at a revision, and the object or tree a revision finally
+  names;
+- whether one commit is an ancestor of another, and their merge base;
+- the Git directory and common directory of a checkout, and whether a
+  directory is the top level of one.
+
+The library opens the repository for one query and drops it afterwards, as a
+`git` process would. Nothing is cached between queries, so a ref, object or
+pack that a `git` process wrote in between is seen, and a handle is never
+shared between threads.
+
+`git` answers whenever the library has a doubt:
+
+- A ref that does not exist, an object that is not stored and a revision that
+  does not resolve are always `git`'s to report, with its error. The library
+  says "no" only for what it has read in full: a path that a tree it read
+  does not have, a ref that is not symbolic, a detached `HEAD`, a commit that
+  is not an ancestor after a walk of verified commits.
+- A revision is taken only as a full object ID, `HEAD` or a full `refs/...`
+  name. Abbreviations and the rest of Git's revision syntax stay with `git`.
+- An object answer is given only after Git's own checks were made: a loose
+  object must be one whole stream that hashes to its ID, and every pack must
+  match its index. Ref files, `packed-refs`, trees, commits and tags must be
+  in the form Git writes. Anything else is a doubt.
+- A repository with a multi-pack index, an object above 512 MiB, a sized
+  listing that meets a blob above 1 MiB, a tree deeper than 256 levels, an
+  ancestry walk that reads more than 512 commits and a pair of commits with
+  several best common ancestors are left to `git`.
+
+These cases use `git` for every query:
+
+- A `GIT_` environment variable that is not on a short list of variables
+  known to change no read (`GIT_TRACE*`, author and committer identity,
+  `GIT_SSH*`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT` and the like). The library
+  reads no environment variable, so `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`,
+  `GIT_CEILING_DIRECTORIES`, every `GIT_CONFIG_*` and any `GIT_` name nobody
+  thought of send the query to `git`.
+- A bare repository, and a root that is a subdirectory of a checkout or lies
+  inside a Git directory.
+- `extensions.refStorage = reftable`, a `reftable` directory, a repository
+  format version above 1 and any extension other than `objectFormat`, `noop`,
+  `preciousObjects` and `worktreeConfig`.
+- Replace refs, except for the read that ignores them by definition.
+- An `info/grafts` file. A shallow repository for ancestry.
+- A promisor remote (a partial clone), because Git would fetch a missing
+  object.
+- An `include` or `includeIf` section in the repository's own config file.
+- A repository or `.git` file that the current user does not own, and a
+  `core.worktree` that points elsewhere.
+- `WORKSPACE_MGR_GIT_BACKEND=git`, the user's way out when a read differs
+  from what `git` prints; see [Platform support](platform-support.md).
+
+These stay on `git` by design: ref listings (`refs_under`: the library takes
+its `packed-refs` snapshot before it walks the loose refs, so a ref packed in
+between could be missing from a listing that protects S3 data), the worktree
+listing, on-disk object sizes, everything that touches the index or the work
+tree, every write, and every network operation.
+
+The library reads the repository's config file only. It never starts `git`
+and never reads the user's, the system's or the installation's Git config.
+The keys there that could change a read (`core.useReplaceRefs`,
+`core.precomposeUnicode`, `safe.directory`, `safe.bareRepository`) are covered
+by the rules above. One difference is known: a global or system Git config
+file that Git cannot parse stops every `git` command, while the reads
+answered in the process still answer. A command that also runs `git`, which
+nearly every command does, fails there as before.
+
+Comparison tests in `src/git/backend_tests.rs` run every query through both
+bodies on the same temporary repositories, in SHA-1 and SHA-256 and in every
+repository shape above, and require equal results and the expected route.
 
 ## Update observation boundary
 
