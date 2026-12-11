@@ -260,13 +260,15 @@ of an object above 1 MiB. Measured before that decision, a sized listing of
 and the kind of one 400 MiB loose blob 0.3 to 3 s and several times the
 blob's size in memory against 0.1 s.
 
-The cost of a ref read grows with the `packed-refs` file, which is read and
-checked whole once per query. With 101,000 packed refs (6 MB) the library is
-as fast as a `git` process and no faster:
+The cost of a read grows with the `packed-refs` file, which is read and
+checked whole once per query, by an object read too, which looks there for
+replace refs. With 101,000 packed refs (6 MB) the library is as fast as a
+`git` process and no faster:
 
 | Query, time per call | `git` | Library |
 | --- | --- | --- |
 | Current branch | 6.0 ms | 6.8 ms |
+| Blob content by ID | 6.2 ms | 6.8 ms |
 | ID of a loose ref | 6.1 ms | 6.2 ms |
 | ID of a packed ref | 5.9 ms | 6.1 ms |
 | Ancestry between a loose and a packed ref | 6.6 ms | 6.4 ms |

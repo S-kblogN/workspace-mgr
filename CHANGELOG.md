@@ -60,7 +60,7 @@ equal results.
 - A single read takes about 0.2 to 0.8 ms instead of the 6 to 14 ms of one or
   two `git` processes (Apple M4, Git 2.54.0). `refresh` over 1,200 changed
   paths starts 35 Git processes instead of 87 and takes 0.47 s instead of
-  0.87 s. With 100,000 packed refs a ref read costs the same 6 ms either way.
+  0.87 s. With 100,000 packed refs a read costs the same 6 ms either way.
   The release binary grows from 10.1 MB to 11.7 MB.
 - The license allow list of `deny.toml` gained `Zlib`, the only license
   `zlib-rs` and `foldhash` are offered under; both come with `gix`.
