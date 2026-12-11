@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 /// `library` asks the library first for every query it has a body for,
 /// `auto` is what a user gets.
 const BACKENDS: [&str; 3] = ["git", "library", "auto"];
+/// The `git` process that stores an object given on its input.
+const STORED: [&str; 3] = ["hash-object", "-w", "--stdin"];
 /// For the longer scenarios.
 const TWO: [&str; 2] = ["git", "library"];
 /// The date of every commit the fixtures make, far from the time of a run.
@@ -873,10 +875,7 @@ fn a_refresh_moves_the_branch_and_rolls_it_back_alike() {
     assert_eq!(head[1..], branch[1..]);
     // Four by the refreshes, three by the task that made the commit.
     assert_eq!(compared.counts(&["update-ref"]), [7, 0, 7]);
-    assert_eq!(
-        compared.counts(&["hash-object", "-w", "--stdin"]),
-        [3, 0, 3]
-    );
+    assert_eq!(compared.counts(&STORED), [3, 0, 0]);
     assert_eq!(compared.counts(&["remote", "get-url"]), [2, 0, 2]);
 }
 
@@ -1009,7 +1008,7 @@ fn a_cancelled_archive_puts_the_branch_back_alike() {
         "{branch:?}"
     );
     assert_eq!(compared.counts(&["update-ref"]), [5, 0]);
-    assert_eq!(compared.counts(&["hash-object", "-w", "--stdin"]), [6, 0]);
+    assert_eq!(compared.counts(&STORED), [6, 0]);
 }
 
 /// The task directory cannot be made, after the branch was: the branch is
