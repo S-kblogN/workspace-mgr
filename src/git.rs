@@ -103,7 +103,12 @@ enum Helper {
 
 /// The queries the library answers by default. The others have a library
 /// body that only the tests run.
-const MOVED: &[Helper] = &[Helper::NameValidation];
+const MOVED: &[Helper] = &[
+    Helper::NameValidation,
+    Helper::MergeBase,
+    Helper::Directories,
+    Helper::Discover,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -213,6 +218,16 @@ impl GitRepo {
             path: path.to_path_buf(),
             source,
         })?;
+        // The library knows a top level when it opens one. Where Git
+        // would search upwards or refuse, Git does.
+        Self::at(&candidate).decide(
+            Helper::Discover,
+            || library::is_top_level(&candidate).map(|()| Self::at(&candidate)),
+            || Self::discover_git(&candidate),
+        )
+    }
+
+    fn discover_git(candidate: &Path) -> Result<Self> {
         let output = run_unchecked(
             "git",
             [
@@ -221,7 +236,7 @@ impl GitRepo {
                 "rev-parse",
                 "--show-toplevel",
             ],
-            &candidate,
+            candidate,
         )?;
         if output.success() {
             return Ok(Self::at(output.stdout.trim()));
@@ -1385,6 +1400,10 @@ impl GitRepo {
     }
 
     pub fn common_dir(&self) -> Result<PathBuf> {
+        self.directories(|(_, common_dir)| common_dir, || self.common_dir_git())
+    }
+
+    fn common_dir_git(&self) -> Result<PathBuf> {
         let raw = self.run(["rev-parse", "--git-common-dir"])?.stdout;
         let path = PathBuf::from(raw.trim());
         if path.is_absolute() {
@@ -1395,6 +1414,10 @@ impl GitRepo {
     }
 
     pub fn git_dir(&self) -> Result<PathBuf> {
+        self.directories(|(git_dir, _)| git_dir, || self.git_dir_git())
+    }
+
+    fn git_dir_git(&self) -> Result<PathBuf> {
         let raw = self.run(["rev-parse", "--git-dir"])?.stdout;
         let path = PathBuf::from(raw.trim());
         if path.is_absolute() {
@@ -1402,6 +1425,20 @@ impl GitRepo {
         } else {
             Ok(self.root.join(path))
         }
+    }
+
+    fn directories(
+        &self,
+        choose: impl FnOnce((PathBuf, PathBuf)) -> PathBuf,
+        subprocess: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<PathBuf> {
+        self.route(
+            Helper::Directories,
+            // No object is read, so replace refs do not matter.
+            library::Purpose::Unreplaced,
+            |repo| repo.directories().map(choose),
+            subprocess,
+        )
     }
 
     pub fn branch_worktrees(&self, branch: &str) -> Result<Vec<PathBuf>> {
@@ -1573,6 +1610,15 @@ impl GitRepo {
     /// Whether commit `ancestor` is reachable from commit `descendant`; a
     /// commit is its own ancestor.
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        self.route(
+            Helper::IsAncestor,
+            library::Purpose::Replaced,
+            |repo| repo.is_ancestor(ancestor, descendant),
+            || self.is_ancestor_git(ancestor, descendant),
+        )
+    }
+
+    fn is_ancestor_git(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         let output = self.run_unchecked(["merge-base", "--is-ancestor", ancestor, descendant])?;
         match output.code {
             0 => Ok(true),
@@ -1587,6 +1633,15 @@ impl GitRepo {
     /// A best common ancestor of two commits; `None` when their histories
     /// are unrelated.
     pub fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
+        self.route(
+            Helper::MergeBase,
+            library::Purpose::Replaced,
+            |repo| repo.merge_base(one, two),
+            || self.merge_base_git(one, two),
+        )
+    }
+
+    fn merge_base_git(&self, one: &str, two: &str) -> Result<Option<String>> {
         let output = self.run_unchecked(["merge-base", one, two])?;
         match output.code {
             0 => Ok(Some(output.stdout.trim().to_owned())),

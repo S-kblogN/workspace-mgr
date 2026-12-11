@@ -1084,6 +1084,294 @@ impl Repo {
     }
 }
 
+const NOT_A_COMMIT: &str = "the revision does not name a commit";
+const SHALLOW: &str = "a shallow repository";
+const LONG_HISTORY: &str = "the history is long";
+const SEVERAL_BASES: &str = "more than one best common ancestor";
+
+/// The most commits one question about ancestry reads. Each is read whole
+/// and hashed; past this many `git`, which may have a commit-graph file, is
+/// the quicker one.
+const HISTORY: usize = 512;
+
+/// The parents and the committer time of a commit whose head is the one
+/// `git` writes: the tree, the parents, the author, then a committer line
+/// that ends in a time and a zone. `git` and the library read other heads
+/// differently, and the time decides in which order a history is walked.
+fn commit_links(data: &[u8], hex: usize) -> Option<(Vec<&[u8]>, i64)> {
+    commit_tree(data, hex)?;
+    let mut rest = &data[b"tree \n".len() + hex..];
+    let mut parents = Vec::new();
+    while let Some(parent) = rest.strip_prefix(b"parent ") {
+        parents.push(&parent[..hex]);
+        rest = &parent[hex + 1..];
+    }
+    fn line<'a>(rest: &mut &'a [u8], start: &[u8]) -> Option<&'a [u8]> {
+        let after = rest.strip_prefix(start)?;
+        let end = after.iter().position(|byte| *byte == b'\n')?;
+        *rest = &after[end + 1..];
+        Some(&after[..end])
+    }
+    line(&mut rest, b"author ")?;
+    let committer = line(&mut rest, b"committer ")?;
+    let stamp = &committer[committer.iter().rposition(|byte| *byte == b'>')? + 1..];
+    let [b' ', seconds @ .., b' ', b'+' | b'-', _, _, _, _] = stamp else {
+        return None;
+    };
+    let zone = &stamp[stamp.len() - 4..];
+    if seconds.is_empty()
+        || seconds.len() > 18
+        || !seconds.iter().chain(zone).all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let seconds = std::str::from_utf8(seconds).ok()?.parse().ok()?;
+    Some((parents, seconds))
+}
+
+/// The commits of a history as the walk of the library gets them: each one
+/// vouched for, and read alike by this file and by the library. The walk
+/// goes on without some commits it cannot get, so the first doubt is kept
+/// and decides after the walk.
+struct History<'repo> {
+    repo: &'repo Repo,
+    read: Cell<usize>,
+    spoiled: Cell<Option<&'static str>>,
+}
+
+impl History<'_> {
+    fn commit(&self, id: &gix::oid) -> Answer<Vec<u8>> {
+        use gix::objs::commit::ref_iter::Token;
+
+        if self.read.get() == HISTORY {
+            return doubt(LONG_HISTORY);
+        }
+        self.read.set(self.read.get() + 1);
+        let (kind, data) = self.repo.read(id.to_owned())?;
+        if kind != gix::objs::Kind::Commit {
+            return doubt(NOT_A_COMMIT);
+        }
+        let Some((parents, seconds)) = commit_links(&data, self.repo.hex_length()) else {
+            return doubt(ODD_OBJECT);
+        };
+        let mut theirs = Vec::new();
+        let mut their_seconds = None;
+        for token in gix::objs::CommitRefIter::from_bytes(&data, id.kind()) {
+            match token? {
+                Token::Parent { id } => theirs.push(id.to_hex().to_string()),
+                Token::Committer { signature } => {
+                    their_seconds = Some(signature.seconds());
+                    break;
+                }
+                Token::Tree { .. } | Token::Author { .. } => {}
+                _ => return doubt(ODD_OBJECT),
+            }
+        }
+        if their_seconds != Some(seconds)
+            || !theirs
+                .iter()
+                .map(String::as_bytes)
+                .eq(parents.iter().copied())
+        {
+            return doubt(ODD_OBJECT);
+        }
+        Ok(data)
+    }
+}
+
+impl gix::objs::Find for History<'_> {
+    fn try_find<'a>(
+        &self,
+        id: &gix::oid,
+        buffer: &'a mut Vec<u8>,
+    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
+        match self.commit(id) {
+            Ok(data) => {
+                *buffer = data;
+                Ok(Some(gix::objs::Data {
+                    kind: gix::objs::Kind::Commit,
+                    object_hash: id.kind(),
+                    data: buffer,
+                }))
+            }
+            Err(Doubt(reason)) => {
+                if self.spoiled.get().is_none() {
+                    self.spoiled.set(Some(reason));
+                }
+                Err(gix::Error::from_error(std::io::Error::other(reason)))
+            }
+        }
+    }
+}
+
+impl Repo {
+    /// The commit a revision names, through any tags.
+    fn commit(&self, revision: &str) -> Answer<gix::ObjectId> {
+        match self.peeled(self.commitish(revision)?, false)? {
+            Some((id, gix::objs::Kind::Commit, _)) => Ok(id),
+            _ => doubt(NOT_A_COMMIT),
+        }
+    }
+
+    /// `git` ends a shallow history at the commits its `shallow` file names,
+    /// whether or not their parents are stored.
+    fn whole_history(&self) -> Answer<()> {
+        match self.inner.common_dir().join("shallow").try_exists() {
+            Ok(false) => Ok(()),
+            _ => doubt(SHALLOW),
+        }
+    }
+
+    /// Runs `walk` over the history as the stored commits give it. The
+    /// commit-graph file is not read: whatever it holds, the commits decide.
+    fn walk<T>(
+        &self,
+        walk: impl FnOnce(
+            &mut gix::revwalk::Graph<
+                '_,
+                '_,
+                gix::revwalk::graph::Commit<gix::revision::plumbing::merge_base::Flags>,
+            >,
+        ) -> gix::Result<T>,
+    ) -> Answer<T> {
+        let history = History {
+            repo: self,
+            read: Cell::new(0),
+            spoiled: Cell::new(None),
+        };
+        let outcome = walk(&mut gix::revwalk::Graph::new(&history, None));
+        match history.spoiled.get() {
+            Some(reason) => doubt(reason),
+            None => Ok(outcome?),
+        }
+    }
+
+    /// Whether `ancestor` is reachable from `descendant`; a commit is its
+    /// own ancestor.
+    pub(super) fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Answer<bool> {
+        self.whole_history()?;
+        let ancestor = self.commit(ancestor)?;
+        let descendant = self.commit(descendant)?;
+        self.walk(|graph| {
+            gix::revision::plumbing::merge_base::is_ancestor(ancestor, descendant, graph)
+        })
+    }
+
+    /// The one best common ancestor of two commits, or `None` when they
+    /// share no history. Which of several `git` prints depends on its walk.
+    pub(super) fn merge_base(&self, one: &str, two: &str) -> Answer<Option<String>> {
+        use gix::revision::plumbing::merge_base;
+
+        self.whole_history()?;
+        let one = self.commit(one)?;
+        let two = self.commit(two)?;
+        let best = self.walk(|graph| {
+            let Some(bases) = merge_base(one, &[two], graph)? else {
+                return Ok(Vec::new());
+            };
+            // The library leaves some common ancestors in its list that
+            // another one descends from; each is tried against the others.
+            let mut best = Vec::new();
+            for base in &bases {
+                let mut below = false;
+                for other in bases.iter().filter(|other| *other != base) {
+                    below = below || merge_base::is_ancestor(*base, *other, graph)?;
+                }
+                if !below {
+                    best.push(*base);
+                }
+            }
+            Ok(best)
+        })?;
+        match best[..] {
+            [] => Ok(None),
+            [base] => Ok(Some(base.to_hex().to_string())),
+            _ => doubt(SEVERAL_BASES),
+        }
+    }
+}
+
+const ODD_PATH: &str = "a path git would print differently";
+const ODD_GIT_FILE: &str = "a .git file the library does not vouch for";
+
+/// Whether the caller keeps this text when `git` prints it: `git` on macOS
+/// composes the characters of a path, and the caller cuts white space off
+/// the ends of the output.
+fn as_printed(text: &str) -> bool {
+    text.trim() == text && plain(text).is_ok()
+}
+
+/// Whether `git` prints this path as it is and the caller keeps it: nothing
+/// in it is a symbolic link or spelled otherwise than stored.
+fn printed_as_is(path: &Path) -> bool {
+    path.to_str().is_some_and(as_printed)
+        && path.is_absolute()
+        // Compared as text: equal paths can still be spelled differently.
+        && path
+            .canonicalize()
+            .is_ok_and(|real| real.as_os_str() == path.as_os_str())
+}
+
+/// Whether `git`, started in the canonical directory `candidate`, names it
+/// as the top level of a checkout.
+pub(super) fn is_top_level(candidate: &Path) -> Answer<()> {
+    if !candidate.to_str().is_some_and(as_printed) {
+        return doubt(ODD_PATH);
+    }
+    // No object is read, so replace refs do not matter.
+    Repo::open(candidate, Purpose::Unreplaced).map(drop)
+}
+
+impl Repo {
+    /// The Git directory of this checkout and the one of its repository,
+    /// as `git rev-parse --git-dir` and `--git-common-dir` give them from
+    /// the root: `.git` below the root as it was given when that is a
+    /// directory, real paths when it is a file. The directory a `.git` file
+    /// names is an answer only when the file spells its real path.
+    pub(super) fn directories(&self) -> Answer<(PathBuf, PathBuf)> {
+        // The root goes to `git` as text.
+        if self.root.to_str().is_none() {
+            return doubt(ODD_PATH);
+        }
+        let entry = self.root.join(".git");
+        let kind = entry.metadata()?;
+        if kind.is_dir() {
+            return match entry.join("commondir").symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok((entry.clone(), entry))
+                }
+                _ => doubt("a .git directory of a linked checkout"),
+            };
+        }
+        let content = std::fs::read_to_string(&entry)?;
+        let Some(named) = content
+            .strip_prefix("gitdir: ")
+            .and_then(|rest| rest.strip_suffix('\n'))
+        else {
+            return doubt(ODD_GIT_FILE);
+        };
+        let git_dir = PathBuf::from(named);
+        if !printed_as_is(&git_dir) {
+            return doubt(ODD_GIT_FILE);
+        }
+        let common_dir = match std::fs::read(git_dir.join("commondir")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+            Ok(content) if content == b"../..\n" => match git_dir.ancestors().nth(2) {
+                Some(common_dir) => common_dir.to_path_buf(),
+                None => return doubt(ODD_GIT_FILE),
+            },
+            _ => return doubt("a commondir file the library does not vouch for"),
+        };
+        if self.inner.git_dir().canonicalize()? != git_dir
+            || self.inner.common_dir().canonicalize()? != common_dir
+            || !printed_as_is(&common_dir)
+        {
+            return doubt(ODD_PATH);
+        }
+        Ok((git_dir, common_dir))
+    }
+}
+
 /// The checks `git` makes before it uses a pack: the pack and its index
 /// name the same number of objects, and the index was written for this
 /// pack. A multi-pack index is left to `git` altogether.
@@ -1395,6 +1683,56 @@ mod tests {
         let long = format!("{} refs/heads/a\n", "a".repeat(64));
         let found = scan_packed(long.as_bytes(), b"refs/heads/a", 64).map_err(|doubt| doubt.0);
         assert_eq!(found, Ok(Some("a".repeat(64))));
+    }
+
+    #[test]
+    fn a_commit_is_linked_only_by_the_head_git_writes() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let who = "A U Thor <author@example.invalid>";
+        let head = |parents: &str, committer: &str| {
+            format!("tree {id}\n{parents}author {who} 5 +0000\ncommitter {committer}\n\ntext\n")
+        };
+        let links = |text: String| {
+            commit_links(text.as_bytes(), 40).map(|(parents, seconds)| (parents.len(), seconds))
+        };
+        let parent = format!("parent {id}\n");
+        assert_eq!(links(head("", &format!("{who} 17 +0100"))), Some((0, 17)));
+        assert_eq!(
+            links(head(&parent.repeat(3), &format!("{who} 0 -1130"))),
+            Some((3, 0))
+        );
+        assert_eq!(
+            links(head(
+                "",
+                "Odd > Name <odd@example.invalid> 123456789012345678 +0000"
+            )),
+            Some((0, 123_456_789_012_345_678))
+        );
+        for committer in [
+            who.to_owned(),
+            format!("{who} 17"),
+            format!("{who} 17 0100"),
+            format!("{who} 17 +100"),
+            format!("{who} 17 +01000"),
+            format!("{who}  17 +0100"),
+            format!("{who} -17 +0100"),
+            format!("{who} +17 +0100"),
+            format!("{who} 1234567890123456789 +0000"),
+            format!("{who} 17 +0100 "),
+            "no mail 17 +0100".to_owned(),
+        ] {
+            assert_eq!(links(head("", &committer)), None, "{committer:?}");
+        }
+        let upper = format!("parent {}\n", id.to_uppercase());
+        for parents in [&upper, "parent 0123\n", "parent  \n"] {
+            assert_eq!(links(head(parents, &format!("{who} 17 +0100"))), None);
+        }
+        let text = head("", &format!("{who} 17 +0100"));
+        assert_eq!(links(text.replacen("author", "Author", 1)), None);
+        assert_eq!(links(text.replacen("tree ", "tree  ", 1)), None);
+        assert_eq!(links(text[..text.len() - 5].to_owned()), Some((0, 17)));
+        assert_eq!(links(text[..text.find("\n\n").unwrap()].to_owned()), None);
+        assert_eq!(commit_links(text.as_bytes(), 64), None);
     }
 
     #[test]

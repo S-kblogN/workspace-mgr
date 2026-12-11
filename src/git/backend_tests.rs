@@ -13,7 +13,9 @@ use super::tests::{rerun_apart_with, rerun_with, untraced};
 use super::{BACKEND_VARIABLE, Choice, GitRepo, Helper, Route, routes, with_backend};
 use crate::error::Result;
 
+mod ancestry;
 mod objects;
+mod paths;
 mod refs;
 mod trees;
 

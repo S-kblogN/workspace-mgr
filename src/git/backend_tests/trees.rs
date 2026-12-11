@@ -92,7 +92,7 @@ fn tree_of(repo: &GitRepo, revision: &str) -> String {
     git(repo, ["rev-parse", &format!("{revision}^{{tree}}")])
 }
 
-fn literal(repo: &GitRepo, kind: &str, content: &[u8]) -> String {
+pub(super) fn literal(repo: &GitRepo, kind: &str, content: &[u8]) -> String {
     let write = ["hash-object", "-t", kind, "-w", "--stdin", "--literally"];
     match repo.run_bytes(write, Some(content)) {
         Ok(output) => String::from_utf8(output.stdout).unwrap().trim().to_owned(),
