@@ -820,3 +820,129 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
     assert!(super::MOVED.contains(&Helper::IsAncestor));
     assert!(!super::MOVED.contains(&Helper::Probe));
 }
+
+/// The wall time of `calls` runs of `query` under each backend, and the
+/// share of the library's runs that the library answered itself.
+fn race<T: PartialEq + Debug>(label: &str, calls: [u32; 2], query: impl Fn(usize) -> Result<T>) {
+    let run = |choice, calls: u32| {
+        let started = std::time::Instant::now();
+        let (values, taken) = routes(|| {
+            with_backend(choice, || {
+                (0..calls as usize)
+                    .map(|call| query(call).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        });
+        let each = started.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
+        let answered = taken
+            .iter()
+            .filter(|(_, route)| *route == Route::Library)
+            .count();
+        (values, each, answered, taken.len())
+    };
+    let (git, git_each, ..) = run(Choice::Subprocess, calls[0]);
+    let (library, library_each, answered, asked) = run(Choice::Library, calls[1]);
+    let common = git.len().min(library.len());
+    assert_eq!(git[..common], library[..common], "{label}");
+    println!(
+        "{label:<34} git {git_each:>10.1} us x{:<5} library {library_each:>10.1} us x{:<5} \
+         ({answered}/{asked} by the library) ratio {:.1}",
+        calls[0],
+        calls[1],
+        git_each / library_each
+    );
+}
+
+/// Requirement to measure, not a test of behaviour: prints per-call times
+/// of the hottest queries with the objects loose and then packed.
+#[test]
+#[ignore = "a measurement; run in a release build with --nocapture"]
+fn bench_backends() {
+    use std::fmt::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = init(directory.path(), "sha1");
+    git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+    let paths: Vec<String> = (0..1000)
+        .map(|file| format!("d{:02}/f{file:04}.txt", file % 20))
+        .collect();
+    let mut script = String::new();
+    for commit in 0..20 {
+        let message = format!("commit {commit}");
+        let when = 1_700_000_000 + commit;
+        write!(
+            script,
+            "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {when} +0000\n\
+             data {}\n{message}\n",
+            message.len()
+        )
+        .unwrap();
+        let files = if commit == 19 {
+            &paths[..]
+        } else {
+            &paths[..1]
+        };
+        for path in files {
+            let content = format!("content of {path} in commit {commit}\n");
+            write!(
+                script,
+                "M 100644 inline {path}\ndata {}\n{content}",
+                content.len()
+            )
+            .unwrap();
+        }
+        script.push('\n');
+    }
+    git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+    let head = git(&repo, ["rev-parse", "refs/heads/main"]);
+    let first = git(&repo, ["rev-list", "--max-parents=0", "refs/heads/main"]);
+    let claims: Vec<String> = (0..1000)
+        .map(|claim| format!("refs/workspace-mgr/claims/c{claim:04}"))
+        .collect();
+    let created: String = claims
+        .iter()
+        .map(|claim| format!("create {claim} {head}\n"))
+        .collect();
+    git_fed(&repo, &["update-ref", "--stdin"], created.as_bytes());
+    let ids = with_backend(Choice::Subprocess, || repo.blob_ids(&head, &paths)).unwrap();
+    let ids: Vec<String> = paths
+        .iter()
+        .map(|path| ids[path].clone().unwrap())
+        .collect();
+
+    for state in ["loose", "packed"] {
+        if state == "packed" {
+            git(&repo, ["gc", "-q", "--prune=now"]);
+        }
+        let count = git(&repo, ["count-objects", "-v"]).replace('\n', " ");
+        println!("-- objects and refs {state}: {count}");
+        race("blob_text", [100, 1000], |call| repo.blob_text(&ids[call]));
+        race("read_blobs of 1000", [3, 3], |_| repo.read_blobs(&ids));
+        race("optional_oid, existing ref", [100, 1000], |call| {
+            repo.optional_oid(&claims[call])
+        });
+        race("optional_oid, absent ref", [100, 100], |call| {
+            repo.optional_oid(&format!("refs/workspace-mgr/claims/absent{call}"))
+        });
+        race("tree_entry", [100, 1000], |call| {
+            repo.tree_entry(&head, &paths[call])
+        });
+        race("file_text_at", [100, 1000], |call| {
+            repo.file_text_at(&head, &paths[call])
+        });
+        race("list_tree with sizes", [3, 3], |_| {
+            let listed = repo.list_tree(&head, &[], false, true)?;
+            Ok(listed
+                .into_iter()
+                .map(|record| (record.path, record.oid, record.size))
+                .collect::<Vec<_>>())
+        });
+        race("common_dir", [100, 200], |_| repo.common_dir());
+        race("GitRepo::discover", [100, 200], |_| {
+            GitRepo::discover(&repo.root).map(|found| found.root)
+        });
+        race("is_ancestor over 20 commits", [100, 200], |_| {
+            repo.is_ancestor(&first, &head)
+        });
+    }
+}
