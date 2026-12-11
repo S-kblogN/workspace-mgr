@@ -177,9 +177,9 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
     assert_eq!(asked(&commands, "--list"), 1, "{commands:?}");
     assert_eq!(count(&commands_of_git, "config"), 1, "{commands_of_git:?}");
     assert_eq!(asked(&commands_of_git, "--bool"), 1, "{commands_of_git:?}");
-    // The branch is moved once.
+    // The branch is moved once, by `git` only when it is asked to.
     let moves = [&commands, &commands_of_git].map(|commands| count(commands, "update-ref"));
-    assert_eq!(moves, [1, 1]);
+    assert_eq!(moves, [0, 1]);
 }
 
 #[cfg(unix)]

@@ -652,7 +652,7 @@ fn a_task_is_created_and_published_twice_alike() {
     assert_eq!(pushed.len(), 2, "{pushed:?}");
     assert!(pushed.iter().all(|line| line.ends_with("\tupdate by push")));
     // One update for the new branch and two for each publication.
-    assert_eq!(compared.counts(&["update-ref"]), [5, 0, 5]);
+    assert_eq!(compared.counts(&["update-ref"]), [5, 0, 0]);
 }
 
 fn publish_infrastructure(run: &Run) {
@@ -874,7 +874,7 @@ fn a_refresh_moves_the_branch_and_rolls_it_back_alike() {
     // `git` notes an update of the branch `HEAD` names in both reflogs.
     assert_eq!(head[1..], branch[1..]);
     // Four by the refreshes, three by the task that made the commit.
-    assert_eq!(compared.counts(&["update-ref"]), [7, 0, 7]);
+    assert_eq!(compared.counts(&["update-ref"]), [7, 0, 0]);
     assert_eq!(compared.counts(&STORED), [3, 0, 0]);
     assert_eq!(compared.counts(&["remote", "get-url"]), [2, 0, 0]);
 }
@@ -1066,7 +1066,7 @@ fn a_task_creation_that_fails_removes_its_branch_alike() {
     );
     assert!(!state.contains_key("shared: logs/refs/heads/codex/twin-task"));
     // The branch that failed is made by the library and removed by `git`.
-    assert_eq!(compared.counts(&["update-ref"]), [3, 1, 3]);
+    assert_eq!(compared.counts(&["update-ref"]), [3, 1, 1]);
     assert_eq!(compared.counts(&["update-ref", "-d"]), [1, 1, 1]);
 }
 
@@ -1170,7 +1170,7 @@ fn publish_with_a_hook(run: &Run) {
 fn a_publication_runs_the_reference_transaction_hook_alike() {
     let compared = compare("sha1", Home::Empty, publish_with_a_hook);
     // The branch was made before there was a hook.
-    assert_eq!(compared.counts(&["update-ref"]), [3, 2, 3]);
+    assert_eq!(compared.counts(&["update-ref"]), [3, 2, 2]);
 }
 
 /// A lock somebody left on the task branch: the refusal is the one of `git`.
@@ -1195,5 +1195,5 @@ fn publish_under_a_lock(run: &Run) {
 fn a_publication_under_a_stale_lock_is_refused_as_git_refuses_it() {
     let compared = compare("sha1", Home::Empty, publish_under_a_lock);
     // Only the refused update is left to `git`.
-    assert_eq!(compared.counts(&["update-ref"]), [4, 1, 4]);
+    assert_eq!(compared.counts(&["update-ref"]), [4, 1, 1]);
 }

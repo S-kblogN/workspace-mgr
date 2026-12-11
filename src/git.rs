@@ -144,6 +144,7 @@ const MOVED: &[Helper] = &[
     Helper::ObjectId,
     Helper::ObjectWrite,
     Helper::RemoteUrls,
+    Helper::RefUpdate,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

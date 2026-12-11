@@ -867,12 +867,13 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
         assert!(error.contains(&format!("{value:?}")), "{error}");
     }
     // Every query that has a library body, and not the probe of the tests.
-    assert_eq!(super::MOVED.len(), 19);
+    assert_eq!(super::MOVED.len(), 20);
     assert!(super::MOVED.contains(&Helper::IsAncestor));
     assert!(super::MOVED.contains(&Helper::ConfigRead));
     assert!(super::MOVED.contains(&Helper::ObjectId));
     assert!(super::MOVED.contains(&Helper::ObjectWrite));
     assert!(super::MOVED.contains(&Helper::RemoteUrls));
+    assert!(super::MOVED.contains(&Helper::RefUpdate));
     assert!(!super::MOVED.contains(&Helper::Probe));
 }
 
