@@ -551,7 +551,7 @@ fn an_index_that_names_another_place_reads_the_same_through_both() {
             let id = id_at(entry);
             let ids = owned(&[&id]);
             // Git and the library know the empty tree without reading it.
-            let known = id == lab.id("empty-tree");
+            let known = id == lab.id("empty-tree") && library::environment().is_none();
             let (_, route) = same(&repo, &at, |repo| repo.object_types(&ids));
             assert_eq!(route == [Route::Library], known, "{at}");
             let (_, route) = same(&repo, &at, |repo| repo.unreplaced_object(&id));
