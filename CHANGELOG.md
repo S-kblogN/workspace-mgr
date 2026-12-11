@@ -5,6 +5,45 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.16] - 2026-12-09
+
+### Security
+
+- YAML is read and written with `serde-saphyr` 3.0 (pure Rust, maintained)
+  instead of `serde_yaml`, which is unmaintained and brought in
+  `unsafe-libyaml`, a machine translation of the C library
+  (RUSTSEC-2024-0449).
+
+### Changed
+
+- Written YAML may differ in style: a string is quoted with double quotes
+  where it was quoted with single quotes, a string that a YAML 1.1 reader
+  takes for a boolean or a number (`yes`, `on`, `12:30`) is now quoted, and a
+  string with a line break in a rewritten legacy pointer is written on one
+  line with escapes. Values, unknown keys and the order of keys are kept, and
+  human-readable reports keep their structure.
+- Legacy pointers as DVC and earlier releases write them are read to the same
+  values, with one exception: a path or other string with the line separator
+  U+2028 or U+2029 that a release up to 0.8.15 rewrote is read with two extra
+  spaces after that character, because these are now ordinary characters
+  instead of line breaks. A checksum, ETag or version ID that an earlier
+  release wrote without quotes and that looks like a number too large for a
+  float (`1234567890123456e789012345678901`) is still read as text.
+- Some forms that neither DVC nor an earlier release writes are now read
+  differently:
+  - Refused: `.inf` and `.nan` without quotes where any value is accepted, a
+    value whose explicit tag contradicts it (`!!int yes`), a repeated key that
+    the reader does not use, a byte order mark inside the document, a comment
+    that follows a quoted value without a space (`'a'#b`), collections nested
+    more than 64 deep, and a document in which one anchor is referenced
+    hundreds of times.
+  - Accepted: a tab before a value, an empty key (`: value`), an unknown
+    directive.
+  - Read differently in fields this program does not use but keeps when it
+    rewrites a pointer: an application tag (`!custom value`) is dropped, a
+    block of lines that ends the file without a line break gains the final
+    line break, and U+0085 is an ordinary character instead of a line break.
+
 ## [0.8.15] - 2026-12-08
 
 This release prepares the replacement of the `git` executable by a Git

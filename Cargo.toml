@@ -1,6 +1,6 @@
 [package]
 name = "workspace-mgr"
-version = "0.8.15"
+version = "0.8.16"
 edition = "2024"
 rust-version = "1.99"
 description = "Fixed-policy repository workspace manager for coding agents"
@@ -36,7 +36,7 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 url = "2.5.8"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-serde_yaml = "0.9.34"
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["serialize", "deserialize"] }
 semver = "1.0.28"
 sha2 = "0.11.0"
 tempfile = "3.23.0"
