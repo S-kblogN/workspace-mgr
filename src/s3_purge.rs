@@ -1533,8 +1533,8 @@ pub(crate) fn verify_retained_destination_binding(
     let config = Config::load(repo)?;
     let remote = &config.git.remote;
     repo.validate_remote_name(remote)?;
-    let fetch = repo.run(["remote", "get-url", "--all", remote])?;
-    let push = repo.run(["remote", "get-url", "--push", "--all", remote])?;
+    let fetch = repo.remote_urls(remote, false, true)?;
+    let push = repo.remote_urls(remote, true, true)?;
     if fetch.stdout.lines().count() != 1 || fetch.stdout != push.stdout {
         return Err(Error::message(
             "retained archive destination requires one identical Git fetch and push destination",

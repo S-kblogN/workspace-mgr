@@ -24,6 +24,7 @@ mod ref_contention;
 mod ref_updates;
 mod refs;
 mod trees;
+mod urls;
 mod written;
 
 pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];
@@ -964,6 +965,15 @@ fn bench_backends() {
     race("config_read", [100, 1000], |_| {
         let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
         Ok(read.stdout)
+    });
+    git(
+        &repo,
+        ["remote", "add", "origin", "https://example.invalid/o/r.git"],
+    );
+    race("remote_urls, fetch and push", [100, 1000], |_| {
+        let fetch = repo.remote_urls("origin", false, true)?;
+        let push = repo.remote_urls("origin", true, true)?;
+        Ok(fetch.stdout + &push.stdout)
     });
     let envelope = |body: String, write: bool| {
         let ids = crate::archive_git_control::object_ids(&repo.root, &body, write)?;

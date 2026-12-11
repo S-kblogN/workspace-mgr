@@ -246,6 +246,11 @@ impl Repo {
         ]
     }
 
+    /// The directory the repository shares with its linked checkouts.
+    pub(super) fn common_dir(&self) -> &Path {
+        self.inner.common_dir()
+    }
+
     pub(super) fn hex_length(&self) -> usize {
         self.inner.object_hash().len_in_hex()
     }

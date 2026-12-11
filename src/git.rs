@@ -117,6 +117,7 @@ enum Helper {
     ObjectId,
     ObjectWrite,
     RefUpdate,
+    RemoteUrls,
     #[cfg(test)]
     Probe,
 }
@@ -885,6 +886,69 @@ impl GitRepo {
             },
             || self.config_read_git(form, key),
         )
+    }
+
+    /// What `git remote get-url [--push] [--all] <remote>` prints: the
+    /// URLs `git` fetches from or pushes to, a line each, the first only
+    /// without `all`.
+    pub(crate) fn remote_urls(&self, remote: &str, push: bool, all: bool) -> Result<CommandOutput> {
+        self.route_facts(
+            Helper::RemoteUrls,
+            // No object is read, so replace refs change nothing.
+            library::Purpose::Unreplaced,
+            |repo, facts| {
+                Ok(CommandOutput {
+                    code: 0,
+                    stdout: Self::remote_urls_printed(repo, facts, remote, push, all)?,
+                    stderr: String::new(),
+                })
+            },
+            || self.run(Self::remote_urls_args(remote, push, all)),
+        )
+    }
+
+    /// [`Self::remote_urls`] as the bytes `git` writes, run where the
+    /// checkout is.
+    pub(crate) fn remote_urls_bytes(&self, remote: &str, push: bool, all: bool) -> Result<Vec<u8>> {
+        self.route_facts(
+            Helper::RemoteUrls,
+            library::Purpose::Unreplaced,
+            |repo, facts| {
+                Self::remote_urls_printed(repo, facts, remote, push, all).map(String::into_bytes)
+            },
+            || {
+                let args = Self::remote_urls_args(remote, push, all);
+                Ok(run_bytes("git", args, &self.root, &BTreeMap::new(), None, true)?.stdout)
+            },
+        )
+    }
+
+    fn remote_urls_args(remote: &str, push: bool, all: bool) -> Vec<&str> {
+        let mut args = vec!["remote", "get-url"];
+        if push {
+            args.push("--push");
+        }
+        if all {
+            args.push("--all");
+        }
+        args.push(remote);
+        args
+    }
+
+    fn remote_urls_printed(
+        repo: &library::Repo,
+        facts: &facts::Facts,
+        remote: &str,
+        push: bool,
+        all: bool,
+    ) -> library::Answer<String> {
+        let urls = facts.remote_urls(remote, push, repo.common_dir())?;
+        let printed = if all { urls.len() } else { 1 };
+        Ok(urls
+            .iter()
+            .take(printed)
+            .map(|url| format!("{url}\n"))
+            .collect())
     }
 
     /// The id of `bytes` as an object of `kind`, which is stored when

@@ -24,6 +24,13 @@ const REF_LOG: &str = "reflogs are not written by the default rule";
 const SYNCED: &str = "files are synced by configuration";
 const LOCK_TIMEOUTS: &str = "lock timeouts are configured";
 const STORE: &str = "the object or ref store is configured";
+const REMOTE_NAME: &str = "a remote name git may read in its own way";
+const LEGACY_REMOTE: &str = "a remote file from before the configuration";
+const REMOTE_SETTINGS: &str = "remote settings git may refuse or warn about";
+const URL_VALUE: &str = "a URL or a rewrite rule that is not plain text";
+const NO_URL: &str = "the remote has no URL in the configuration";
+const AMBIGUOUS_RULE: &str = "one URL prefix is rewritten to two bases";
+const NOT_OWN_REMOTE: &str = "the remote is not set in the repository's own configuration";
 
 fn doubt<T>(reason: &'static str) -> Answer<T> {
     Err(Doubt(reason))
@@ -64,6 +71,61 @@ fn boolean_of(value: Option<&[u8]>) -> Option<bool> {
         // rest.
         None
     }
+}
+
+/// A URL or the prefix of a rewrite rule that `git` prints as it stands. An
+/// empty one clears a list of URLs or matches every URL.
+fn url_text(value: Option<&[u8]>) -> Answer<&str> {
+    match value.map(std::str::from_utf8) {
+        Some(Ok(text)) if !text.is_empty() && !text.bytes().any(|byte| byte.is_ascii_control()) => {
+            Ok(text)
+        }
+        _ => doubt(URL_VALUE),
+    }
+}
+
+/// Whether `git` takes `value` as a refspec, for the common shape
+/// `[+]refs/<a>:refs/<b>` with at most one whole `*` component on each
+/// side. `git` dies on one it cannot parse, whichever remote has it.
+fn tame_refspec(value: &[u8]) -> bool {
+    let value = value.strip_prefix(b"+").unwrap_or(value);
+    let Some((source, target)) = std::str::from_utf8(value)
+        .ok()
+        .and_then(|text| text.split_once(':'))
+    else {
+        return false;
+    };
+    let pattern = |side: &str| -> Option<bool> {
+        let mut stars = 0;
+        for part in side.strip_prefix("refs/")?.split('/') {
+            let word = |byte: u8| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte);
+            if part == "*" {
+                stars += 1;
+            } else if part.is_empty()
+                || !part.bytes().all(word)
+                || part.starts_with('.')
+                || part.ends_with('.')
+                || part.contains("..")
+                || part.ends_with(".lock")
+            {
+                return None;
+            }
+        }
+        (stars <= 1).then_some(stars == 1)
+    };
+    matches!((pattern(source), pattern(target)), (Some(one), Some(other)) if one == other)
+}
+
+/// `url` with the longest prefix a rule names replaced by the base of the
+/// rule, once; `None` when no rule matches.
+fn alias(url: &str, rules: &[(&str, &str)]) -> Option<String> {
+    let mut best: Option<&(&str, &str)> = None;
+    for rule in rules {
+        if url.starts_with(rule.0) && best.is_none_or(|best| best.0.len() < rule.0.len()) {
+            best = Some(rule);
+        }
+    }
+    best.map(|(prefix, base)| format!("{base}{}", &url[prefix.len()..]))
 }
 
 /// The key as the listing prints it: section and variable in lower case,
@@ -359,5 +421,132 @@ impl Facts {
             return doubt(STORE);
         }
         self.unset(&["core.bigfilethreshold", "core.prefersymlinkrefs"], STORE)
+    }
+}
+
+/// The URLs of a remote.
+impl Facts {
+    /// What `git remote get-url --all [--push] <remote>` prints, a line
+    /// each, as `git`'s `remote.c` makes it from the values. The URLs are
+    /// never parsed: `git` prints them byte for byte.
+    pub(super) fn remote_urls(
+        &self,
+        remote: &str,
+        push: bool,
+        common_dir: &Path,
+    ) -> Answer<Vec<String>> {
+        let named = |byte: u8| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte);
+        if remote.is_empty() || remote.starts_with(['-', '/']) || !remote.bytes().all(named) {
+            return doubt(REMOTE_NAME);
+        }
+        // `git` still reads a remote from these files.
+        for legacy in ["remotes", "branches"] {
+            match std::fs::symlink_metadata(common_dir.join(legacy).join(remote)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return doubt(LEGACY_REMOTE),
+            }
+        }
+        self.plain_remote_settings()?;
+
+        let mut rules: [Vec<(&str, &str)>; 2] = [Vec::new(), Vec::new()];
+        for entry in &self.entries {
+            let Some(rest) = entry.key.strip_prefix(b"url.") else {
+                continue;
+            };
+            let (kind, base) = match rest.strip_suffix(b".insteadof") {
+                Some(base) => (0, base),
+                None => match rest.strip_suffix(b".pushinsteadof") {
+                    Some(base) => (1, base),
+                    None => continue,
+                },
+            };
+            let prefix = url_text(entry.value.as_deref())?;
+            let base = url_text(Some(base))?;
+            // `git` walks the rules base by base and the listing is in the
+            // order of the files, so which of two bases wins is not known.
+            if rules[kind]
+                .iter()
+                .any(|(known, other)| *known == prefix && *other != base)
+            {
+                return doubt(AMBIGUOUS_RULE);
+            }
+            rules[kind].push((prefix, base));
+        }
+        let [fetch_rules, push_rules] = rules;
+
+        let own = |variable: &str| -> Answer<Vec<&str>> {
+            self.all(&format!("remote.{remote}.{variable}"))
+                .map(url_text)
+                .collect()
+        };
+        let (urls, push_urls) = (own("url")?, own("pushurl")?);
+        // `git` then says that there is no such remote, or prints its name.
+        if urls.is_empty() {
+            return doubt(NO_URL);
+        }
+        // A remote that only a file of the user or of the system names is
+        // none to `git remote`.
+        let section = format!("remote.{remote}.");
+        let of_remote = |entry: &&Entry| {
+            let variable = entry.key.strip_prefix(section.as_bytes());
+            variable.is_some_and(|variable| !variable.contains(&b'.'))
+        };
+        if !self
+            .entries
+            .iter()
+            .filter(of_remote)
+            .any(|entry| entry.local)
+        {
+            return doubt(NOT_OWN_REMOTE);
+        }
+        let fetched = |url: &&str| alias(url, &fetch_rules).unwrap_or_else(|| (*url).to_owned());
+        let pushed: Vec<String> = match push_urls.is_empty() {
+            true => urls
+                .iter()
+                .filter_map(|url| alias(url, &push_rules))
+                .collect(),
+            false => push_urls.iter().map(fetched).collect(),
+        };
+        match push && !pushed.is_empty() {
+            true => Ok(pushed),
+            false => Ok(urls.iter().map(fetched).collect()),
+        }
+    }
+
+    /// Whether `git` reads the remotes without a word: it dies on a key of
+    /// any remote or branch that lacks a value, on a boolean or a refspec
+    /// it cannot read, and warns about more.
+    fn plain_remote_settings(&self) -> Answer<()> {
+        for entry in &self.entries {
+            let key = entry.key.as_slice();
+            if !key.starts_with(b"remote.") && !key.starts_with(b"branch.") {
+                continue;
+            }
+            let Some(value) = entry.value.as_deref() else {
+                return doubt(REMOTE_SETTINGS);
+            };
+            let Some(rest) = key.strip_prefix(b"remote.") else {
+                continue;
+            };
+            let Some(dot) = rest.iter().rposition(|byte| *byte == b'.') else {
+                continue;
+            };
+            let plain = match &rest[dot + 1..] {
+                _ if rest.starts_with(b"/") => false,
+                b"fetch" | b"push" => tame_refspec(value),
+                b"mirror" | b"skipdefaultupdate" | b"skipfetchall" | b"prune" | b"prunetags" => {
+                    boolean_of(Some(value)).is_some()
+                }
+                b"followremotehead" => {
+                    [&b"create"[..], b"never", b"warn", b"always"].contains(&value)
+                        || value.starts_with(b"warn-if-not-")
+                }
+                _ => true,
+            };
+            if !plain {
+                return doubt(REMOTE_SETTINGS);
+            }
+        }
+        Ok(())
     }
 }

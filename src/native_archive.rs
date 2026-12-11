@@ -1043,8 +1043,8 @@ fn verify_reservation_within(
             "archive copy reservation selects another configured Git remote",
         ));
     }
-    let fetch = git(repo, &["remote", "get-url", "--all", remote])?;
-    let push = git(repo, &["remote", "get-url", "--push", "--all", remote])?;
+    let fetch = repo.remote_urls_bytes(remote, false, true)?;
+    let push = repo.remote_urls_bytes(remote, true, true)?;
     if fetch
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -2799,8 +2799,8 @@ fn verify_coordination_shared(
         }
         return confirmed;
     }
-    let fetch = git(repo, &["remote", "get-url", "--all", remote])?;
-    let push = git(repo, &["remote", "get-url", "--push", "--all", remote])?;
+    let fetch = repo.remote_urls_bytes(remote, false, true)?;
+    let push = repo.remote_urls_bytes(remote, true, true)?;
     if fetch
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
