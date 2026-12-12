@@ -643,7 +643,7 @@ impl Compared {
 /// The helpers of comparisons and histories the library answers for a
 /// user who chose no backend.
 const DEFAULT_COMPARES_TREES: bool = true;
-const DEFAULT_NAMES_PATHS: bool = false;
+const DEFAULT_NAMES_PATHS: bool = true;
 const DEFAULT_SHOWS_HISTORIES: bool = false;
 
 /// The `git` processes behind the comparisons, the listings and the

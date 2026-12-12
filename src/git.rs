@@ -209,6 +209,7 @@ const MOVED: &[Helper] = &[
     Helper::RemoteUrls,
     Helper::RefUpdate,
     Helper::TreeChanges,
+    Helper::ChangedPaths,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3179,11 +3180,7 @@ mod tests {
 
     #[test]
     fn helpers_wait_until_their_library_bodies_are_proven() {
-        for helper in [
-            Helper::ChangedPaths,
-            Helper::NewObjects,
-            Helper::HistoryChanges,
-        ] {
+        for helper in [Helper::NewObjects, Helper::HistoryChanges] {
             assert!(!MOVED.contains(&helper), "{helper:?}");
         }
     }
