@@ -78,6 +78,65 @@ pub(crate) struct ObjectSize {
     pub disk_size: u64,
 }
 
+/// One record of a raw tree comparison, as `git diff-tree -z --raw` prints
+/// it. The path is decoded lossily.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TreeChange {
+    pub old_mode: String,
+    pub new_mode: String,
+    /// Full hex, all zeros for an absent side.
+    pub old_oid: String,
+    pub new_oid: String,
+    pub status: char,
+    pub path: String,
+}
+
+/// Which changed paths a comparison keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Changed<'a> {
+    All,
+    /// Paths Git's pathspec `*<suffix>` selects, for each suffix.
+    Ending(&'a [&'a str]),
+    /// Paths Git's pathspec `:(glob)**/<name>` selects.
+    Named(&'a str),
+}
+
+impl Changed<'_> {
+    fn pathspecs(self) -> Vec<String> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Ending(suffixes) => suffixes.iter().map(|suffix| format!("*{suffix}")).collect(),
+            Self::Named(name) => vec![format!(":(glob)**/{name}")],
+        }
+    }
+}
+
+/// A revision given to [`GitRepo::new_objects`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start<'a> {
+    Commit(&'a str),
+    Tree(&'a str),
+    /// The root tree of a commit.
+    TreeOf(&'a str),
+}
+
+impl Start<'_> {
+    fn revision(self) -> String {
+        match self {
+            Self::Commit(oid) | Self::Tree(oid) => oid.to_owned(),
+            Self::TreeOf(commit) => format!("{commit}^{{tree}}"),
+        }
+    }
+}
+
+/// One line of an object listing. A commit has no name; a root tree has
+/// the empty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedObject {
+    pub oid: String,
+    pub name: Option<String>,
+}
+
 /// Whether Git's refusal to find a top level says there is no repository
 /// here, as opposed to one it cannot open.
 ///
@@ -118,6 +177,15 @@ enum Helper {
     ObjectWrite,
     RefUpdate,
     RemoteUrls,
+    // The next four have no library body yet.
+    #[cfg_attr(not(test), expect(dead_code))]
+    ChangedPaths,
+    #[cfg_attr(not(test), expect(dead_code))]
+    TreeChanges,
+    #[cfg_attr(not(test), expect(dead_code))]
+    NewObjects,
+    #[cfg_attr(not(test), expect(dead_code))]
+    HistoryChanges,
     #[cfg(test)]
     Probe,
 }
@@ -2226,6 +2294,164 @@ impl GitRepo {
         }
     }
 
+    /// The paths that differ between two trees, sorted. A rename is its two
+    /// paths.
+    pub(crate) fn changed_paths(&self, old: &str, new: &str) -> Result<Vec<String>> {
+        self.changed_paths_git(old, new)
+    }
+
+    fn changed_paths_git(&self, old: &str, new: &str) -> Result<Vec<String>> {
+        let output = self.run(changed_paths_args(old, new))?;
+        let mut paths: Vec<String> = output
+            .stdout
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// The entries that differ between two trees, in Git's order, without
+    /// rename detection.
+    pub(crate) fn tree_changes(
+        &self,
+        old: &str,
+        new: &str,
+        keep: Changed<'_>,
+    ) -> Result<Vec<TreeChange>> {
+        self.tree_changes_git(old, new, keep)
+    }
+
+    fn tree_changes_git(&self, old: &str, new: &str, keep: Changed<'_>) -> Result<Vec<TreeChange>> {
+        let output = self.run_bytes(tree_changes_args(old, new, keep), None)?;
+        parse_raw_changes(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// The objects reachable from `wanted` and not from `known`, as
+    /// `git rev-list --objects` lists them: commits first, then trees and
+    /// blobs under the name they are first met with.
+    pub(crate) fn new_objects(
+        &self,
+        wanted: &[Start<'_>],
+        known: &[Start<'_>],
+    ) -> Result<Vec<ListedObject>> {
+        self.new_objects_git(wanted, known)
+    }
+
+    fn new_objects_git(
+        &self,
+        wanted: &[Start<'_>],
+        known: &[Start<'_>],
+    ) -> Result<Vec<ListedObject>> {
+        let output = self.run_bytes(new_objects_args(wanted, known), None)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut objects = Vec::new();
+        for line in text.split('\n').filter(|line| !line.is_empty()) {
+            let (oid, name) = match line.split_once(' ') {
+                Some((oid, name)) => (oid, Some(name.to_owned())),
+                None => (line, None),
+            };
+            if !is_object_id(oid) {
+                return Err(Error::message(format!(
+                    "unexpected Git object listing entry {line:?}"
+                )));
+            }
+            objects.push(ListedObject {
+                oid: oid.to_owned(),
+                name,
+            });
+        }
+        Ok(objects)
+    }
+
+    /// What each commit that is reachable from `tip` and not from `base`
+    /// changed among the kept paths, oldest commit first. Commits that
+    /// changed none of them are left out; a merge has an empty group.
+    pub(crate) fn history_changes(
+        &self,
+        tip: &str,
+        base: &str,
+        keep: Changed<'_>,
+    ) -> Result<Vec<Vec<TreeChange>>> {
+        self.history_changes_git(tip, base, keep)
+    }
+
+    fn history_changes_git(
+        &self,
+        tip: &str,
+        base: &str,
+        keep: Changed<'_>,
+    ) -> Result<Vec<Vec<TreeChange>>> {
+        let output = self.run_bytes(history_changes_args(tip, base, keep), None)?;
+        parse_raw_commits(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// The paths that differ between two commits, one per line as
+    /// `git diff --name-only` prints them. Stays on `git`: it detects
+    /// renames and quotes paths there, and the answer decides whether a
+    /// branch is moved back.
+    pub(crate) fn changed_path_lines(&self, baseline: &str, current: &str) -> Result<String> {
+        Ok(self.run(["diff", "--name-only", baseline, current])?.stdout)
+    }
+
+    /// Whether two commits differ at or below one of `paths`. Stays on
+    /// `git` for the reasons of [`Self::changed_path_lines`].
+    pub(crate) fn changes_within(
+        &self,
+        baseline: &str,
+        current: &str,
+        paths: &[&str],
+    ) -> Result<bool> {
+        let mut args = vec!["diff", "--name-only", baseline, current, "--"];
+        args.extend_from_slice(paths);
+        Ok(!self.run(args)?.stdout.is_empty())
+    }
+
+    /// Every change to a task manifest in the history of every ref, as
+    /// NUL-separated raw records. Stays on `git`: the walk covers all refs
+    /// and Git's history simplification decides which commits it shows.
+    pub(crate) fn manifest_history(&self) -> Result<Vec<u8>> {
+        Ok(self
+            .run_bytes(
+                [
+                    "log",
+                    "--all",
+                    "--format=",
+                    "--raw",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "-z",
+                    "--",
+                    "**/.workspace-mgr-task.toml",
+                ],
+                None,
+            )?
+            .stdout)
+    }
+
+    /// Whether any commit of any ref touched the literal `path`. Stays on
+    /// `git`: the same walk as [`Self::manifest_history`], and "never" is
+    /// the answer that permits, so it must be Git's.
+    pub(crate) fn ever_recorded(&self, path: &str) -> Result<bool> {
+        let recorded = self.run([
+            "--literal-pathspecs",
+            "log",
+            "--all",
+            "-1",
+            "--format=%H",
+            "--",
+            path,
+        ])?;
+        Ok(!recorded.stdout.trim().is_empty())
+    }
+
+    /// The message of a commit. Stays on `git`: `%B` follows Git's rules
+    /// for the output encoding.
+    pub(crate) fn commit_message(&self, oid: &str) -> Result<String> {
+        Ok(self.run(["show", "-s", "--format=%B", oid])?.stdout)
+    }
+
     pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<String> {
         self.fetch_branch_within(None, remote, branch)
     }
@@ -2557,6 +2783,110 @@ fn is_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn changed_paths_args(old: &str, new: &str) -> Vec<String> {
+    ["diff", "--name-only", "--no-renames", "-z", old, new, "--"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+fn tree_changes_args(old: &str, new: &str, keep: Changed<'_>) -> Vec<String> {
+    let mut args = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-color",
+        "--no-renames",
+        old,
+        new,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let pathspecs = keep.pathspecs();
+    if !pathspecs.is_empty() {
+        args.push("--".to_owned());
+        args.extend(pathspecs);
+    }
+    args
+}
+
+fn new_objects_args(wanted: &[Start<'_>], known: &[Start<'_>]) -> Vec<String> {
+    let mut args = vec!["rev-list".to_owned(), "--objects".to_owned()];
+    args.extend(wanted.iter().map(|start| start.revision()));
+    args.push("--not".to_owned());
+    args.extend(known.iter().map(|start| start.revision()));
+    args
+}
+
+fn history_changes_args(tip: &str, base: &str, keep: Changed<'_>) -> Vec<String> {
+    let mut args = [
+        "log",
+        "--reverse",
+        "--full-history",
+        "--no-color",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        "--format=%H",
+        tip,
+        "--not",
+        base,
+        "--",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    args.extend(keep.pathspecs());
+    args
+}
+
+fn is_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Parses `-z --raw` output, skipping the commit IDs that `log` interleaves.
+fn parse_raw_changes(output: &str) -> Result<Vec<TreeChange>> {
+    Ok(parse_raw_commits(output)?.into_iter().flatten().collect())
+}
+
+/// Parses `-z --raw` output into one group per commit ID that `log`
+/// interleaves. Output without commit IDs, such as `diff-tree`, forms one
+/// group.
+fn parse_raw_commits(output: &str) -> Result<Vec<Vec<TreeChange>>> {
+    let mut tokens = output.split('\0');
+    let mut commits: Vec<Vec<TreeChange>> = Vec::new();
+    while let Some(token) = tokens.next() {
+        let token = token.trim_start_matches('\n');
+        let Some(meta) = token.strip_prefix(':') else {
+            if !token.is_empty() {
+                commits.push(Vec::new());
+            }
+            continue;
+        };
+        let fields = meta.split(' ').collect::<Vec<_>>();
+        let [old_mode, new_mode, old_oid, new_oid, status] = fields.as_slice() else {
+            return Err(Error::message(format!(
+                "unexpected Git change record {meta:?}"
+            )));
+        };
+        let path = tokens
+            .next()
+            .ok_or_else(|| Error::message("Git change record is missing its path"))?;
+        let change = TreeChange {
+            old_mode: (*old_mode).to_owned(),
+            new_mode: (*new_mode).to_owned(),
+            old_oid: (*old_oid).to_owned(),
+            new_oid: (*new_oid).to_owned(),
+            status: status.chars().next().unwrap_or('M'),
+            path: path.to_owned(),
+        };
+        match commits.last_mut() {
+            Some(commit) => commit.push(change),
+            None => commits.push(vec![change]),
+        }
+    }
+    Ok(commits)
+}
+
 fn command_detail(stderr: &str, fallback: &str) -> String {
     let detail = stderr.trim();
     if detail.is_empty() {
@@ -2649,6 +2979,172 @@ mod tests {
     fn commit(repo: &GitRepo) {
         repo.run(["add", "-A"]).unwrap();
         repo.run(["commit", "-qm", "fixture"]).unwrap();
+    }
+
+    #[test]
+    fn raw_change_records_skip_interleaved_commit_ids() {
+        let zero = "0".repeat(40);
+        let one = "1".repeat(40);
+        let two = "2".repeat(40);
+        let output = format!(
+            "{one}\0\n:000000 100644 {zero} {two} A\0T/a b.dvc\0:100644 000000 {two} {zero} D\0T/c.dvc\0{two}\0\n:100644 100644 {one} {two} M\0:odd/path.dvc\0"
+        );
+        let changes = parse_raw_changes(&output).unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            changes[0],
+            TreeChange {
+                old_mode: "000000".to_owned(),
+                new_mode: "100644".to_owned(),
+                old_oid: zero.clone(),
+                new_oid: two.clone(),
+                status: 'A',
+                path: "T/a b.dvc".to_owned(),
+            }
+        );
+        assert_eq!(changes[1].status, 'D');
+        assert_eq!(changes[1].old_oid, two);
+        assert_eq!(changes[1].new_mode, "000000");
+        assert_eq!(changes[1].new_oid, zero);
+        assert_eq!(changes[2].path, ":odd/path.dvc");
+        let commits = parse_raw_commits(&output).unwrap();
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| commit.iter().map(|change| change.path.as_str()).collect())
+                .collect::<Vec<Vec<_>>>(),
+            vec![vec!["T/a b.dvc", "T/c.dvc"], vec![":odd/path.dvc"]]
+        );
+        let diff = format!(
+            ":100644 100644 {one} {two} M\0T/a.dvc\0:100644 000000 {two} {zero} D\0T/b.dvc\0"
+        );
+        assert_eq!(parse_raw_commits(&diff).unwrap().len(), 1);
+        assert!(parse_raw_commits("").unwrap().is_empty());
+        assert!(parse_raw_changes(":100644 100644 x\0path\0").is_err());
+        assert!(parse_raw_changes(&format!(":100644 100644 {one} {two} M")).is_err());
+    }
+
+    #[test]
+    fn the_new_helpers_wait_for_their_library_bodies() {
+        for helper in [
+            Helper::ChangedPaths,
+            Helper::TreeChanges,
+            Helper::NewObjects,
+            Helper::HistoryChanges,
+        ] {
+            assert!(!MOVED.contains(&helper), "{helper:?}");
+        }
+    }
+
+    #[test]
+    fn changed_paths_asks_git_for_names_without_renames() {
+        assert_eq!(
+            changed_paths_args("old", "new"),
+            [
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "old",
+                "new",
+                "--"
+            ]
+        );
+    }
+
+    #[test]
+    fn tree_changes_asks_git_for_raw_records_of_each_selection() {
+        let head = [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-color",
+            "--no-renames",
+            "old",
+            "new",
+        ];
+        assert_eq!(tree_changes_args("old", "new", Changed::All), head);
+        assert_eq!(
+            tree_changes_args("old", "new", Changed::Ending(&[".dvc", ".wm-storage.json"])),
+            [&head[..], &["--", "*.dvc", "*.wm-storage.json"]].concat()
+        );
+        assert_eq!(
+            tree_changes_args("old", "new", Changed::Named(".workspace-mgr-archive.json")),
+            [&head[..], &["--", ":(glob)**/.workspace-mgr-archive.json"]].concat()
+        );
+    }
+
+    #[test]
+    fn new_objects_asks_git_for_each_form_of_start_in_the_given_order() {
+        assert_eq!(
+            new_objects_args(
+                &[Start::Commit("target")],
+                &[Start::Commit("base"), Start::TreeOf("base")]
+            ),
+            [
+                "rev-list",
+                "--objects",
+                "target",
+                "--not",
+                "base",
+                "base^{tree}"
+            ]
+        );
+        assert_eq!(
+            new_objects_args(
+                &[Start::Tree("projected")],
+                &[
+                    Start::TreeOf("target"),
+                    Start::Commit("base"),
+                    Start::TreeOf("base")
+                ]
+            ),
+            [
+                "rev-list",
+                "--objects",
+                "projected",
+                "--not",
+                "target^{tree}",
+                "base",
+                "base^{tree}"
+            ]
+        );
+        assert_eq!(
+            new_objects_args(&[], &[]),
+            ["rev-list", "--objects", "--not"]
+        );
+    }
+
+    #[test]
+    fn history_changes_asks_git_for_the_full_history_of_each_selection() {
+        let head = [
+            "log",
+            "--reverse",
+            "--full-history",
+            "--no-color",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--format=%H",
+            "tip",
+            "--not",
+            "base",
+            "--",
+        ];
+        assert_eq!(
+            history_changes_args(
+                "tip",
+                "base",
+                Changed::Ending(&[".dvc", ".wm-storage.json"])
+            ),
+            [&head[..], &["*.dvc", "*.wm-storage.json"]].concat()
+        );
+        assert_eq!(
+            history_changes_args("tip", "base", Changed::Named("name")),
+            [&head[..], &[":(glob)**/name"]].concat()
+        );
+        assert_eq!(history_changes_args("tip", "base", Changed::All), head);
     }
 
     #[test]
@@ -4931,6 +5427,9 @@ mod tests {
             "\"--show-toplevel\"",
             "\"--git-common-dir\"",
             "\"show\"",
+            "\"diff-tree\"",
+            "\"rev-list\"",
+            "\"log\"",
         ];
 
         /// File, query, and the text of the one call that may use it there.
@@ -4940,12 +5439,6 @@ mod tests {
                 "storage.rs",
                 "\"rev-parse\"",
                 "[\"rev-parse\", &format!(\":{}\", entry.path)]",
-            ),
-            // Reads a commit message; history queries get helpers later.
-            (
-                "transaction.rs",
-                "\"show\"",
-                "[\"show\", \"-s\", \"--format=%B\", oid]",
             ),
         ];
 
@@ -5144,6 +5637,10 @@ mod tests {
                 "fn after_an_empty_item(repo: &GitRepo) {",
                 "    repo.run([\"rev-parse\", \"--verify\", \"--quiet\", name]);",
                 "    repo.run([\"show\", \"-s\", \"--format=%B\", oid]);",
+                "    repo.run([\"diff-tree\", \"-r\", old, new]);",
+                "    repo.run([\"rev-list\", \"--objects\", tip]);",
+                "    repo.run([\"log\", \"--all\"]);",
+                "    repo.run([\"diff\", \"--cached\", \"--quiet\"]);",
                 "}",
             ]
             .join("\n");
@@ -5157,10 +5654,13 @@ mod tests {
                     "src/storage.rs:39: \"for-each-ref\"",
                     "src/storage.rs:46: \"rev-parse\"",
                     "src/storage.rs:47: \"show\"",
+                    "src/storage.rs:48: \"diff-tree\"",
+                    "src/storage.rs:49: \"rev-list\"",
+                    "src/storage.rs:50: \"log\"",
                 ]
             );
             let elsewhere = violations("transaction.rs", &source);
-            assert!(!elsewhere.contains(&"src/transaction.rs:47: \"show\"".to_owned()));
+            assert!(elsewhere.contains(&"src/transaction.rs:47: \"show\"".to_owned()));
             assert!(elsewhere.contains(&"src/transaction.rs:27: \"show\"".to_owned()));
             assert!(elsewhere.contains(&"src/transaction.rs:8: \"rev-parse\"".to_owned()));
             assert!(

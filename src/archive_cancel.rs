@@ -1079,9 +1079,7 @@ fn restore_branch(repo: &GitRepo, attempt: &mut Attempt) -> Result<()> {
         ));
     };
     let baseline = attempt.previous_local.as_deref().unwrap_or(&attempt.base);
-    let changes = repo
-        .run(["diff", "--name-only", baseline, &current])?
-        .stdout;
+    let changes = repo.changed_path_lines(baseline, &current)?;
     if changes
         .lines()
         .all(|p| allowed(p, &[attempt.source.clone(), attempt.destination.clone()]))
@@ -1092,19 +1090,7 @@ fn restore_branch(repo: &GitRepo, attempt: &mut Attempt) -> Result<()> {
             repo.run(["update-ref", "-d", &reference, &current])?;
         }
     } else {
-        if repo
-            .run([
-                "diff",
-                "--name-only",
-                baseline,
-                &current,
-                "--",
-                &attempt.source,
-                &attempt.destination,
-            ])?
-            .stdout
-            .is_empty()
-        {
+        if !repo.changes_within(baseline, &current, &[&attempt.source, &attempt.destination])? {
             return Ok(());
         }
         // Keep other paths from an infrastructure publication; reverse only

@@ -1084,16 +1084,8 @@ fn unpublished_with_matching_payload(
         return Ok(false);
     }
     let indexed = repo.run(["--literal-pathspecs", "ls-files", "--", &conversion.source])?;
-    let recorded = repo.run([
-        "--literal-pathspecs",
-        "log",
-        "--all",
-        "-1",
-        "--format=%H",
-        "--",
-        &conversion.source,
-    ])?;
-    if !indexed.stdout.trim().is_empty() || !recorded.stdout.trim().is_empty() {
+    let recorded = repo.ever_recorded(&conversion.source)?;
+    if !indexed.stdout.trim().is_empty() || recorded {
         return Ok(false);
     }
     let parent = Path::new(&conversion.source)
