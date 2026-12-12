@@ -205,11 +205,6 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
         commands.iter().filter(names).count()
     };
     assert_eq!([named(&commands), named(&commands_of_git)], [1, 1]);
-    eprintln!(
-        "processes: {} and {}",
-        commands.len(),
-        commands_of_git.len()
-    );
 }
 
 #[cfg(unix)]
