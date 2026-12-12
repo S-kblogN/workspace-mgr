@@ -36,14 +36,30 @@ fn count(commands: &[Vec<String>], name: &str) -> usize {
 }
 
 /// Refreshes the checkout with the given backend choice and gives what the
-/// command printed and the `git` processes it started. No `GIT_` variable of
-/// whoever runs the tests reaches the command: with some of them every read
-/// goes to `git`, and the two runs could not differ.
+/// command printed and the `git` processes it started. No `GIT_` variable
+/// and no configuration of whoever runs the tests reaches the command: with
+/// some of them every read or every write goes to `git`, and the two runs
+/// could not differ.
 fn refresh_traced(
     checkout: &std::path::Path,
     backend: &str,
 ) -> (serde_json::Value, Vec<Vec<String>>) {
+    refresh_traced_as(checkout, backend, "")
+}
+
+/// [`refresh_traced`] for a user whose `.gitconfig` holds `settings`.
+fn refresh_traced_as(
+    checkout: &std::path::Path,
+    backend: &str,
+    settings: &str,
+) -> (serde_json::Value, Vec<Vec<String>>) {
     let trace = checkout.with_extension("trace.jsonl");
+    let home = checkout.with_extension("home");
+    std::fs::create_dir_all(&home).unwrap();
+    if !settings.is_empty() {
+        std::fs::write(home.join(".gitconfig"), settings).unwrap();
+        std::fs::write(home.join("extra.cfg"), "[extra]\n\tkey = value\n").unwrap();
+    }
     let mut command = binary_command();
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
@@ -53,6 +69,9 @@ fn refresh_traced(
     let output = command
         .arg("refresh")
         .current_dir(checkout)
+        .env("XDG_CONFIG_HOME", home.join("none"))
+        .env("HOME", home)
+        .env("TZ", "UTC")
         .env("WORKSPACE_MGR_FORMAT", "json")
         .env("WORKSPACE_MGR_GIT_BACKEND", backend)
         .env("GIT_TRACE2_EVENT", &trace)
@@ -160,6 +179,20 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
             && library.iter().sum::<usize>() < subprocess.iter().sum(),
         "the library answered no read: {library:?} against {subprocess:?}\n{commands:?}"
     );
+    // The configuration is listed once and no value is asked for after
+    // that; `git` is asked for the one value the refresh reads.
+    let asked = |commands: &[Vec<String>], form: &str| {
+        let form = |argv: &&Vec<String>| argv.iter().any(|arg| arg == form);
+        let config = |argv: &&Vec<String>| argv.iter().any(|arg| arg == "config");
+        commands.iter().filter(config).filter(form).count()
+    };
+    assert_eq!(count(&commands, "config"), 1, "{commands:?}");
+    assert_eq!(asked(&commands, "--list"), 1, "{commands:?}");
+    assert_eq!(count(&commands_of_git, "config"), 1, "{commands_of_git:?}");
+    assert_eq!(asked(&commands_of_git, "--bool"), 1, "{commands_of_git:?}");
+    // The branch is moved once, by `git` only when it is asked to.
+    let moves = [&commands, &commands_of_git].map(|commands| count(commands, "update-ref"));
+    assert_eq!(moves, [0, 1]);
 }
 
 #[cfg(unix)]
@@ -306,4 +339,51 @@ fn refresh_obeys_the_repositories_disabled_filemode_check() {
         std::fs::read_to_string(fixture.shared.join("file.txt")).unwrap(),
         "after\n"
     );
+}
+
+/// With an include in the user's configuration the library takes no
+/// listing, and `git` answers what would be read from it. The listing is
+/// still asked for once and not before every such answer.
+#[test]
+fn refresh_asks_once_for_a_configuration_listing_it_cannot_use() {
+    let including = [
+        "[include]\n\tpath = extra.cfg\n",
+        "[includeIf \"gitdir:~/work/\"]\n\tpath = extra.cfg\n",
+    ];
+    for settings in including {
+        let fixture = managed_fixture();
+        std::fs::write(fixture.seed.join("file.txt"), "before\n").unwrap();
+        fixture.commit_seed("Add a file");
+        fixture.clone_shared();
+        let forced = fixture.root.join("forced");
+        let clone = [
+            "clone",
+            fixture.remote.to_str().unwrap(),
+            forced.to_str().unwrap(),
+        ];
+        command(&fixture.root, "git", clone);
+        configure_git(&forced);
+        std::fs::write(fixture.seed.join("file.txt"), "after\n").unwrap();
+        fixture.commit_seed("Change the file");
+
+        let (refreshed, commands) = refresh_traced_as(&fixture.shared, "auto", settings);
+        let (_, commands_of_git) = refresh_traced_as(&forced, "git", settings);
+        assert_eq!(refreshed["status"], "updated");
+        let listings = |commands: &[Vec<String>]| {
+            let listing = |argv: &&Vec<String>| argv.iter().any(|arg| arg == "--list");
+            commands.iter().filter(listing).count()
+        };
+        assert_eq!(listings(&commands), 1, "{settings}: {commands:?}");
+        assert_eq!(listings(&commands_of_git), 0, "{settings}");
+        // Reads that need no configuration are still made in the process.
+        assert!(
+            commands.len() <= commands_of_git.len() + 1,
+            "{settings}: {} against {}: {commands:?}",
+            commands.len(),
+            commands_of_git.len()
+        );
+        // More than one answer came from `git` for want of the listing.
+        let answered = ["config", "remote"].map(|name| count(&commands, name));
+        assert!(answered[0] >= 2 && answered[1] >= 1, "{commands:?}");
+    }
 }

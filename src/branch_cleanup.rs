@@ -472,10 +472,8 @@ fn remote_default(repo: &GitRepo, remote: &str) -> Result<String> {
 }
 
 fn validate_push_destination(repo: &GitRepo, remote: &str) -> Result<()> {
-    let fetch = repo.run(["remote", "get-url", remote])?.stdout;
-    let pushes = repo
-        .run(["remote", "get-url", "--push", "--all", remote])?
-        .stdout;
+    let fetch = repo.remote_urls(remote, false, false)?.stdout;
+    let pushes = repo.remote_urls(remote, true, true)?.stdout;
     let urls = pushes
         .lines()
         .filter(|url| !url.is_empty())
@@ -504,7 +502,7 @@ fn hosting_repository(repo: &GitRepo, remote: &str) -> Result<Option<HostingRepo
             path: "owner/archive-fixture".into(),
         }));
     }
-    let url = repo.run(["remote", "get-url", remote])?.stdout;
+    let url = repo.remote_urls(remote, false, false)?.stdout;
     let raw = url.trim();
     let (host, path) = if let Some((_, value)) = raw.split_once("://") {
         let (authority, path) = value

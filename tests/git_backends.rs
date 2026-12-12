@@ -1,0 +1,1199 @@
+//! The commands that write refs and objects, run once with every query sent
+//! to `git` and once with the Git library asked first: what they print and
+//! what they leave in the repositories has to be the same.
+
+#![cfg(all(unix, feature = "test-storage"))]
+
+mod common;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use common::binary_command;
+use sha2::{Digest, Sha256};
+
+/// `library` asks the library first for every query it has a body for,
+/// `auto` is what a user gets.
+const BACKENDS: [&str; 3] = ["git", "library", "auto"];
+/// The `git` process that stores an object given on its input.
+const STORED: [&str; 3] = ["hash-object", "-w", "--stdin"];
+/// For the longer scenarios.
+const TWO: [&str; 2] = ["git", "library"];
+/// The date of every commit the fixtures make, far from the time of a run.
+const FIXED: &str = "1700000000 +0000";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Home {
+    /// No configuration of a user; the identity comes from the environment.
+    Empty,
+    /// A user's configuration with settings the library leaves to `git`.
+    Foreign,
+}
+
+/// One run of a scenario. Every run works below the same path, so nothing
+/// that holds a path differs between the runs.
+struct Run {
+    base: PathBuf,
+    root: PathBuf,
+    backend: &'static str,
+    format: &'static str,
+    home: Home,
+    started: u64,
+    said: RefCell<Vec<String>>,
+}
+
+impl Run {
+    fn environment(&self, command: &mut Command) {
+        for (name, _) in std::env::vars_os() {
+            let inherited = name.to_string_lossy();
+            if inherited.starts_with("GIT_") || inherited == "WORKSPACE_MGR_GIT_BACKEND" {
+                command.env_remove(&name);
+            }
+        }
+        let home = match self.home {
+            Home::Empty => self.base.join("home-empty"),
+            Home::Foreign => self.base.join("home-foreign"),
+        };
+        command
+            .env("XDG_CONFIG_HOME", home.join("none"))
+            .env("HOME", home)
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C");
+        if self.home == Home::Empty {
+            command
+                .env("GIT_AUTHOR_NAME", "Twin Author")
+                .env("GIT_AUTHOR_EMAIL", "author@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Twin Committer")
+                .env("GIT_COMMITTER_EMAIL", "committer@example.invalid");
+        }
+    }
+
+    fn git_output(&self, cwd: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new("git");
+        self.environment(&mut command);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_DATE", FIXED)
+            .env("GIT_COMMITTER_DATE", FIXED)
+            .output()
+            .expect("run git")
+    }
+
+    /// Runs `git` for the fixture, with the fixed date.
+    fn git(&self, cwd: &Path, args: &[&str]) -> String {
+        let output = self.git_output(cwd, args);
+        assert!(
+            output.status.success(),
+            "git {args:?} failed in {}\n{}",
+            cwd.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn command(&self, cwd: &Path, args: &[&str], more: &[(&str, &str)]) -> Output {
+        let mut command = binary_command();
+        self.environment(&mut command);
+        if self.backend != "auto" {
+            command.env("WORKSPACE_MGR_GIT_BACKEND", self.backend);
+        }
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("WORKSPACE_MGR_FORMAT", "json")
+            .env(
+                "GIT_TRACE2_EVENT",
+                self.base.join(format!("trace-{}", self.backend)),
+            )
+            .envs(more.iter().copied())
+            .output()
+            .expect("run workspace-mgr")
+    }
+
+    /// Runs workspace-mgr with the backend of this run and notes what it
+    /// printed and how it ended.
+    fn workspace_with(&self, cwd: &Path, args: &[&str], more: &[(&str, &str)]) -> Output {
+        let output = self.command(cwd, args, more);
+        self.said.borrow_mut().push(format!(
+            "{args:?}\nexit {:?}\nstdout:\n{}stderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        output
+    }
+
+    fn workspace(&self, cwd: &Path, args: &[&str]) -> serde_json::Value {
+        let output = self.workspace_with(cwd, args, &[]);
+        assert!(
+            output.status.success(),
+            "{} run: {args:?} failed\n{}",
+            self.backend,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("JSON output")
+    }
+
+    /// A command that has to be refused; its error text.
+    fn refused(&self, cwd: &Path, args: &[&str], more: &[(&str, &str)]) -> String {
+        let output = self.workspace_with(cwd, args, more);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{} run: {args:?}\n{}",
+            self.backend,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn init(&self, name: &str, bare: bool) -> PathBuf {
+        let path = self.path(name);
+        let format = format!("--object-format={}", self.format);
+        let mut args = vec!["init", "-q", "-b", "main", &format];
+        if bare {
+            args.push("--bare");
+        }
+        args.push(path.to_str().unwrap());
+        self.git(&self.root, &args);
+        path
+    }
+
+    fn settle(&self, repo: &Path) {
+        for (key, value) in [
+            ("commit.gpgsign", "false"),
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+        ] {
+            self.git(repo, &["config", key, value]);
+        }
+    }
+
+    /// A bare `remote.git`, a `seed` checkout that pushed one commit to
+    /// it, and after [`Self::clone_shared`] the checkout `shared`.
+    fn fixture(&self) -> (PathBuf, PathBuf) {
+        let remote = self.init("remote.git", true);
+        let seed = self.init("seed", false);
+        self.settle(&seed);
+        std::fs::write(seed.join("README.md"), "base\n").unwrap();
+        self.git(&seed, &["add", "README.md"]);
+        self.git(&seed, &["commit", "-q", "-m", "Initial main"]);
+        self.git(
+            &seed,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        self.git(&seed, &["push", "-q", "-u", "origin", "main"]);
+        (remote, seed)
+    }
+
+    fn commit_seed(&self, message: &str) {
+        let seed = self.path("seed");
+        self.git(&seed, &["add", "-A"]);
+        self.git(&seed, &["commit", "-q", "-m", message]);
+        self.git(&seed, &["push", "-q", "origin", "main"]);
+    }
+
+    fn clone_shared(&self) -> PathBuf {
+        let shared = self.path("shared");
+        let remote = self.path("remote.git");
+        self.git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                shared.to_str().unwrap(),
+            ],
+        );
+        self.settle(&shared);
+        shared
+    }
+
+    /// A managed repository with its shared checkout.
+    fn managed(&self) -> PathBuf {
+        let (_, seed) = self.fixture();
+        self.workspace(&seed, &["manage"]);
+        self.commit_seed("Add workspace policy");
+        self.clone_shared()
+    }
+
+    /// The commits this run made at the time it ran, each under a name
+    /// that does not depend on that time: its tree, its parents by such
+    /// names, who made it and its message.
+    fn commits(&self, repo: &Path) -> BTreeMap<String, String> {
+        let listed = self.git(repo, &["cat-file", "--batch-all-objects", "--batch-check"]);
+        let ids: Vec<&str> = listed
+            .lines()
+            .filter(|line| line.contains(" commit "))
+            .filter_map(|line| line.split(' ').next())
+            .collect();
+        let mut raw = BTreeMap::new();
+        for id in &ids {
+            raw.insert(
+                (*id).to_owned(),
+                self.git(repo, &["cat-file", "commit", id]),
+            );
+        }
+        let mut names = BTreeMap::new();
+        for id in ids {
+            self.name_commit(id, &raw, &mut names);
+        }
+        names.retain(|id, name| id != name);
+        names
+    }
+
+    fn name_commit(
+        &self,
+        id: &str,
+        raw: &BTreeMap<String, String>,
+        names: &mut BTreeMap<String, String>,
+    ) -> String {
+        if let Some(name) = names.get(id) {
+            return name.clone();
+        }
+        let Some(text) = raw.get(id) else {
+            return id.to_owned();
+        };
+        let (head, message) = text.split_once("\n\n").unwrap_or((text, ""));
+        let mut timed = false;
+        let mut stable = String::new();
+        for line in head.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "parent" => {
+                    stable.push_str(&format!("parent {}\n", self.name_commit(value, raw, names)))
+                }
+                "author" | "committer" => {
+                    let mut parts = value.rsplitn(3, ' ');
+                    let zone = parts.next().unwrap_or_default();
+                    let seconds: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let who = parts.next().unwrap_or_default();
+                    if seconds >= self.started {
+                        timed = true;
+                        stable.push_str(&format!("{key} {who} T {zone}\n"));
+                    } else {
+                        stable.push_str(&format!("{line}\n"));
+                    }
+                }
+                _ => stable.push_str(&format!("{line}\n")),
+            }
+        }
+        let depends = timed || stable.contains("parent commit-");
+        let name = if depends {
+            let mut message = message.to_owned();
+            for (other, name) in names.iter() {
+                message = message.replace(other, name);
+            }
+            let digest = Sha256::digest(format!("{stable}\n{message}").as_bytes());
+            let hex: String = digest
+                .iter()
+                .take(8)
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            format!("commit-{hex}")
+        } else {
+            id.to_owned()
+        };
+        names.insert(id.to_owned(), name.clone());
+        name
+    }
+
+    /// The seconds of a reflog line written during this run, replaced.
+    fn untimed(&self, line: &str) -> String {
+        let (head, message) = match line.split_once('\t') {
+            Some((head, message)) => (head, Some(message)),
+            None => (line, None),
+        };
+        let mut parts: Vec<&str> = head.rsplitn(3, ' ').collect();
+        parts.reverse();
+        let head = match parts.as_slice() {
+            [who, seconds, zone]
+                if seconds
+                    .parse::<u64>()
+                    .is_ok_and(|seconds| seconds >= self.started) =>
+            {
+                format!("{who} T {zone}")
+            }
+            _ => head.to_owned(),
+        };
+        match message {
+            Some(message) => format!("{head}\t{message}"),
+            None => head,
+        }
+    }
+
+    fn files_below(directory: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                Self::files_below(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+
+    /// What the run left in one repository, by what it is.
+    fn state_of(&self, name: &str, state: &mut BTreeMap<String, String>) {
+        let repo = self.path(name);
+        if !repo.exists() {
+            return;
+        }
+        let git_dir = PathBuf::from(self.git(&repo, &["rev-parse", "--absolute-git-dir"]).trim());
+        let commits = self.commits(&repo);
+        let stable = |text: &str| {
+            let mut text = text.to_owned();
+            for (id, name) in &commits {
+                text = text.replace(id, name);
+            }
+            text
+        };
+        let mut note = |key: &str, value: String| {
+            state.insert(format!("{name}: {key}"), stable(&value));
+        };
+        note(
+            "refs",
+            self.git(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname) %(objecttype) %(symref)",
+                ],
+            ),
+        );
+        let mut objects: Vec<String> =
+            stable(&self.git(&repo, &["cat-file", "--batch-all-objects", "--batch-check"]))
+                .lines()
+                .map(|line| match line.split_once(" commit ") {
+                    // The size of a commit depends on the digits of its time.
+                    Some((commit, _)) if commit.starts_with("commit-") => {
+                        format!("{commit} commit")
+                    }
+                    _ => line.to_owned(),
+                })
+                .collect();
+        objects.sort();
+        note("objects", objects.join("\n"));
+        for (id, commit) in &commits {
+            let tree = self.git(&repo, &["rev-parse", &format!("{id}^{{tree}}")]);
+            let message = self.git(
+                &repo,
+                &["log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", id],
+            );
+            note(commit, format!("tree {tree}{message}"));
+        }
+        let mut files = Vec::new();
+        Self::files_below(&git_dir, &mut files);
+        files.sort();
+        let mut left = Vec::new();
+        for file in files {
+            let inside = file
+                .strip_prefix(&git_dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let last = file.file_name().unwrap().to_string_lossy().into_owned();
+            let object_scrap = inside.starts_with("objects/")
+                && (last.starts_with(".tmp") || last.starts_with("tmp_"));
+            if last.ends_with(".lock") || object_scrap {
+                left.push(inside);
+            } else if inside == "packed-refs"
+                || inside == "HEAD"
+                || inside.ends_with("/HEAD") && inside.starts_with("worktrees/")
+            {
+                note(
+                    &inside,
+                    String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned(),
+                );
+            } else if inside.starts_with("logs/") || inside.contains("/logs/") {
+                let lines: Vec<String> = String::from_utf8_lossy(&std::fs::read(&file).unwrap())
+                    .lines()
+                    .map(|line| self.untimed(line))
+                    .collect();
+                note(&inside, lines.join("\n"));
+            }
+        }
+        note("left over", left.join("\n"));
+        if self
+            .git(&repo, &["rev-parse", "--is-bare-repository"])
+            .trim()
+            == "false"
+        {
+            note("index", self.git(&repo, &["ls-files", "--stage"]));
+            note("status", self.git(&repo, &["status", "--porcelain"]));
+        }
+    }
+
+    /// Everything that is compared between the runs.
+    fn state(&self) -> BTreeMap<String, String> {
+        let mut state = BTreeMap::new();
+        let mut names: Vec<String> = std::fs::read_dir(&self.root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry.path().join("HEAD").exists() || entry.path().join(".git").exists()
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let mut every = BTreeMap::new();
+        for name in &names {
+            self.state_of(name, &mut state);
+            every.extend(self.commits(&self.path(name)));
+        }
+        for (step, said) in self.said.borrow().iter().enumerate() {
+            let mut said = said.clone();
+            for (id, name) in &every {
+                said = said.replace(id, name);
+            }
+            state.insert(format!("command {step:02}"), said);
+        }
+        state
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn foreign_home(home: &Path) {
+    let hooks = home.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(home.join("more.config"), "[core]\n\tabbrev = 12\n").unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[core]\n\thooksPath = {}\n\tlogAllRefUpdates = false\n\tfsync = all\n\
+             [url \"x\"]\n\tinsteadOf = y\n\
+             [user]\n\tname = \"  Spaced Name  \"\n\temail = spaced@example.invalid\n\
+             [includeIf \"gitdir:/\"]\n\tpath = more.config\n",
+            hooks.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// Runs `scenario` once per backend choice and asserts that the runs said
+/// and left the same. Gives the state of the `git` run.
+fn compare(format: &'static str, home: Home, scenario: fn(&Run)) -> Compared {
+    compare_under(&BACKENDS, format, home, scenario)
+}
+
+/// [`compare`] for the backend choices named, the first of which is `git`.
+fn compare_under(
+    backends: &[&'static str],
+    format: &'static str,
+    home: Home,
+    scenario: fn(&Run),
+) -> Compared {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    std::fs::create_dir(base.join("home-empty")).unwrap();
+    foreign_home(&base.join("home-foreign"));
+    let mut states = Vec::new();
+    for backend in backends.iter().copied() {
+        let root = base.join("w");
+        std::fs::create_dir(&root).unwrap();
+        let run = Run {
+            base: base.clone(),
+            root: root.clone(),
+            backend,
+            format,
+            home,
+            started: now(),
+            said: RefCell::default(),
+        };
+        scenario(&run);
+        states.push(run.state());
+        // The next run works below the same path.
+        std::fs::rename(&root, base.join(format!("done-{backend}"))).unwrap();
+    }
+    let started = backends
+        .iter()
+        .map(|backend| (*backend, started(&base.join(format!("trace-{backend}")))))
+        .collect();
+    let git = states.remove(0);
+    for (backend, state) in backends[1..].iter().zip(states) {
+        let keys: std::collections::BTreeSet<&String> = git.keys().chain(state.keys()).collect();
+        let differing: Vec<String> = keys
+            .into_iter()
+            .filter(|key| git.get(*key) != state.get(*key))
+            .map(|key| {
+                format!(
+                    "== {key}\n-- git\n{}\n-- {backend}\n{}",
+                    git.get(key).map_or("(none)", String::as_str),
+                    state.get(key).map_or("(none)", String::as_str)
+                )
+            })
+            .collect();
+        assert!(
+            differing.is_empty(),
+            "the {backend} run differs from the git run:\n{}",
+            differing.join("\n")
+        );
+    }
+    for (key, value) in &git {
+        if key.ends_with(": left over") {
+            assert_eq!(value, "", "{key}");
+        }
+    }
+    Compared {
+        state: git,
+        started,
+    }
+}
+
+/// What the runs agreed on, and the `git` processes the commands of each
+/// run started.
+struct Compared {
+    state: BTreeMap<String, String>,
+    started: Vec<(&'static str, Vec<Vec<String>>)>,
+}
+
+impl Compared {
+    /// How many `git` processes of each run had all of `words` among
+    /// their arguments, in the order the runs were made.
+    fn counts(&self, words: &[&str]) -> Vec<usize> {
+        let asked =
+            |argv: &&Vec<String>| words.iter().all(|word| argv.contains(&(*word).to_owned()));
+        self.started
+            .iter()
+            .map(|(_, started)| started.iter().filter(asked).count())
+            .collect()
+    }
+}
+
+/// The arguments of every `git` process in the trace Git wrote.
+fn started(trace: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "start")
+        .filter_map(|event| {
+            let argv = event["argv"].as_array()?;
+            Some(
+                argv.iter()
+                    .filter_map(|arg| arg.as_str().map(str::to_owned))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn lines<'a>(state: &'a BTreeMap<String, String>, key: &str) -> Vec<&'a str> {
+    state
+        .get(key)
+        .unwrap_or_else(|| panic!("no {key} in {:?}", state.keys()))
+        .lines()
+        .collect()
+}
+
+const TASK: &str = "20260829-170100-twin-task";
+
+fn create_task(run: &Run, shared: &Path) -> PathBuf {
+    run.workspace(
+        shared,
+        &[
+            "task",
+            "create",
+            "twin-task",
+            "--title",
+            "Twin task",
+            "--purpose",
+            "Compare the backends.",
+            "--timestamp",
+            "20260829-170100",
+        ],
+    );
+    shared.join(TASK)
+}
+
+fn publish_twice(run: &Run) {
+    let shared = run.managed();
+    let task = create_task(run, &shared);
+    std::fs::write(task.join("record.md"), "# Record\n\nFirst result.\n").unwrap();
+    std::fs::write(task.join("result.txt"), "one\n").unwrap();
+    let first = run.workspace(&task, &["publish", "-m", "Publish the task"]);
+    assert_eq!(first["status"], "pushed");
+    std::fs::write(task.join("result.txt"), "two\n").unwrap();
+    let second = run.workspace(&task, &["publish", "-m", "Publish it again"]);
+    assert_eq!(second["status"], "pushed");
+    assert_eq!(run.workspace(&task, &["plan"])["status"], "no_changes");
+}
+
+#[test]
+fn a_task_is_created_and_published_twice_alike() {
+    let compared = compare("sha1", Home::Empty, publish_twice);
+    let state = &compared.state;
+    // Created, then moved by each publication.
+    let branch = lines(state, "shared: logs/refs/heads/codex/twin-task");
+    assert_eq!(branch.len(), 3, "{branch:?}");
+    assert!(branch[0].ends_with(&format!("\tworkspace-mgr task create {TASK}")));
+    assert!(branch[1].contains("Twin Committer <committer@example.invalid> T +0000"));
+    assert!(branch[2].ends_with(&format!("\tworkspace-mgr publish for {TASK}")));
+    // The push itself moved the ref the publication then records, so
+    // recording it writes the value that is there and notes nothing.
+    let pushed = lines(state, "shared: logs/refs/remotes/origin/codex/twin-task");
+    assert_eq!(pushed.len(), 2, "{pushed:?}");
+    assert!(pushed.iter().all(|line| line.ends_with("\tupdate by push")));
+    // One update for the new branch and two for each publication.
+    assert_eq!(compared.counts(&["update-ref"]), [5, 0, 0]);
+}
+
+fn publish_infrastructure(run: &Run) {
+    let shared = run.managed();
+    let created = run.workspace(
+        &shared,
+        &[
+            "task",
+            "create",
+            "shared-policy",
+            "--kind",
+            "infrastructure",
+            "--title",
+            "Shared policy",
+            "--purpose",
+            "Update one repository-wide policy file.",
+            "--scope",
+            "shared-policy.md",
+            "--scope-note",
+            "The user requested this repository-wide policy change.",
+        ],
+    );
+    let manifest = created["manifest"].as_str().unwrap().to_owned();
+    std::fs::write(shared.join("shared-policy.md"), "shared policy\n").unwrap();
+    let publish = [
+        "publish",
+        "--manifest",
+        &manifest,
+        "-m",
+        "Publish shared policy",
+    ];
+    assert_eq!(run.workspace(&shared, &publish)["status"], "pushed");
+    std::fs::remove_file(shared.join("shared-policy.md")).unwrap();
+    let remove = [
+        "publish",
+        "--manifest",
+        &manifest,
+        "-m",
+        "Remove shared policy",
+    ];
+    assert_eq!(run.workspace(&shared, &remove)["status"], "pushed");
+}
+
+#[test]
+fn an_infrastructure_task_is_published_from_the_shared_checkout_alike() {
+    let compared = compare_under(&TWO, "sha1", Home::Empty, publish_infrastructure);
+    let state = &compared.state;
+    let branch = lines(state, "shared: logs/refs/heads/codex/infra-shared-policy");
+    assert_eq!(branch.len(), 3, "{branch:?}");
+    // The shared checkout stays on its branch, which no publication moves.
+    assert_eq!(lines(state, "shared: logs/HEAD").len(), 1);
+    assert_eq!(compared.counts(&["update-ref"]), [5, 0]);
+}
+
+/// A task published from a linked work tree, which has to be on another
+/// branch than the task's: workspace-mgr publishes to no branch that is
+/// checked out.
+fn publish_from_a_linked_work_tree(run: &Run) {
+    let shared = run.managed();
+    let task = create_task(run, &shared);
+    let linked = run.path("linked");
+    let add = [
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+    ];
+    run.git(&shared, &add);
+    let checked_out = run.path("checked-out");
+    let add = [
+        "worktree",
+        "add",
+        "-q",
+        checked_out.to_str().unwrap(),
+        "codex/twin-task",
+    ];
+    run.git(&shared, &add);
+    let refusal = run.refused(
+        &task,
+        &["publish", "-m", "Publish to a checked-out branch"],
+        &[],
+    );
+    assert!(
+        refusal.contains("is checked out in a worktree"),
+        "{refusal}"
+    );
+    run.git(
+        &shared,
+        &["worktree", "remove", checked_out.to_str().unwrap()],
+    );
+    std::fs::rename(&task, linked.join(TASK)).unwrap();
+    let task = linked.join(TASK);
+    std::fs::write(
+        task.join("record.md"),
+        "# Record\n\nFrom a linked work tree.\n",
+    )
+    .unwrap();
+    let elsewhere = [
+        "--allow-non-shared-head",
+        "--scope-note",
+        "The user asked for a publication from this work tree.",
+    ];
+    let publish = |message| [&["publish", "-m", message][..], &elsewhere[..]].concat();
+    run.workspace(&task, &publish("Publish from a linked work tree"));
+    std::fs::write(task.join("result.txt"), "again\n").unwrap();
+    run.workspace(&task, &publish("Publish from there again"));
+}
+
+#[test]
+fn a_task_is_published_from_a_linked_work_tree_alike() {
+    let compared = compare_under(&TWO, "sha1", Home::Empty, publish_from_a_linked_work_tree);
+    let state = &compared.state;
+    // The work tree's own `HEAD` names no branch and is not moved.
+    assert_eq!(lines(state, "shared: worktrees/linked/logs/HEAD").len(), 1);
+    let branch = lines(state, "shared: logs/refs/heads/codex/twin-task");
+    assert_eq!(branch.len(), 3, "{branch:?}");
+    assert!(branch[2].ends_with(&format!("\tworkspace-mgr publish for {TASK}")));
+    assert_eq!(compared.counts(&["update-ref"]), [5, 0]);
+}
+
+/// A refresh that moves the branch the checkout is on, one that fails after
+/// it moved the branch and puts it back, and the retry.
+fn refresh_and_roll_back(run: &Run) {
+    let (remote, seed) = run.fixture();
+    run.workspace(&seed, &["manage"]);
+    run.commit_seed("Manage a Git-only repository");
+    let shared = run.clone_shared();
+
+    std::fs::write(seed.join("plain.txt"), "plain\n").unwrap();
+    run.commit_seed("Add a plain file");
+    assert_eq!(run.workspace(&shared, &["refresh"])["status"], "updated");
+
+    let created = run.workspace(
+        &seed,
+        &[
+            "task",
+            "create",
+            "enable-storage",
+            "--kind",
+            "infrastructure",
+            "--title",
+            "Enable native storage",
+            "--purpose",
+            "Introduce native storage to an existing Git-only repository",
+            "--scope",
+            ".workspace-mgr.toml",
+            "--scope",
+            "assets",
+            "--scope-note",
+            "The user requested storage configuration and its first retained asset",
+        ],
+    );
+    let manifest = created["manifest"].as_str().unwrap().to_owned();
+    let storage = run.path("native-storage");
+    run.workspace(&seed, &["manage", "--s3-url", storage.to_str().unwrap()]);
+    std::fs::create_dir(seed.join("assets")).unwrap();
+    std::fs::write(seed.join("assets/model.bin"), b"the first asset\0\r\n").unwrap();
+    run.workspace(
+        &seed,
+        &[
+            "storage",
+            "set",
+            "assets/model.bin",
+            "--manifest",
+            &manifest,
+            "--to",
+            "s3",
+            "--reason",
+            "Keep this opaque asset in native storage",
+        ],
+    );
+    let published = run.workspace(
+        &seed,
+        &[
+            "publish",
+            "--manifest",
+            &manifest,
+            "-m",
+            "Enable native storage",
+        ],
+    );
+    let incoming = published["commit_oid"].as_str().unwrap();
+    run.git(&remote, &["update-ref", "refs/heads/main", incoming]);
+
+    let hook = run.path("fail-hydration");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nif [ \"$1\" = checkout ]; then\n  echo 'forced hydration failure' >&2\n  exit 9\nfi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hooked = [("WORKSPACE_MGR_TEST_STORAGE_HOOK", hook.to_str().unwrap())];
+    let refusal = run.refused(&shared, &["refresh"], &hooked);
+    assert!(refusal.contains("rolled back"), "{refusal}");
+    assert_eq!(run.workspace(&shared, &["refresh"])["status"], "updated");
+}
+
+#[test]
+fn a_refresh_moves_the_branch_and_rolls_it_back_alike() {
+    let compared = compare("sha1", Home::Empty, refresh_and_roll_back);
+    let state = &compared.state;
+    let head = lines(state, "shared: logs/HEAD");
+    let branch = lines(state, "shared: logs/refs/heads/main");
+    let told: Vec<&str> = head
+        .iter()
+        .map(|line| line.split_once('\t').map_or("", |(_, message)| message))
+        .collect();
+    assert_eq!(
+        told[1..],
+        [
+            "workspace-mgr refresh from origin/main",
+            "workspace-mgr refresh from origin/main",
+            "workspace-mgr refresh rollback",
+            "workspace-mgr refresh from origin/main",
+        ],
+        "{head:?}"
+    );
+    // `git` notes an update of the branch `HEAD` names in both reflogs.
+    assert_eq!(head[1..], branch[1..]);
+    // Four by the refreshes, three by the task that made the commit.
+    assert_eq!(compared.counts(&["update-ref"]), [7, 0, 0]);
+    assert_eq!(compared.counts(&STORED), [3, 0, 0]);
+    assert_eq!(compared.counts(&["remote", "get-url"]), [2, 0, 0]);
+}
+
+const SOURCE: &str = "20260712-120000-completed";
+
+/// An archive whose push the remote rejects is cancelled: the task branch
+/// is put back, once to the commit it had and once by a new commit.
+fn cancel_an_archive(run: &Run) {
+    let (remote, seed) = run.fixture();
+    run.workspace(&seed, &["manage"]);
+    run.commit_seed("Initialize");
+    run.git(&seed, &["switch", "-q", "-c", "codex/completed"]);
+    let task = seed.join(SOURCE);
+    std::fs::create_dir(&task).unwrap();
+    std::fs::write(
+        task.join(".workspace-mgr-task.toml"),
+        format!(
+            "schema_version = 2\nkind = \"deliverable\"\nid = \"{SOURCE}\"\nslug = \"completed\"\n\
+             path = \"{SOURCE}\"\nbranch = \"codex/completed\"\ntitle = \"Completed task\"\n\
+             purpose = \"Retain results\"\nadditional_scopes = []\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(task.join("README.md"), "# Completed\n").unwrap();
+    std::fs::write(task.join("record.md"), "Retained the results.\n").unwrap();
+    std::fs::write(task.join("result.md"), "original result\n").unwrap();
+    run.git(&seed, &["add", SOURCE]);
+    run.git(&seed, &["commit", "-q", "-m", "Complete task"]);
+    let head = run.git(&seed, &["rev-parse", "HEAD"]).trim().to_owned();
+    run.git(&seed, &["push", "-q", "origin", "codex/completed"]);
+    run.git(&seed, &["switch", "-q", "main"]);
+    run.git(&seed, &["merge", "-q", "--squash", "codex/completed"]);
+    run.git(&seed, &["commit", "-q", "-m", "Merge completed task"]);
+    let merge = run.git(&seed, &["rev-parse", "HEAD"]).trim().to_owned();
+    run.git(&seed, &["push", "-q", "origin", "main"]);
+    let shared = run.clone_shared();
+    let rows = serde_json::json!([{
+        "number": 1, "url": "https://example.invalid/owner/repo/pull/1", "state": "MERGED",
+        "mergedAt": "2026-07-12T20:00:00Z", "mergeCommit": {"oid": merge},
+        "headRefName": "codex/completed", "headRefOid": head, "baseRefName": "main",
+        "isCrossRepository": false
+    }]);
+    let gh = run.path("fake-gh");
+    std::fs::write(
+        &gh,
+        format!("#!/usr/bin/env python3\nprint({:?})\n", rows.to_string()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let with_gh = [("WORKSPACE_MGR_TEST_GH", gh.to_str().unwrap())];
+    let created = run.workspace(
+        &shared,
+        &[
+            "task",
+            "create",
+            "archive-test",
+            "--kind",
+            "infrastructure",
+            "--title",
+            "Archive tasks",
+            "--purpose",
+            "Test cancel",
+            "--scope",
+            SOURCE,
+            "--scope",
+            "2026/07/20260712-120000-completed",
+            "--scope",
+            "README.md",
+            "--scope-note",
+            "User requested archive and scoped infrastructure edit",
+        ],
+    );
+    let manifest = created["manifest"].as_str().unwrap().to_owned();
+    let archive = ["archive", SOURCE, "--manifest", &manifest];
+    let cancel = ["archive", SOURCE, "--manifest", &manifest, "--cancel"];
+    let publish = [
+        "publish",
+        "--manifest",
+        &manifest,
+        "-m",
+        "Archive completed task",
+    ];
+    let hook = remote.join("hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Only the archive is in the rejected commit: the branch goes back to
+    // the commit it had.
+    assert!(
+        run.workspace_with(&shared, &archive, &with_gh)
+            .status
+            .success()
+    );
+    let rejected = run.refused(&shared, &publish, &with_gh);
+    assert!(rejected.contains("failed to push"), "{rejected}");
+    assert!(
+        run.workspace_with(&shared, &cancel, &with_gh)
+            .status
+            .success()
+    );
+
+    // Other work is in the rejected commit too: a new commit takes the
+    // archive out of it.
+    assert!(
+        run.workspace_with(&shared, &archive, &with_gh)
+            .status
+            .success()
+    );
+    std::fs::write(shared.join("README.md"), "other approved work\n").unwrap();
+    let rejected = run.refused(&shared, &publish, &with_gh);
+    assert!(rejected.contains("failed to push"), "{rejected}");
+    assert!(
+        run.workspace_with(&shared, &cancel, &with_gh)
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn a_cancelled_archive_puts_the_branch_back_alike() {
+    let compared = compare_under(&TWO, "sha1", Home::Empty, cancel_an_archive);
+    let state = &compared.state;
+    let branch = lines(state, "shared: logs/refs/heads/codex/infra-archive-test");
+    // Created, published, put back, published, undone by a new commit; a
+    // restoring update has no message.
+    assert_eq!(branch.len(), 5, "{branch:?}");
+    assert!(
+        !branch[2].contains('\t') && !branch[4].contains('\t'),
+        "{branch:?}"
+    );
+    assert_eq!(compared.counts(&["update-ref"]), [5, 0]);
+    assert_eq!(compared.counts(&STORED), [6, 0]);
+}
+
+/// The task directory cannot be made, after the branch was: the branch is
+/// removed again, by `git` whatever the backend.
+fn fail_after_the_branch(run: &Run) {
+    let shared = run.managed();
+    // The first task leaves what every later command needs below the
+    // checkout.
+    run.workspace(
+        &shared,
+        &[
+            "task",
+            "create",
+            "earlier",
+            "--title",
+            "Earlier task",
+            "--purpose",
+            "Come first.",
+            "--timestamp",
+            "20260829-170000",
+        ],
+    );
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let output = run.workspace_with(
+        &shared,
+        &[
+            "task",
+            "create",
+            "twin-task",
+            "--title",
+            "Twin task",
+            "--purpose",
+            "Compare the backends.",
+            "--timestamp",
+            "20260829-170100",
+        ],
+        &[],
+    );
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_task_creation_that_fails_removes_its_branch_alike() {
+    let compared = compare("sha1", Home::Empty, fail_after_the_branch);
+    let state = &compared.state;
+    let said = &state["command 02"];
+    assert!(
+        said.contains(TASK) && said.contains("ermission denied"),
+        "{said}"
+    );
+    assert!(
+        !state["shared: refs"].contains("codex/twin-task"),
+        "{state:?}"
+    );
+    assert!(!state.contains_key("shared: logs/refs/heads/codex/twin-task"));
+    // The branch that failed is made by the library and removed by `git`.
+    assert_eq!(compared.counts(&["update-ref"]), [3, 1, 1]);
+    assert_eq!(compared.counts(&["update-ref", "-d"]), [1, 1, 1]);
+}
+
+/// Where object ids have 64 digits `git` refuses the 40 zeros that stand
+/// for "no such branch", as it did before the library was asked.
+fn create_with_long_ids(run: &Run) {
+    let shared = run.managed();
+    let output = run.workspace_with(
+        &shared,
+        &[
+            "task",
+            "create",
+            "twin-task",
+            "--title",
+            "Twin task",
+            "--purpose",
+            "Compare the backends.",
+            "--timestamp",
+            "20260829-170100",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn a_task_creation_fails_alike_where_ids_are_longer() {
+    let compared = compare("sha256", Home::Empty, create_with_long_ids);
+    let state = &compared.state;
+    let said = &state["command 01"];
+    assert!(
+        said.contains("0000000000000000000000000000000000000000"),
+        "{said}"
+    );
+    assert!(!state["shared: refs"].contains("codex/twin-task"));
+    assert_eq!(compared.counts(&["update-ref"]), [1, 1, 1]);
+}
+
+/// With the settings of [`foreign_home`] the library leaves every write to
+/// `git`, so the runs have to agree.
+#[test]
+fn a_user_configuration_the_library_leaves_to_git_changes_nothing() {
+    let compared = compare("sha1", Home::Foreign, publish_twice);
+    let state = &compared.state;
+    // The user turned the reflogs off, and `git` strips the name.
+    assert!(!state.contains_key("shared: logs/refs/heads/codex/twin-task"));
+    let commit = state
+        .iter()
+        .find(|(key, _)| key.starts_with("shared: commit-"))
+        .map(|(_, value)| value.clone())
+        .unwrap();
+    assert_eq!(compared.counts(&["update-ref"]), [5, 5, 5]);
+    assert!(
+        commit.contains("\nSpaced Name <spaced@example.invalid>\n"),
+        "{commit}"
+    );
+    let compared = compare_under(&TWO, "sha1", Home::Foreign, refresh_and_roll_back);
+    assert_eq!(compared.counts(&["update-ref"]), [7, 7]);
+}
+
+const RECORDING_HOOK: &str = "#!/bin/sh\n\
+    { echo \"$1\"; cat; } >> \"$(git rev-parse --git-common-dir)/hook-record\"\n";
+
+fn hook_record(run: &Run) -> String {
+    let record = run.path("shared/.git/hook-record");
+    let record = std::fs::read_to_string(record).unwrap_or_default();
+    let commits = run.commits(&run.path("shared"));
+    commits
+        .iter()
+        .fold(record, |record, (id, name)| record.replace(id, name))
+}
+
+/// `git` runs the `reference-transaction` hook for every ref it updates, so
+/// a publication runs it whatever the backend.
+fn publish_with_a_hook(run: &Run) {
+    let shared = run.managed();
+    let task = create_task(run, &shared);
+    let hook = shared.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, RECORDING_HOOK).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(task.join("record.md"), "# Record\n\nWith a hook.\n").unwrap();
+    run.workspace(&task, &["publish", "-m", "Publish with a hook"]);
+    let record = hook_record(run);
+    let all: Vec<&str> = record.lines().collect();
+    let told = |phase: &str, name: &str| {
+        all.windows(2)
+            .any(|pair| pair[0] == phase && pair[1].ends_with(&format!(" {name}")))
+    };
+    for name in [
+        "refs/heads/codex/twin-task",
+        "refs/remotes/origin/codex/twin-task",
+    ] {
+        assert!(told("prepared", name), "{}: {record}", run.backend);
+        assert!(told("committed", name), "{}: {record}", run.backend);
+    }
+    run.said.borrow_mut().push(format!("hook record\n{record}"));
+}
+
+#[test]
+fn a_publication_runs_the_reference_transaction_hook_alike() {
+    let compared = compare("sha1", Home::Empty, publish_with_a_hook);
+    // The branch was made before there was a hook.
+    assert_eq!(compared.counts(&["update-ref"]), [3, 2, 2]);
+}
+
+/// A lock somebody left on the task branch: the refusal is the one of `git`.
+fn publish_under_a_lock(run: &Run) {
+    let shared = run.managed();
+    let task = create_task(run, &shared);
+    std::fs::write(task.join("record.md"), "# Record\n\nUnder a lock.\n").unwrap();
+    let lock = shared.join(".git/refs/heads/codex/twin-task.lock");
+    std::fs::write(&lock, "").unwrap();
+    let refusal = run.refused(&task, &["publish", "-m", "Publish under a lock"], &[]);
+    assert!(
+        refusal.contains("cannot lock ref 'refs/heads/codex/twin-task'")
+            && refusal.contains("twin-task.lock': File exists"),
+        "{}: {refusal}",
+        run.backend
+    );
+    std::fs::remove_file(&lock).unwrap();
+    run.workspace(&task, &["publish", "-m", "Publish without the lock"]);
+}
+
+#[test]
+fn a_publication_under_a_stale_lock_is_refused_as_git_refuses_it() {
+    let compared = compare("sha1", Home::Empty, publish_under_a_lock);
+    // Only the refused update is left to `git`.
+    assert_eq!(compared.counts(&["update-ref"]), [4, 1, 1]);
+}

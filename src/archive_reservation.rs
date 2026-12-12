@@ -159,8 +159,8 @@ fn save(path: &Path, state: &Value) -> Result<()> {
 
 fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
     repo.validate_remote_name(remote)?;
-    let fetch = repo.run(["remote", "get-url", "--all", remote])?;
-    let push = repo.run(["remote", "get-url", "--push", "--all", remote])?;
+    let fetch = repo.remote_urls(remote, false, true)?;
+    let push = repo.remote_urls(remote, true, true)?;
     if fetch.stdout.lines().count() != 1 || fetch.stdout != push.stdout {
         return Err(Error::message(
             "archive source reservation requires one identical Git fetch and push destination",

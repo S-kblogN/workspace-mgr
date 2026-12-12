@@ -509,7 +509,7 @@ pub(crate) fn hosting_repository(repo: &GitRepo, remote: &str) -> Result<String>
     if std::env::var_os("WORKSPACE_MGR_TEST_GH").is_some() {
         return Ok("example.invalid/owner/archive-fixture".to_owned());
     }
-    let url = repo.run(["remote", "get-url", remote])?.stdout;
+    let url = repo.remote_urls(remote, false, false)?.stdout;
     let raw = url.trim();
     let (host, path) = if let Some(with_scheme) = raw.split_once("://").map(|(_, rest)| rest) {
         let (authority, path) = with_scheme.split_once('/').ok_or_else(|| {

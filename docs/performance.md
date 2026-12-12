@@ -22,8 +22,11 @@ run independent computation or network requests concurrently.
   first Git command; a command that runs no Git, such as a help page, does not
   ask. A local read that the library answers starts no Git process, except
   that Git is asked once per repository and process whether it starts with
-  the configuration it finds (one `rev-parse`); the process counts of writes,
-  index and work-tree operations and network operations are unchanged.
+  the configuration it finds (one `rev-parse`). A ref update, a loose object
+  write, a config read and a remote URL start none either, except that Git is
+  asked once per repository and process for its configuration (one `config
+  --list`). The process counts of ref deletions, commits, index and work-tree
+  operations and network operations are unchanged.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.
@@ -274,11 +277,94 @@ replace refs. With 101,000 packed refs (6 MB) the library is as fast as a
 | Ancestry between a loose and a packed ref | 6.6 ms | 6.4 ms |
 | What 10 packed tags name | 6.8 ms | 6.6 ms |
 
-In the refresh regression below, the command starts 35 Git processes instead
-of 87 (the one `rev-parse` that asks whether Git starts, and no `ls-tree`,
-`cat-file`, `check-ref-format`, `merge-base` or `symbolic-ref`) and takes
-0.47 s instead of 0.87 s. The release binary grew from 10.1 MB to 11.7 MB,
-and a clean release build from 29 s to 39 s.
+In the refresh regression below, the command started 35 Git processes
+instead of 87 in 0.8.17 (the one `rev-parse` that asks whether Git starts,
+and no `ls-tree`, `cat-file`, `check-ref-format`, `merge-base` or
+`symbolic-ref`) and took 0.47 s instead of 0.87 s. The release binary grew
+from 10.1 MB to 11.7 MB with the library, and a clean release build from 29 s
+to 39 s.
+
+Local writes, config reads and remote URLs through the library were measured
+the same way for 0.8.18, on the same machine and repository, 300 calls
+each, in both object formats (the second of two runs; the first differed by
+less than a tenth):
+
+| Operation, time per call | `git`, SHA-1 | Library, SHA-1 | `git`, SHA-256 | Library, SHA-256 |
+| --- | --- | --- | --- | --- |
+| One boolean config value | 5.7 ms | 0.19 ms | 6.0 ms | 0.19 ms |
+| Fetch and push URLs of a remote | 12.2 ms | 0.30 ms | 12.0 ms | 0.31 ms |
+| IDs of an archive control envelope (3 objects), not written | 17.9 ms | 0.41 ms | 17.8 ms | 0.43 ms |
+| The envelope written, new objects | 20.3 ms | 1.09 ms | 20.4 ms | 1.13 ms |
+| The envelope written again | 19.2 ms | 0.88 ms | 19.0 ms | 0.91 ms |
+| One blob written, new | 6.8 ms | 0.39 ms | 6.6 ms | 0.39 ms |
+| One blob written again | 6.2 ms | 0.27 ms | 6.5 ms | 0.30 ms |
+| Ref update with expected value, branch apart from `HEAD` | 7.0 ms | 0.63 ms | 7.1 ms | 0.57 ms |
+| The same for the branch `HEAD` names | 7.2 ms | 0.75 ms | 7.0 ms | 0.77 ms |
+
+These are the times of a repeated call. The first such call in a process
+also pays for the two questions to Git, whether it starts and what its
+configuration is. Measured with one call per process (median of five,
+SHA-1):
+
+| First call in a process | `git` | Library |
+| --- | --- | --- |
+| One boolean config value | 11.5 ms | 18.5 ms |
+| Fetch and push URLs of a remote | 17.4 ms | 18.7 ms |
+| IDs of an envelope, not written (no configuration needed) | 23.1 ms | 12.6 ms |
+| The envelope written | 26.1 ms | 19.6 ms |
+| One blob written | 12.2 ms | 19.5 ms |
+| Ref update, branch apart from `HEAD` | 12.5 ms | 19.9 ms |
+| Ref update, the branch `HEAD` names | 12.6 ms | 20.1 ms |
+
+So there is no gain where a command makes one such call and nothing else
+that the library answers: one ref update by the library costs one `git config
+--list` instead of one `git update-ref`, and about 7 ms more when it is also
+the first thing asked of the repository. The gain comes from sharing the
+answer. Counted with Git's trace on the test fixtures, by default against
+`WORKSPACE_MGR_GIT_BACKEND=git`:
+
+| Command | 0.8.17 | 0.8.18 | With `git` |
+| --- | --- | --- | --- |
+| `refresh` of 1,205 changed paths | 35 | 33 | 87 |
+| `task create` | 11 | 11 | 26 |
+| `publish` of a new task | 112 | 111 | 210 |
+
+Refresh no longer starts `update-ref` and `remote get-url` and starts one
+`config --list` in place of one `config --bool`. A publication starts one
+`config --list` in place of its two `update-ref`. Task creation starts one
+`config --list` in place of its one `update-ref`. The times did not change
+measurably: the refresh took 0.49 to 0.55 s in 0.8.17 and 0.46 to 0.65 s in 0.8.18
+(three runs each on a machine that was busy with other work, against 0.78 to
+1.0 s with `git`), the publication 0.83 s and 0.79 s. The paths that gain
+are the ones that repeat within one process: archive and purge passes
+compute or write three control objects per claim and ask for the URL pair of
+the remote again and again.
+
+The ref update times above are from a repository with few packed refs. The
+library reads `packed-refs` in full for an update, `git` searches it in
+place, so the library falls behind as the file grows (40 updates each,
+SHA-1, before the limit below existed):
+
+| `packed-refs` | `git` | Library |
+| --- | --- | --- |
+| 6.8 MB, 101,000 refs | 6.9 ms | 16.0 ms |
+| 33.6 MB, 501,000 refs | 7.9 ms | 79.6 ms |
+
+That is about 2.3 ms per MB, with the break-even near 3 MB. An update in a
+repository whose `packed-refs` is above 1 MiB is therefore left to `git`.
+
+With an `include` or `includeIf` in the user's configuration the library
+takes no listing, and config values, remote URLs and the writes that need
+the configuration are answered by `git` as in 0.8.17, after one `git config
+--list` per command. Such a command starts one Git process more than with
+`WORKSPACE_MGR_GIT_BACKEND=git`, which a test of `refresh` holds.
+
+The release binary grew from 12,508,480 to 12,877,600 bytes (3%) with no
+new dependency. The 11.7 MB given above for 0.8.17 was measured before
+`main` was merged into that release; the released 0.8.17 tree builds to
+12.5 MB. A clean release build took 50 s and 45 s before and 62 s and
+41 s after, in two runs each on the busy machine: no difference that can be
+told from the load.
 
 Refresh regressions cover 1,205 paths, including long names, tabs, newlines,
 glob characters, executable files, symlinks and Git filters. The Git trace

@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::branch_cleanup::{self, BranchCleanupReport};
 use crate::config::{CONFIG_NAME, Config};
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{ConfigForm, Expected, GitRepo};
 use crate::lock::RepositoryLock;
 use crate::path::{reject_symlink_traversal, repo_path, resolved_under};
 use crate::s3_purge::{self, PurgeReport};
@@ -373,14 +373,12 @@ pub fn execute(options: &RefreshOptions) -> Result<RefreshReport> {
             "{branch} moved during refresh; expected {old_oid}"
         )));
     }
-    repo.run([
-        "update-ref",
-        "-m",
-        &format!("workspace-mgr refresh from {remote}/{branch}"),
+    repo.update_ref(
         &local_ref,
         &new_oid,
-        &old_oid,
-    ])?;
+        Expected::Value(&old_oid),
+        Some(&format!("workspace-mgr refresh from {remote}/{branch}")),
+    )?;
     let refreshed = (|| {
         repo.run(["read-tree", "--reset", &new_oid])?;
         materialize_git_paths(&repo, &new_oid, &materialized_git_paths)?;
@@ -724,14 +722,12 @@ fn rollback(
     overlays: &BTreeMap<String, StorageOverlay>,
     outputs_absent_before: &[String],
 ) -> Result<()> {
-    repo.run([
-        "update-ref",
-        "-m",
-        "workspace-mgr refresh rollback",
+    repo.update_ref(
         local_ref,
         old_oid,
-        new_oid,
-    ])?;
+        Expected::Value(new_oid),
+        Some("workspace-mgr refresh rollback"),
+    )?;
     repo.run(["read-tree", "--reset", old_oid])?;
     materialize_git_paths(repo, old_oid, materialized_git_paths)?;
     let mut restored = Vec::new();
@@ -864,7 +860,7 @@ fn git_tracks_filemode(repo: &GitRepo) -> Result<bool> {
     if !cfg!(unix) {
         return Ok(false);
     }
-    let output = repo.run_unchecked(["config", "--bool", "core.filemode"])?;
+    let output = repo.config_read(ConfigForm::Bool, "core.filemode")?;
     match output.code {
         0 => Ok(output.stdout.trim() != "false"),
         1 => Ok(true),
