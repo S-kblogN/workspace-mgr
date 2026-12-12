@@ -38,16 +38,22 @@ const IDENTITY: &str = "a committer identity git would make up, rewrite or refus
 const DATED: &str = "the committer date is set";
 const ZONE: &str = "a time zone the library does not vouch for";
 const INCLUDES: &str = "configuration includes";
+const CONFIGURED_HOOK: &str = "a hook the configuration defines";
+const MANY_PACKED_REFS: &str = "a large packed-refs file";
 
 pub(super) const MAIN: &str = "refs/heads/main";
 pub(super) const SIDE: &str = "refs/heads/side";
 pub(super) const UNRELATED: &str = "refs/heads/unrelated";
 
-/// The library, on a machine whose time zone it can tell; where it cannot,
-/// `git` writes every reflog line.
+/// The library, under a time zone it can tell; where it cannot, `git`
+/// writes every reflog line. The harness sets `TZ=UTC`, so only a case
+/// that sets another zone finds `git` here.
 pub(super) fn by_library() -> Expect {
-    let odd = std::env::var_os("TZ").is_some_and(|zone| zone.is_empty() || zone.to_str().is_none());
-    if !odd && jiff::tz::TimeZone::try_system().is_ok() {
+    let named = crate::git::facts::zone_is_named(
+        std::env::var_os("TZ").as_deref(),
+        std::env::var_os("TZDIR").is_some(),
+    );
+    if named && jiff::tz::TimeZone::try_system().is_ok() {
         Expect::Library
     } else {
         Expect::Git(ZONE)
@@ -912,9 +918,7 @@ fn a_ref_found_changed_under_the_locks_is_left_as_it_is() {
     if !alone!() {
         return;
     }
-    if by_library() != Expect::Library {
-        return;
-    }
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
     type Meddler = (&'static str, fn(&Path), &'static str);
     let meddlers: [Meddler; 4] = [
         ("head", replace_head, HEAD_CHANGED),
@@ -986,7 +990,8 @@ fn a_reflog_that_cannot_be_written_fails_the_update() {
         .arg("-u")
         .output()
         .is_ok_and(|output| output.stdout == b"0\n");
-    if running_as_root || by_library() != Expect::Library {
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
+    if running_as_root {
         return;
     }
     for format in FORMATS {
@@ -1116,6 +1121,67 @@ fn forget_identity(twin: &Twin) {
     }
 }
 
+/// Adds refs to the packed refs of `repo`, after every ref it has, until
+/// the file is longer than `length`.
+fn pack_many(repo: &GitRepo, id: &str, length: u64) {
+    let file = repo.root.join(".git/packed-refs");
+    let mut content = fs::read_to_string(&file).unwrap();
+    assert!(content.starts_with("# pack-refs with:") && content.contains(" sorted"));
+    let mut number = content.matches(" refs/zz/bulk/").count();
+    while content.len() as u64 <= length {
+        content.push_str(&format!("{id} refs/zz/bulk/{number:06}\n"));
+        number += 1;
+    }
+    fs::write(file, content).unwrap();
+}
+
+/// The library reads the packed refs in full where `git` searches them, so
+/// beside a large file the update is left to `git`.
+#[test]
+fn an_update_beside_many_packed_refs_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
+    let limit = library::LARGEST_PACKED_REFS;
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let (first, second) = (lab.id("first"), lab.id("second"));
+        let twin = Twin::of(&lab, "many packed refs", Form::Packed);
+        let old = tip(&twin.library, UNRELATED).unwrap();
+        let line = format!("{first} refs/zz/bulk/000000\n").len() as u64;
+        for repo in twin.both() {
+            pack_many(repo, first, limit - 2 * line);
+            let length = fs::metadata(repo.root.join(".git/packed-refs"))
+                .unwrap()
+                .len();
+            assert!(length <= limit && length > limit - 2 * line, "{length}");
+            assert_eq!(tip(repo, "refs/zz/bulk/000000").as_deref(), Some(first));
+        }
+        // Just below the limit the library still makes the update.
+        let new = another(&lab, &old);
+        done(&twin, Update::of(UNRELATED, new, Expected::Value(&old)));
+        let created = Update::of("refs/heads/beside", first, Expected::Absent);
+        if format == "sha1" {
+            done(&twin, created);
+        }
+
+        for repo in twin.both() {
+            pack_many(repo, first, limit);
+        }
+        let back = Update::of(UNRELATED, &old, Expected::Value(new));
+        assert_eq!(left(&twin, MANY_PACKED_REFS, back), Ok(()));
+        assert_eq!(tip(&twin.library, UNRELATED).as_deref(), Some(&*old));
+        // Refused updates are refused by `git`, with nothing written.
+        assert_ne!(old, *first);
+        let stale = Update::of(UNRELATED, second, Expected::Value(first));
+        let refusal = refused(&twin, MANY_PACKED_REFS, stale);
+        assert!(refusal.contains("cannot lock ref"), "{refusal}");
+        assert_eq!(tip(&twin.library, UNRELATED).as_deref(), Some(&*old));
+        let through_head = Update::of(MAIN, first, Expected::Any);
+        assert_eq!(left(&twin, MANY_PACKED_REFS, through_head), Ok(()));
+    }
+}
+
 /// What `git` reads outside the repository decides as it does for `git`.
 #[test]
 fn settings_outside_the_repository_decide_who_updates() {
@@ -1123,8 +1189,13 @@ fn settings_outside_the_repository_decide_who_updates() {
         return;
     }
     let name = "settings_outside_the_repository_decide_who_updates";
-    let cases: [(&str, Variables); 9] = [
+    let cases: [(&str, Variables); 10] = [
         ("nothing", |_| Vec::new()),
+        // Git 2.54 and later runs it; an earlier one does not know it.
+        ("configured-hook", |stage| {
+            let hook = "[hook \"probe\"]\n\tevent = reference-transaction\n\tcommand = true\n";
+            home(stage, "configured-hook", hook)
+        }),
         ("no-reflogs", |stage| {
             home(stage, "no-reflogs", "[core]\n\tlogAllRefUpdates = false\n")
         }),
@@ -1172,6 +1243,7 @@ fn settings_outside_the_repository_decide_who_updates() {
             line
         }
         "hooks" => swap_unrelated(&stage, &twin, Expect::Git(HOOK)),
+        "configured-hook" => swap_unrelated(&stage, &twin, Expect::Git(CONFIGURED_HOOK)),
         "synced" => swap_unrelated(&stage, &twin, Expect::Git(SYNCED)),
         "identity" => {
             forget_identity(&twin);
@@ -1209,7 +1281,45 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
         return;
     }
     let name = "the_reflog_line_carries_the_identity_and_the_zone_git_writes";
-    let cases: [(&str, Variables); 8] = [
+    let cases: [(&str, Variables); 17] = [
+        // White space of Unicode at an end: `git` keeps it, the library
+        // would trim it away.
+        ("wide", |_| {
+            vec![(
+                "GIT_COMMITTER_NAME",
+                "\u{5c71}\u{7530} \u{592a}\u{90ce}\u{3000}".to_owned(),
+            )]
+        }),
+        ("unbroken", |_| {
+            vec![
+                ("GIT_COMMITTER_NAME", "\u{a0}A\u{a0}".to_owned()),
+                ("GIT_COMMITTER_EMAIL", "\u{a0}e@x\u{a0}".to_owned()),
+            ]
+        }),
+        ("next-line", |_| {
+            vec![("GIT_COMMITTER_NAME", "A\u{85}".to_owned())]
+        }),
+        ("separator", |_| {
+            vec![("GIT_COMMITTER_EMAIL", "\u{2028}e@x".to_owned())]
+        }),
+        ("only-space", |_| {
+            vec![("GIT_COMMITTER_NAME", "\u{a0}".to_owned())]
+        }),
+        ("inside", |_| {
+            vec![("GIT_COMMITTER_NAME", "A\u{a0}B\u{3000}C".to_owned())]
+        }),
+        ("rule", |_| {
+            vec![("TZ", "EST5EDT,M3.2.0,M11.1.0".to_owned())]
+        }),
+        ("negative", |_| {
+            vec![("TZ", "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1".to_owned())]
+        }),
+        ("directory", |stage| {
+            vec![
+                ("TZ", "Asia/Tokyo".to_owned()),
+                ("TZDIR", super::facts::other_zones(stage)),
+            ]
+        }),
         ("committer", |_| {
             vec![
                 ("GIT_COMMITTER_NAME", "Env Body".to_owned()),
@@ -1229,7 +1339,7 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
         ("dated", |_| {
             vec![("GIT_COMMITTER_DATE", "@1700000000 +0000".to_owned())]
         }),
-        ("inherited", |_| Vec::new()),
+        ("inherited", |_| vec![("TZ", UNSET.to_owned())]),
         ("UTC", |_| vec![("TZ", "UTC".to_owned())]),
         ("Asia/Kolkata", |_| vec![("TZ", "Asia/Kolkata".to_owned())]),
         ("America/New_York", |_| {
@@ -1245,7 +1355,24 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
         let head = line.split('\t').next().unwrap();
         head.rsplit(' ').next().unwrap().to_owned()
     };
+    let kept = |name: &str, email: &str| {
+        let line = swap_unrelated(&stage, &twin, Expect::Git(IDENTITY));
+        assert!(line.contains(&format!(" {name} <{email}> ")), "{line:?}");
+    };
+    let mail = "lab@example.invalid";
     match case.as_str() {
+        "wide" => kept("\u{5c71}\u{7530} \u{592a}\u{90ce}\u{3000}", mail),
+        "unbroken" => kept("\u{a0}A\u{a0}", "\u{a0}e@x\u{a0}"),
+        "next-line" => kept("A\u{85}", mail),
+        "separator" => kept("Lab", "\u{2028}e@x"),
+        "only-space" => kept("\u{a0}", mail),
+        "inside" => {
+            let line = swap_unrelated(&stage, &twin, by_library());
+            assert!(
+                line.contains(" A\u{a0}B\u{3000}C <lab@example.invalid> "),
+                "{line:?}"
+            );
+        }
         "committer" => {
             let line = swap_unrelated(&stage, &twin, by_library());
             assert!(
@@ -1278,6 +1405,9 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
             assert_eq!(*line, fixed);
         }
         zone => {
+            if ["rule", "negative", "directory"].contains(&zone) {
+                assert_eq!(by_library(), Expect::Git(ZONE), "{zone}");
+            }
             let line = swap_unrelated(&stage, &twin, by_library());
             assert!(line.contains(lab), "{line:?}");
             let written = zone_of(&line);

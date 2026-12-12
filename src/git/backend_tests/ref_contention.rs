@@ -366,9 +366,7 @@ fn the_locks_the_library_holds_are_the_ones_git_respects() {
     if !alone!() {
         return;
     }
-    if by_library() != Expect::Library {
-        return;
-    }
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
     for format in FORMATS {
         let lab = Lab::new(format);
         let (first, second) = (lab.id("first"), lab.id("second"));
@@ -488,9 +486,7 @@ fn a_change_between_the_look_and_the_locks_is_left_to_git() {
     if !alone!() {
         return;
     }
-    if by_library() != Expect::Library {
-        return;
-    }
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
     for format in FORMATS {
         let lab = Lab::new(format);
         let first = lab.id("first").to_owned();
@@ -626,9 +622,7 @@ fn a_lock_that_appears_is_not_waited_for() {
     if !alone!() {
         return;
     }
-    if by_library() != Expect::Library {
-        return;
-    }
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
     for format in FORMATS {
         let lab = Lab::new(format);
         let (first, merge) = (lab.id("first"), lab.id("merge"));
@@ -982,9 +976,7 @@ fn contend(
 /// `rounds` rounds of [`contend`] on each ground, in each object format
 /// that can say what the ground needs.
 fn mixed_writers(grounds: &[Ground], rounds: usize) {
-    if by_library() != Expect::Library {
-        return;
-    }
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
     let (seed, mut dice) = Dice::seeded();
     for format in FORMATS {
         for ground in grounds {
@@ -1025,6 +1017,11 @@ fn mixed_writers(grounds: &[Ground], rounds: usize) {
                 held = contend(&arena, &name, start, &mut dice, &mut tally, &at);
             }
             tally.note(&format!("{what}, {rounds} rounds"), started.elapsed());
+            // Otherwise the rounds would be among writers of one kind.
+            assert!(
+                tally.library > 0 && tally.git > 0,
+                "seed {seed}, {what}: {tally:?}"
+            );
             arena.sound(&name, &held, &format!("seed {seed}, {what}"));
         }
     }
@@ -1094,9 +1091,7 @@ fn updates_beside_packing_and_collecting_all_arrive() {
     if !alone!() {
         return;
     }
-    if by_library() != Expect::Library {
-        return;
-    }
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
     const STEPS: usize = 24;
     for format in FORMATS {
         let arena = Arena::new(format, Ground::Loose, STEPS + 1);
@@ -1175,6 +1170,8 @@ fn updates_beside_packing_and_collecting_all_arrive() {
             &format!("chains {format}, {troubled} failed"),
             started.elapsed(),
         );
+        // Otherwise `git` alone would have written beside itself.
+        assert!(tally.library > 0, "{format}: {tally:?}");
         let zeros = "0".repeat(commits[0].len());
         for name in &chains {
             assert_eq!(tip(repo, name).as_deref(), Some(&*commits[STEPS]), "{name}");
@@ -1202,9 +1199,7 @@ fn readers_beside_writers_see_a_value_that_was_written() {
     if !alone!() {
         return;
     }
-    if by_library() != Expect::Library {
-        return;
-    }
+    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
     let (seed, mut dice) = Dice::seeded();
     for format in FORMATS {
         let arena = Arena::new(format, Ground::Loose, 8);
@@ -1430,6 +1425,110 @@ fn a_hook_the_configuration_of_the_user_names_is_run_by_git() {
         assert_eq!(by_library, by_git);
         assert!(by_library.contains(&line), "{by_library}");
     }
+}
+
+#[cfg(unix)]
+const CONFIGURED_HOOK: &str = "a hook the configuration defines";
+
+/// The settings by which Git 2.54 and later runs `program` around every
+/// ref update, with no file in the directory of the hooks.
+#[cfg(unix)]
+fn hook_settings(program: &Path) -> String {
+    let program = text(program);
+    assert!(!program.contains(['\'', '#', ';', '"', '\\']), "{program}");
+    format!("[hook \"probe\"]\n\tevent = reference-transaction\n\tcommand = '{program}'\n")
+}
+
+/// The update is left to `git` for the hook of the configuration, and
+/// `git` lets the hook decide. A `git` that does not know such hooks
+/// makes the update without it; then both twins do.
+#[cfg(unix)]
+fn configured_hook_decides(twin: &Twin, update: Update<'_>, records: [PathBuf; 2], fails: bool) {
+    let old = tip(&twin.library, update.name);
+    let Expected::Value(held) = update.expected else {
+        panic!("{update:?}");
+    };
+    let line = format!("{held} {} {}", update.new, update.name);
+    let (doubt, made) = left_for(twin, update);
+    assert_eq!(doubt, CONFIGURED_HOOK);
+    let ran = records[0].exists();
+    assert_eq!(records[1].exists(), ran);
+    assert!(ran || !git_at_least(2, 54), "git runs no configured hook");
+    if !ran {
+        assert!(made);
+    } else if fails {
+        assert!(!made);
+        let [by_git, by_library] = records.map(|record| fs::read_to_string(record).unwrap());
+        assert_eq!(by_library, by_git);
+        assert!(by_library.contains(&line), "{by_library}");
+        assert_eq!(tip(&twin.library, update.name), old);
+        assert_eq!(tip(&twin.git, update.name), old);
+    } else {
+        assert!(made);
+        assert_hooked(records, &line);
+    }
+}
+
+/// A hook that only the configuration of the repository defines.
+#[cfg(unix)]
+#[test]
+fn a_hook_the_configuration_defines_is_run_by_git() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let (first, old) = (lab.id("first"), lab.id("unrelated"));
+        let update = Update::of(UNRELATED, first, Expected::Value(old));
+        for form in [Form::Loose, Form::Linked] {
+            for (kind, code) in [("passes", 0), ("fails", 1)] {
+                let twin = Twin::of(&lab, &format!("configured hook {form:?} {kind}"), form);
+                let records = twin.both().map(|repo| {
+                    let beside = repo.root.parent().unwrap();
+                    let record = beside.join("hook.record");
+                    let directory = beside.join("configured");
+                    install(&directory, text(&record), code, 0o755);
+                    let settings = hook_settings(&directory.join("reference-transaction"));
+                    let config = common(repo).join("config");
+                    let mut content = fs::read_to_string(&config).unwrap();
+                    content.push_str(&settings);
+                    fs::write(config, content).unwrap();
+                    record
+                });
+                configured_hook_decides(&twin, update, records, code != 0);
+            }
+        }
+    }
+}
+
+/// The same hook defined for every repository of the user.
+#[cfg(unix)]
+#[test]
+fn a_hook_the_configuration_of_the_user_defines_is_run_by_git() {
+    if !alone!() {
+        return;
+    }
+    fn defined(stage: &Stage, name: &str, code: u8) -> Vec<(&'static str, String)> {
+        let directory = stage
+            .base
+            .join(format!("configured hooks of the user {name}"));
+        install(&directory, "hook.record", code, 0o755);
+        let settings = hook_settings(&directory.join("reference-transaction"));
+        home(stage, &format!("configured {name}"), &settings)
+    }
+    let name = "a_hook_the_configuration_of_the_user_defines_is_run_by_git";
+    let cases: [(&str, Variables); 2] = [
+        ("passes", |stage| defined(stage, "passes", 0)),
+        ("fails", |stage| defined(stage, "fails", 1)),
+    ];
+    let Some((stage, case)) = staged_in(module_path!(), name, &cases) else {
+        return;
+    };
+    let (_directory, twin) = scratch(&stage);
+    let (first, old) = (stage.id("first"), stage.id("unrelated"));
+    let update = Update::of(UNRELATED, &first, Expected::Value(&old));
+    let records = twin.both().map(|repo| repo.root.join("hook.record"));
+    configured_hook_decides(&twin, update, records, case == "fails");
 }
 
 /// Both twins leave the update to `git`: the reason of the library and

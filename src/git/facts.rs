@@ -20,6 +20,7 @@ const IDENTITY: &str = "a committer identity git would make up, rewrite or refus
 const DATED: &str = "the committer date is set";
 const ZONE: &str = "a time zone the library does not vouch for";
 const HOOKS: &str = "a hooks path git resolves in its own way";
+const CONFIGURED_HOOK: &str = "a hook the configuration defines";
 const REF_LOG: &str = "reflogs are not written by the default rule";
 const SYNCED: &str = "files are synced by configuration";
 const LOCK_TIMEOUTS: &str = "lock timeouts are configured";
@@ -126,6 +127,25 @@ fn alias(url: &str, rules: &[(&str, &str)]) -> Option<String> {
         }
     }
     best.map(|(prefix, base)| format!("{base}{}", &url[prefix.len()..]))
+}
+
+/// Whether the zone is the one of the machine or is named by `TZ` as a zone
+/// of the installed files. The C library `git` asks and the library read a
+/// rule written out in `TZ` differently on some systems (macOS refuses a
+/// negative transition time), and only one of them honours `TZDIR` there.
+pub(super) fn zone_is_named(zone: Option<&std::ffi::OsStr>, directory_set: bool) -> bool {
+    if directory_set {
+        return false;
+    }
+    let Some(zone) = zone else {
+        return true;
+    };
+    let Some(zone) = zone.to_str() else {
+        return false;
+    };
+    let name = zone.strip_prefix(':').unwrap_or(zone);
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/_-+".contains(&byte);
+    !name.is_empty() && name.bytes().all(plain)
 }
 
 /// The key as the listing prints it: section and variable in lower case,
@@ -275,7 +295,13 @@ impl Facts {
         let mut last = None;
         for value in self.values(key)? {
             match value.map(std::str::from_utf8) {
-                Some(Ok(path)) if !path.is_empty() && !path.starts_with(['~', ':']) => {
+                // `git` expands `~`, `~user` and `%(prefix)/`, and treats a
+                // leading `:` in its own way.
+                Some(Ok(path))
+                    if !path.is_empty()
+                        && !path.starts_with(['~', ':'])
+                        && !path.starts_with("%(") =>
+                {
                     last = Some(path.to_owned());
                 }
                 _ => return doubt(NOT_A_PLAIN_PATH),
@@ -355,7 +381,13 @@ impl Facts {
             if crud(first) || crud(last) || found.iter().any(|byte| b"<>\n\0".contains(byte)) {
                 return doubt(IDENTITY);
             }
-            String::from_utf8(found).or(doubt(IDENTITY))
+            let text = String::from_utf8(found).or(doubt(IDENTITY))?;
+            // The library trims every white space of Unicode when it writes
+            // the line, `git` only what is counted above.
+            if text.trim() != text {
+                return doubt(IDENTITY);
+            }
+            Ok(text)
         };
         let name = part("GIT_COMMITTER_NAME", ["committer.name", "user.name"])?;
         let email = part("GIT_COMMITTER_EMAIL", ["committer.email", "user.email"])?;
@@ -365,7 +397,10 @@ impl Facts {
     /// The local zone at this moment as `git` prints it, `+hhmm` or
     /// `-hhmm`. A zone that cannot be determined is a doubt and never UTC.
     pub(super) fn zone(&self) -> Answer<String> {
-        if std::env::var_os("TZ").is_some_and(|zone| zone.is_empty() || zone.to_str().is_none()) {
+        if !zone_is_named(
+            std::env::var_os("TZ").as_deref(),
+            std::env::var_os("TZDIR").is_some(),
+        ) {
             return doubt(ZONE);
         }
         let Ok(zone) = jiff::tz::TimeZone::try_system() else {
@@ -389,6 +424,20 @@ impl Facts {
                 _ => doubt(HOOKS),
             },
             Some(None) => doubt(HOOKS),
+        }
+    }
+
+    /// Whether no hook is defined by `hook.<name>.*` keys, which `git` runs
+    /// beside the files of the hooks directory since 2.54. Any such key is
+    /// a doubt, whatever event it names.
+    pub(super) fn no_configured_hooks(&self) -> Answer<()> {
+        match self
+            .entries
+            .iter()
+            .any(|entry| entry.key.starts_with(b"hook."))
+        {
+            true => doubt(CONFIGURED_HOOK),
+            false => Ok(()),
         }
     }
 

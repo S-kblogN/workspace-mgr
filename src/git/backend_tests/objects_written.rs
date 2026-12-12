@@ -677,6 +677,10 @@ fn objects_git_would_check_are_left_to_git() {
             ("empty kind", true, "", b"content\n".to_vec()),
             ("upper kind", true, "Blob", b"content\n".to_vec()),
         ];
+        // Since Git 2.40 `hash-object` checks an object as `fsck` does;
+        // before, it took more. Whichever `git` it is, both leave it the
+        // input and the same state.
+        let checked = git_at_least(2, 40);
         let mut wrong = Vec::new();
         for (shape, refused, kind, bytes) in shapes {
             for write in [false, true] {
@@ -684,7 +688,7 @@ fn objects_git_would_check_are_left_to_git() {
                 let answer = agree_written(&twin, Expect::Git(CHECKED_INPUT), |repo| {
                     repo.hash_object(kind, &bytes, write)
                 });
-                if answer.is_err() != refused {
+                if checked && answer.is_err() != refused {
                     wrong.push(format!("{at}: {answer:?}"));
                 }
             }

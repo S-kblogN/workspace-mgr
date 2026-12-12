@@ -408,17 +408,27 @@ configuration starts one `git config` process, however many values it reads.
 
 A listing with an `include.path` or `includeIf` key, an entry from the
 command line or from `config.worktree`, and a listing the parser does not
-take are a doubt for every helper that uses it. The time zone of a reflog
-entry is the system's, read by the `jiff` library at the moment of the
-write; a zone it cannot determine is a doubt.
+take are a doubt for every helper that uses it. The doubt is kept like an
+answer, until one of the files named above changes, so such a command also
+starts one `git config --list` and then one `git` process for each value,
+as 0.8.17 did. When the state of one of those files cannot be told (a
+permission error on the way to it), nothing is kept and each call asks
+again.
+
+The time zone of a reflog entry is the system's, read by the `jiff` library
+at the moment of the write. It is a doubt when `jiff` cannot determine it,
+when `TZDIR` is set, and when `TZ` is anything but the name of a zone
+(letters, digits, `/`, `_`, `-`, `+`, after an optional leading `:`): the C
+library that `git` asks reads a rule written out in `TZ` differently from
+`jiff` on some systems, and macOS ignores `TZDIR`.
 
 From the listing the library answers:
 
 - `git config --get`, `--bool` and `--path --get` for one key: the last
   entry, as Git prints it. A boolean that is not one of `true`, `yes`, `on`,
   `1`, `false`, `no`, `off`, `0` or empty, a path that is empty or starts
-  with `~` or `:`, and a value that is not UTF-8 are left to `git`. The two
-  reads of `core.worktree` run `git`.
+  with `~`, `:` or `%(` (Git expands `%(prefix)/`), and a value that is not
+  UTF-8 are left to `git`. The two reads of `core.worktree` run `git`.
 - `git remote get-url [--push] [--all]`, by Git's own rules for
   `url.<base>.insteadOf` and `pushInsteadOf` over the values as listed; a
   URL is never parsed. The result is part of a ref namespace (through its
@@ -472,7 +482,9 @@ compares them with what it saw before.
   (the callers pass 40 zeros, which Git refuses there); a message Git would
   rewrite or refuse.
 - A `reference-transaction` entry in the hooks directory, executable or not,
-  and a `core.hooksPath` that is not an absolute path.
+  a `core.hooksPath` that is not an absolute path, and any `hook.<name>.*`
+  key in any config file: Git 2.54 and later runs hooks defined that way,
+  and the library does not work out which event they are for.
 - `core.logAllRefUpdates` set to anything but a true value in any file, any
   `core.fsync`, `core.fsyncMethod`, `core.fsyncObjectFiles`,
   `core.filesRefLockTimeout`, `core.packedRefsTimeout`,
@@ -480,7 +492,13 @@ compares them with what it saw before.
   `core.sharedRepository` set outside the repository's own file.
 - A committer that is not given by `GIT_COMMITTER_NAME` and
   `GIT_COMMITTER_EMAIL` or by `committer.*` and `user.*` exactly as Git would
-  write it; `GIT_COMMITTER_DATE`.
+  write it, which excludes a name or email that begins or ends with white
+  space of any kind (the library would trim a no-break or ideographic space
+  that Git keeps); `GIT_COMMITTER_DATE`.
+- A `packed-refs` file above 1 MiB (about 15,000 refs). The library reads
+  the file in full, once before and once under the locks, where Git
+  searches it in place; above that size Git is the faster one and holds the
+  locks for less time.
 - A new value that is not stored, or is not a commit under `refs/heads/`; a
   symbolic ref; `HEAD` reaching the ref through another symbolic ref; a ref
   that does not hold the expected value.

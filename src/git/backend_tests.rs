@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::library::{self, Purpose};
-use super::tests::{rerun_apart_marked, rerun_apart_with, untraced};
+use super::tests::{TEST_HOME, UNSET, rerun_apart_marked, rerun_apart_with, untraced};
 use super::{BACKEND_VARIABLE, Choice, ConfigForm, GitRepo, Helper, Route, routes, with_backend};
 use crate::error::Result;
 
@@ -94,6 +94,43 @@ pub(super) fn agree<T: PartialEq + Debug>(
         None => assert!(taken.is_empty(), "expected no query at {at}: {taken:?}"),
     }
     library
+}
+
+/// Whether the `git` of this machine is of the version given or a later
+/// one, for what a test knows only of some versions. What the backends
+/// have to agree on does not depend on it.
+fn git_at_least(major: u32, minor: u32) -> bool {
+    static VERSION: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let version = VERSION.get_or_init(|| {
+        let output = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        parsed_version(&printed).unwrap_or_else(|| panic!("{printed:?}"))
+    });
+    *version >= (major, minor)
+}
+
+fn parsed_version(printed: &str) -> Option<(u32, u32)> {
+    let mut numbers = printed
+        .strip_prefix("git version ")?
+        .split(['.', ' ', '\n']);
+    let major = numbers.next()?.parse().ok()?;
+    Some((major, numbers.next()?.parse().ok()?))
+}
+
+#[test]
+fn the_version_of_git_is_read() {
+    assert_eq!(
+        parsed_version("git version 2.54.0 (Apple Git-157)\n"),
+        Some((2, 54))
+    );
+    assert_eq!(parsed_version("git version 2.39.5\n"), Some((2, 39)));
+    assert_eq!(parsed_version("git version 2.46.0.rc1\n"), Some((2, 46)));
+    assert_eq!(parsed_version("git version 3.0\n"), Some((3, 0)));
+    assert_eq!(parsed_version("something else"), None);
+    assert!(git_at_least(2, 36) && !git_at_least(99, 0));
 }
 
 fn git<const N: usize>(repo: &GitRepo, args: [&str; N]) -> String {

@@ -45,8 +45,15 @@ impl Ground {
         }
     }
 
+    /// The file is replaced and removed, so it must not be the one of
+    /// whoever runs the tests: a body run in place would find that home.
     fn user_file() -> PathBuf {
-        PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gitconfig")
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(
+            home.join(TEST_HOME).is_file(),
+            "these tests replace $HOME/.gitconfig and run only in the home the harness made"
+        );
+        home.join(".gitconfig")
     }
 
     /// Replaces the user's file as an editor does, so that it is another
@@ -121,22 +128,29 @@ fn check_urls(
     push: &[&str],
     label: &str,
 ) {
+    // An empty value clears the list only since Git 2.46; before, it was
+    // one more URL. Both backends are `git` there and still have to agree.
+    let known = route != Expect::Git(URL_VALUE) || git_at_least(2, 46);
     for (pushed, all) in FORMS {
         let (code, stdout, stderr) = printed(repo, route, remote, pushed, all)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         let urls = if pushed { push } else { fetch };
-        assert_eq!(
-            (code, stdout),
-            (0, lines(urls, all)),
-            "{label} {pushed} {all}"
-        );
+        if known {
+            assert_eq!(
+                (code, stdout),
+                (0, lines(urls, all)),
+                "{label} {pushed} {all}"
+            );
+        }
         if route == Expect::Library {
             assert_eq!(stderr, "", "{label}");
         }
         let bytes = agree(repo, route, |repo| {
             repo.remote_urls_bytes(remote, pushed, all)
         });
-        assert_eq!(bytes.unwrap(), lines(urls, all).into_bytes(), "{label}");
+        if known {
+            assert_eq!(bytes.unwrap(), lines(urls, all).into_bytes(), "{label}");
+        }
     }
 }
 

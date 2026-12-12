@@ -18,7 +18,7 @@ use super::facts::Facts;
 
 /// Why the library does not answer. It is never shown to the user: the answer
 /// and any error then come from `git`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Doubt(pub(super) &'static str);
 
 impl<E: std::error::Error> From<E> for Doubt {
@@ -1084,6 +1084,12 @@ const CLOCK: &str = "the clock is before 1970";
 const SAME_THROUGH_HEAD: &str = "HEAD names the ref, which holds the value already";
 const UNREADY_LOG: &str = "a reflog of HEAD or of its branch is not there to append to";
 const EMPTY_TOP: &str = "no loose ref keeps the directory of the refs";
+const MANY_PACKED_REFS: &str = "a large packed-refs file";
+
+/// The library reads the packed refs in full, twice for an update and once
+/// of that under the locks; `git` searches the file in place. Above this
+/// size the library is the slower one and holds the locks for longer.
+pub(super) const LARGEST_PACKED_REFS: u64 = 1024 * 1024;
 
 /// A message `git` writes into a reflog as it is given: `git` turns every
 /// run of white space into one space, cuts the ends and refuses an empty
@@ -1281,8 +1287,14 @@ impl Repo {
         let (committer, email) = facts.committer()?;
         facts.zone()?;
         // `git` runs the hook, or says that it is not executable.
+        facts.no_configured_hooks()?;
         if !missing(&facts.hooks(common)?.join("reference-transaction")) {
             return doubt(HOOK);
+        }
+        match std::fs::metadata(self.inner.refs.packed_refs_path()) {
+            Ok(file) if file.len() <= LARGEST_PACKED_REFS => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return doubt(MANY_PACKED_REFS),
         }
         let id = self.id(new)?;
         let (kind, _) = self.read(id)?;

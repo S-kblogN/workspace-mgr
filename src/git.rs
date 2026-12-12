@@ -218,7 +218,16 @@ impl FileState {
     fn of(file: &Path) -> Option<Option<Self>> {
         let found = match fs::metadata(file) {
             Ok(found) => found,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            // A file below something that is not a directory does not
+            // exist either, as for `git`.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some(None);
+            }
             Err(_) => return None,
         };
         #[cfg(unix)]
@@ -821,7 +830,7 @@ impl GitRepo {
     /// files and again when one of them changes.
     fn facts(&self, repo: &library::Repo) -> library::Answer<Arc<facts::Facts>> {
         type Watched = Vec<(PathBuf, Option<FileState>)>;
-        type Kept = HashMap<PathBuf, (Watched, Arc<facts::Facts>)>;
+        type Kept = HashMap<PathBuf, (Watched, library::Answer<Arc<facts::Facts>>)>;
         static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
 
         let mut files = repo.config_files();
@@ -840,10 +849,23 @@ impl GitRepo {
                 .iter()
                 .all(|(file, state)| FileState::of(file).as_ref() == Some(state))
         {
-            return Ok(Arc::clone(facts));
+            return facts.clone();
         }
         let asked = std::time::SystemTime::now();
-        let facts = Arc::new(facts::Facts::ask(&self.root)?);
+        let facts = match facts::Facts::ask(&self.root) {
+            Ok(facts) => Arc::new(facts),
+            Err(doubt) => {
+                // Kept as well, or every call would ask `git` for the
+                // listing and then for the answer. What made the listing
+                // unusable is in one of the fixed files or reached from
+                // them; a doubt kept for too long only sends calls to
+                // `git`.
+                if let (Some(fixed), Ok(mut kept)) = (fixed, kept.lock()) {
+                    kept.insert(self.root.clone(), (fixed, Err(doubt)));
+                }
+                return Err(doubt);
+            }
+        };
         // A file `git` found by itself is looked at only now. That it was
         // in this state when `git` read it is known when it has not been
         // touched for longer than a file system's clock is coarse.
@@ -865,7 +887,7 @@ impl GitRepo {
         });
         if let Ok(mut kept) = kept.lock() {
             match watched {
-                Some(watched) => kept.insert(self.root.clone(), (watched, Arc::clone(&facts))),
+                Some(watched) => kept.insert(self.root.clone(), (watched, Ok(Arc::clone(&facts)))),
                 None => kept.remove(&self.root),
             };
         }
@@ -2846,6 +2868,13 @@ mod tests {
 
     const MARK: &str = "WORKSPACE_MGR_TEST_RERUN";
 
+    /// The value of a variable that a rerun is to be started without.
+    pub(super) const UNSET: &str = "\0unset";
+
+    /// The file that tells a home made by [`rerun_apart_with`] from the
+    /// home of whoever runs the tests.
+    pub(super) const TEST_HOME: &str = ".workspace-mgr-test-home";
+
     /// [`rerun_with`] in processes that inherit no `GIT_` variable and no
     /// backend choice and find no configuration of a user, so the outcome
     /// does not depend on who runs the tests. The configuration of the
@@ -2895,12 +2924,18 @@ mod tests {
                 }
                 command.env("HOME", home.path());
                 command.env("XDG_CONFIG_HOME", home.path().join("none"));
+                // The zone of the machine may be one the library does not
+                // vouch for, and then `git` would make every ref update.
+                command.env("TZ", "UTC");
+                fs::write(home.path().join(TEST_HOME), "").unwrap();
             }
-            let output = command
-                .env(mark, "1")
-                .envs(environment.iter().copied())
-                .output()
-                .unwrap();
+            command.env(mark, "1").envs(environment.iter().copied());
+            for (variable, value) in environment.iter() {
+                if *value == UNSET {
+                    command.env_remove(variable);
+                }
+            }
+            let output = command.output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success() && stdout.contains("1 passed"),

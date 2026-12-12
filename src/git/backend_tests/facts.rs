@@ -16,6 +16,7 @@ const NOT_BOOLEAN: &str = "a boolean git reads in its own way";
 const NOT_A_PLAIN_PATH: &str = "a path git would expand or refuse";
 const IDENTITY: &str = "a committer identity git would make up, rewrite or refuse";
 const HOOKS: &str = "a hooks path git resolves in its own way";
+const CONFIGURED_HOOK: &str = "a hook the configuration defines";
 
 /// Exit code, standard output and standard error of a `git config`.
 type Printed = (i32, String, String);
@@ -162,6 +163,58 @@ fn the_listing_is_read_as_bytes() {
         assert_eq!(reason(parse(listing)), Some(INCLUDES));
     }
     assert!(parse(b"local\0file:x\0included.path\n/y\0").is_ok());
+
+    let hooked: [&[u8]; 3] = [
+        b"global\0file:x\0hook.probe.event\nreference-transaction\0",
+        b"local\0file:x\0hook.probe.command\ntrue\0",
+        b"system\0file:x\0hook.probe.enabled\0",
+    ];
+    for listing in hooked {
+        let facts = parse(listing).ok().unwrap();
+        assert_eq!(reason(facts.no_configured_hooks()), Some(CONFIGURED_HOOK));
+    }
+    let unhooked =
+        parse(b"local\0file:x\0hooks.probe.event\nx\0local\0file:x\0core.hookspath\n/h\0");
+    assert!(unhooked.ok().unwrap().no_configured_hooks().is_ok());
+}
+
+// Reads no environment either.
+#[test]
+fn a_zone_is_taken_by_its_name_only() {
+    use crate::git::facts::zone_is_named;
+    use std::ffi::OsStr;
+    let named = |zone: &str| zone_is_named(Some(OsStr::new(zone)), false);
+    assert!(zone_is_named(None, false));
+    for zone in [
+        "UTC",
+        "Asia/Kolkata",
+        ":Europe/Paris",
+        "EST5EDT",
+        "Etc/GMT+3",
+        "America/Port-au-Prince",
+        "America/New_York",
+    ] {
+        assert!(named(zone), "{zone}");
+        assert!(!zone_is_named(Some(OsStr::new(zone)), true), "{zone}");
+    }
+    assert!(!zone_is_named(None, true));
+    for zone in [
+        "",
+        ":",
+        "EST5EDT,M3.2.0,M11.1.0",
+        "EST5EDT,M3.2.0/-1,M11.1.0/2",
+        "<+03>-3",
+        "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1",
+        "a b",
+        "\u{e9}",
+    ] {
+        assert!(!named(zone), "{zone:?}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!zone_is_named(Some(OsStr::from_bytes(b"\xff")), false));
+    }
 }
 
 #[test]
@@ -180,6 +233,7 @@ fn config_reads_are_what_git_prints() {
               \ttwo = 2\n\tkilo = 1k\n\tmaybe = maybe\n\
               \tspoiled = maybe\n\tspoiled = true\n\
               \tabsolute = /some/where\n\trelative = some/where\n\thome = ~/x\n\
+              \tprefix = %(prefix)/x\n\tother = %(other)/x\n\tpercent = %x/y\n\
               \tlines = \"x\\ny\"\n\tspaced = \"  kept  \"\n\
               [filter \"My Filter\"]\n\tclean = cat %f\n\
               [filter \"a.b.C\"]\n\tprocess = run\n\
@@ -249,6 +303,14 @@ fn config_reads_are_what_git_prints() {
             code == 0 && expanded.ends_with("/x\n") && !expanded.starts_with('~'),
             "{expanded:?}"
         );
+        // The directory `git` is installed below, which only `git` knows.
+        let (code, expanded, _) = read(&repo, odd, Path, "a.prefix");
+        assert!(
+            code == 0 && expanded.ends_with("/x\n") && !expanded.starts_with('%'),
+            "{expanded:?}"
+        );
+        assert_eq!(read(&repo, odd, Path, "a.other"), found("%(other)/x"));
+        assert_eq!(reads(Path, "a.percent"), found("%x/y"));
         assert_eq!(read(&repo, odd, Path, "a.empty"), found(""));
         // A key without a value is refused, also when a value follows.
         for key in ["a.nov", "a.nopath"] {
@@ -580,8 +642,8 @@ fn the_zone_is_the_one_git_writes() {
         return;
     }
     let name = "the_zone_is_the_one_git_writes";
-    let cases: [(&str, Variables); 11] = [
-        ("", |_| Vec::new()),
+    let cases: [(&str, Variables); 15] = [
+        ("", |_| vec![("TZ", UNSET.to_owned())]),
         ("UTC", |_| vec![("TZ", "UTC".to_owned())]),
         ("Asia/Kolkata", |_| vec![("TZ", "Asia/Kolkata".to_owned())]),
         ("America/New_York", |_| {
@@ -598,6 +660,24 @@ fn the_zone_is_the_one_git_writes() {
         ("colon", |_| vec![("TZ", ":Europe/Paris".to_owned())]),
         ("Foo/Bar", |_| vec![("TZ", "Foo/Bar".to_owned())]),
         ("empty", |_| vec![("TZ", String::new())]),
+        // macOS refuses a rule with a negative transition time and `git`
+        // writes UTC there; elsewhere the rule is read.
+        ("negative", |_| {
+            vec![("TZ", "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1".to_owned())]
+        }),
+        ("negative-named", |_| {
+            vec![("TZ", "EST5EDT,M3.2.0/-1,M11.1.0/2".to_owned())]
+        }),
+        // macOS does not look into the directory, other systems do.
+        ("directory", |stage| {
+            vec![
+                ("TZ", "Asia/Tokyo".to_owned()),
+                ("TZDIR", other_zones(stage)),
+            ]
+        }),
+        ("directory-unknown", |stage| {
+            vec![("TZ", "Fake".to_owned()), ("TZDIR", other_zones(stage))]
+        }),
     ];
     let Some((stage, case)) = staged_in(module_path!(), name, &cases) else {
         return;
@@ -608,14 +688,26 @@ fn the_zone_is_the_one_git_writes() {
     let installed = |zone: &str| Path::new("/usr/share/zoneinfo").join(zone).exists();
     let doubt = Some("a time zone the library does not vouch for");
     match (case.as_str(), zone) {
+        // A rule written out, or another directory of zones: what `git`
+        // writes there depends on the system, and it is `git` that writes.
+        (
+            "rule" | "quoted" | "negative" | "negative-named" | "directory" | "directory-unknown",
+            zone,
+        ) => {
+            assert_eq!(reason(zone), doubt, "{case}");
+            match case.as_str() {
+                "quoted" => assert_eq!(written, "+0300"),
+                "rule" => assert!(written == "-0500" || written == "-0400", "{written}"),
+                _ => {}
+            }
+        }
         (_, Ok(zone)) => {
             assert_eq!(zone, written, "{case}");
             assert!(!["Foo/Bar", "empty"].contains(&case.as_str()));
             match case.as_str() {
                 "UTC" => assert_eq!(zone, "+0000"),
                 "Asia/Kolkata" => assert_eq!(zone, "+0530"),
-                "quoted" => assert_eq!(zone, "+0300"),
-                "America/New_York" | "EST5EDT" | "rule" => {
+                "America/New_York" | "EST5EDT" => {
                     assert!(zone == "-0500" || zone == "-0400", "{zone}");
                 }
                 "Australia/Lord_Howe" => assert!(zone == "+1030" || zone == "+1100", "{zone}"),
@@ -634,12 +726,25 @@ fn the_zone_is_the_one_git_writes() {
             let known = match case {
                 "" => Path::new("/etc/localtime").exists(),
                 "colon" => installed("Europe/Paris"),
-                "rule" | "quoted" => true,
                 named => installed(named),
             };
             assert!(!known, "{case}: {:?}", reason(zone));
         }
     }
+}
+
+/// A directory of zone files in which `Asia/Tokyo` and `Fake` hold the
+/// rules of other zones, where the machine has zone files at all.
+pub(super) fn other_zones(stage: &Stage) -> String {
+    let zones = PathBuf::from(stage.path("zones"));
+    fs::create_dir_all(zones.join("Asia")).unwrap();
+    let installed = Path::new("/usr/share/zoneinfo");
+    for (from, to) in [("America/New_York", "Asia/Tokyo"), ("Asia/Kolkata", "Fake")] {
+        if let Ok(rules) = fs::read(installed.join(from)) {
+            fs::write(zones.join(to), rules).unwrap();
+        }
+    }
+    zones.into_os_string().into_string().unwrap()
 }
 
 /// The path with its directory made real, for a last component that need
@@ -871,6 +976,37 @@ fn git_lists_its_configuration_once_per_state() {
             assert_eq!(taken, [(Helper::ConfigRead, doubt)]);
         }
         assert_eq!(since(before), (1, 4), "{format}");
+
+        // A listing the library does not take is not asked for again
+        // either: the first read lists and lets Git answer, the later
+        // ones only let Git answer.
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(home.join(TEST_HOME).is_file());
+        let user_file = home.join(".gitconfig");
+        fs::write(home.join("extra.cfg"), "[a]\n\tincluded = yes\n").unwrap();
+        for including in [
+            "[include]\n\tpath = extra.cfg\n",
+            "[includeIf \"gitdir:~/work/\"]\n\tpath = extra.cfg\n",
+            "[includeIf \"gitdir:/\"]\n\tpath = extra.cfg\n[a]\n\tlonger = file\n",
+        ] {
+            fs::write(&user_file, including).unwrap();
+            let before = (listings(&trace), starts(&trace));
+            for reads in 1..=3 {
+                let (answer, taken) = routes(|| {
+                    with_backend(Choice::Library, || {
+                        repo.config_read(ConfigForm::Text, "user.name")
+                    })
+                });
+                assert_eq!(answer.unwrap().stdout, "Changed\n");
+                let doubt = Route::Subprocess(INCLUDES);
+                assert_eq!(taken, [(Helper::ConfigRead, doubt)]);
+                assert_eq!(since(before), (1, 1 + reads), "{format} {including}");
+            }
+        }
+        fs::remove_file(&user_file).unwrap();
+        let before = (listings(&trace), starts(&trace));
+        assert_eq!(library_reads(&repo, "user.name"), "Changed\n");
+        assert_eq!(since(before), (1, 2), "{format}");
     }
 }
 
