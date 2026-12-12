@@ -452,6 +452,14 @@ fn settings_git_is_strict_about_are_left_to_git() {
             "invalid refspec",
         ),
         (
+            "[remote \"p\"]\n\tfetch = refs/heads/a..b:refs/x\n",
+            "invalid refspec",
+        ),
+        (
+            "[remote \"p\"]\n\tfetch = refs/heads/a:refs/x..y\n",
+            "invalid refspec",
+        ),
+        (
             "[remote \"p\"]\n\tfetch = \"refs/heads/a b:refs/x\"\n",
             "invalid refspec",
         ),
