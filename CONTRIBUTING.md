@@ -23,7 +23,9 @@ A local Git read answered by the Git library (`src/git/library.rs`) keeps its
 times: as above, with `WORKSPACE_MGR_GIT_BACKEND=git`, and with
 `WORKSPACE_MGR_GIT_BACKEND=library` (a value only test builds accept).
 A comparison test starts with `if !alone!() { return; }`: it then runs in a
-process of its own without `GIT_` variables and with an empty home directory.
+process of its own without `GIT_` variables, with `TZ=UTC` and with a home
+directory made for it. A test that writes into that home asserts that the
+file `.workspace-mgr-test-home` is there.
 
 A local Git write made by the library follows four rules:
 

@@ -66,8 +66,10 @@ known differences. `WORKSPACE_MGR_GIT_BACKEND=git` avoids each of them.
   A config file Git reads that held no key when Git was asked, in another
   place than these, is not watched; this matters only within one command.
 - The time zone of a reflog entry is the one the `jiff` library reads from
-  `TZ` and the system. It was equal to Git's for every zone tested, and a
-  zone it cannot determine is left to `git`.
+  `TZ` and the system. It was equal to Git's for every named zone tested. A
+  zone it cannot determine, a `TZ` that writes a rule out instead of naming
+  a zone, and any `TZDIR` are left to `git`: there the C library of macOS
+  and `jiff` were found to differ.
 
 `workspace-mgr manage` converts legacy DVC metadata into versioned native JSON
 manifests while retaining exact object versions and reusable cache bytes.

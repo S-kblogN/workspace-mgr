@@ -390,9 +390,10 @@ Differences that are known and left:
 Comparison tests in `src/git/backend_tests.rs` run every query through both
 bodies on the same temporary repositories, in SHA-1 and SHA-256 and in every
 repository shape above, and require equal results and the expected route.
-Each test runs in a process of its own without `GIT_` variables and with an
-empty home directory, so a variable set by `git bisect run` or a hook and the
-settings of whoever runs the tests decide nothing.
+Each test runs in a process of its own without `GIT_` variables, with
+`TZ=UTC` and with a home directory made for it that holds no configuration,
+so a variable set by `git bisect run` or a hook, the time zone of the
+machine and the settings of whoever runs the tests decide nothing.
 
 ### Git's configuration
 
