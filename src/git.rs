@@ -177,11 +177,9 @@ enum Helper {
     ObjectWrite,
     RefUpdate,
     RemoteUrls,
-    // The next four have no library body yet.
-    #[cfg_attr(not(test), expect(dead_code))]
     ChangedPaths,
-    #[cfg_attr(not(test), expect(dead_code))]
     TreeChanges,
+    // The next two have no library body yet.
     #[cfg_attr(not(test), expect(dead_code))]
     NewObjects,
     #[cfg_attr(not(test), expect(dead_code))]
@@ -329,6 +327,64 @@ impl FileState {
         let changed = self.modified;
         matches!((self.modified, changed), (Some(modified), Some(changed))
             if modified <= moment && changed <= moment)
+    }
+}
+
+const UNREAD_INDEX: &str = "git has not read this index";
+const SPLIT_INDEX: &str = "a split index";
+const UNTOLD_INDEX: &str = "the state of the index cannot be told";
+
+/// The index of a checkout as it was found; a file that is not there is a
+/// state like any other.
+struct IndexState {
+    file: PathBuf,
+    state: Option<FileState>,
+}
+
+type IndexStates = HashMap<PathBuf, std::collections::HashSet<Option<FileState>>>;
+
+impl IndexState {
+    /// The states in which `git` has read each index in this process.
+    fn read_by_git() -> &'static Mutex<IndexStates> {
+        static READ: OnceLock<Mutex<IndexStates>> = OnceLock::new();
+        READ.get_or_init(Mutex::default)
+    }
+
+    /// A split index is read from a second file as well, which is not
+    /// watched; its state is never taken.
+    fn of(git_dir: &Path) -> library::Answer<Self> {
+        let file = git_dir.join("index");
+        let Some(state) = FileState::of(&file) else {
+            return Err(library::Doubt(UNTOLD_INDEX));
+        };
+        let Ok(entries) = fs::read_dir(git_dir) else {
+            return Err(library::Doubt(UNTOLD_INDEX));
+        };
+        for entry in entries {
+            match entry {
+                Ok(entry)
+                    if !entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b"sharedindex.") => {}
+                Ok(_) => return Err(library::Doubt(SPLIT_INDEX)),
+                Err(_) => return Err(library::Doubt(UNTOLD_INDEX)),
+            }
+        }
+        Ok(Self { file, state })
+    }
+
+    fn was_read(&self) -> bool {
+        Self::read_by_git().lock().is_ok_and(|read| {
+            read.get(&self.file)
+                .is_some_and(|states| states.contains(&self.state))
+        })
+    }
+
+    fn remember(self) {
+        if let Ok(mut read) = Self::read_by_git().lock() {
+            read.entry(self.file).or_default().insert(self.state);
+        }
     }
 }
 
@@ -2297,7 +2353,12 @@ impl GitRepo {
     /// The paths that differ between two trees, sorted. A rename is its two
     /// paths.
     pub(crate) fn changed_paths(&self, old: &str, new: &str) -> Result<Vec<String>> {
-        self.changed_paths_git(old, new)
+        self.route_facts(
+            Helper::ChangedPaths,
+            library::Purpose::Replaced,
+            |repo, facts| repo.changed_paths(facts, old, new),
+            || self.changed_paths_git(old, new),
+        )
     }
 
     fn changed_paths_git(&self, old: &str, new: &str) -> Result<Vec<String>> {
@@ -2320,7 +2381,32 @@ impl GitRepo {
         new: &str,
         keep: Changed<'_>,
     ) -> Result<Vec<TreeChange>> {
-        self.tree_changes_git(old, new, keep)
+        // `git diff-tree` reads the index before it compares and fails on
+        // one it cannot read, and the library does not judge an index. So
+        // it answers only while the index is in a state in which `git` has
+        // made this comparison in this process; else `git` makes it, which
+        // is the proof for the next call.
+        let seen = std::cell::Cell::new(None);
+        self.route_facts(
+            Helper::TreeChanges,
+            library::Purpose::Replaced,
+            |repo, facts| {
+                let state = IndexState::of(repo.git_dir())?;
+                let read = state.was_read();
+                seen.set(Some(state));
+                if !read {
+                    return Err(library::Doubt(UNREAD_INDEX));
+                }
+                repo.tree_changes(facts, old, new, keep)
+            },
+            || {
+                let changes = self.tree_changes_git(old, new, keep)?;
+                if let Some(state) = seen.take() {
+                    state.remember();
+                }
+                Ok(changes)
+            },
+        )
     }
 
     fn tree_changes_git(&self, old: &str, new: &str, keep: Changed<'_>) -> Result<Vec<TreeChange>> {

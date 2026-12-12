@@ -14,9 +14,11 @@ use super::{BACKEND_VARIABLE, Choice, ConfigForm, GitRepo, Helper, Route, routes
 use crate::error::Result;
 
 mod ancestry;
+mod diffs;
 mod environment;
 mod facts;
 mod fallbacks;
+mod generated;
 mod objects;
 mod objects_written;
 mod paths;
@@ -1235,6 +1237,76 @@ fn bench_backends() {
         bench_writes(&bench);
         if format == "sha1" {
             bench_reads(&bench);
+        }
+    }
+}
+
+/// Per-call times of the two tree comparisons over 2400 files, with one
+/// file changed and with 60, the objects loose and then packed.
+#[test]
+#[ignore = "a measurement; run in a release build with --nocapture"]
+fn bench_tree_comparisons() {
+    use std::fmt::Write as _;
+
+    use super::Changed;
+
+    for format in FORMATS {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(directory.path(), format);
+        git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+        let path = |file: usize| format!("d{:02}/f{file:04}.dvc", file % 40);
+        let mut script = String::new();
+        for (commit, changed) in [
+            (0..2400).collect(),
+            vec![7],
+            (0..60).map(|n| n * 41).collect(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let changed: Vec<usize> = changed;
+            write!(
+                script,
+                "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+                 data 1\nc\n",
+                1_700_000_000 + commit
+            )
+            .unwrap();
+            for file in changed {
+                let content = format!("content of {file} in commit {commit}\n");
+                let path = path(file);
+                write!(
+                    script,
+                    "M 100644 inline {path}\ndata {}\n{content}",
+                    content.len()
+                )
+                .unwrap();
+            }
+            script.push('\n');
+        }
+        git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+        let base = git(&repo, ["rev-parse", "refs/heads/main~2"]);
+        let one = git(&repo, ["rev-parse", "refs/heads/main~1"]);
+        let sixty = git(&repo, ["rev-parse", "refs/heads/main"]);
+        let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
+        for state in ["loose", "packed"] {
+            if state == "packed" {
+                git(&repo, ["gc", "-q", "--prune=now"]);
+            }
+            println!("-- {format}, objects {state}");
+            for (label, old, new) in [("1 change", &base, &one), ("60 changes", &one, &sixty)] {
+                race(&format!("changed_paths, {label}"), [300, 300], |_| {
+                    repo.changed_paths(old, new)
+                });
+                race(&format!("tree_changes, {label}"), [300, 300], |_| {
+                    repo.tree_changes(old, new, Changed::All)
+                });
+                race(
+                    &format!("tree_changes of pointers, {label}"),
+                    [300, 300],
+                    |_| repo.tree_changes(old, new, pointers),
+                );
+            }
         }
     }
 }

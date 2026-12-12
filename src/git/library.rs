@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use super::facts::Facts;
+use super::facts::{Facts, Reads};
 
 /// Why the library does not answer. It is never shown to the user: the answer
 /// and any error then come from `git`.
@@ -1886,6 +1886,248 @@ impl Repo {
             );
         }
         Ok(peeled)
+    }
+}
+
+const HIDDEN_SUBMODULE: &str = "a submodule change git may hide";
+const ODD_SELECTION: &str = "a selection git may match in its own way";
+const NAMED_FILE: &str = "a file has the name of a revision";
+
+type Changed<'a> = super::Changed<'a>;
+
+/// The comparisons of one call, each tree parsed once. It walks two trees
+/// as `git diff-tree -r` does: in the order of their entries, into every
+/// directory that differs or that only one side has, and never into a
+/// submodule or a blob.
+struct Comparison<'a> {
+    repo: &'a Repo,
+    keep: Changed<'a>,
+    trees: HashMap<gix::ObjectId, Rc<Vec<Entry>>>,
+    zero: String,
+    records: Vec<super::TreeChange>,
+}
+
+impl<'a> Comparison<'a> {
+    /// `keep` has to be made of plain words: `git` reads other characters
+    /// of a pathspec as a pattern or as magic.
+    fn new(repo: &'a Repo, keep: Changed<'a>) -> Answer<Self> {
+        let word = |text: &str| {
+            !text.is_empty()
+                && text
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        };
+        let plain = match keep {
+            Changed::All => true,
+            Changed::Ending(suffixes) => suffixes.iter().all(|suffix| word(suffix)),
+            // `git` reads a dot or two of them as a directory.
+            Changed::Named(name) => word(name) && !matches!(name, "." | ".."),
+        };
+        if !plain {
+            return doubt(ODD_SELECTION);
+        }
+        Ok(Self {
+            repo,
+            keep,
+            trees: HashMap::new(),
+            zero: "0".repeat(repo.hex_length()),
+            records: Vec::new(),
+        })
+    }
+
+    /// Whether `git` selects the path of a file with the pathspecs that
+    /// `keep` stands for. A directory whose own name is the pattern is
+    /// matched as a prefix, with all that is below it.
+    fn keeps(&self, path: &[u8]) -> bool {
+        let below = |path: &[u8], stars: &[u8], name: &[u8]| {
+            path.strip_prefix(stars)
+                .and_then(|rest| rest.strip_prefix(name))
+                .is_some_and(|rest| rest.starts_with(b"/"))
+        };
+        match self.keep {
+            Changed::All => true,
+            Changed::Ending(suffixes) => {
+                suffixes.is_empty()
+                    || suffixes.iter().any(|suffix| {
+                        path.ends_with(suffix.as_bytes()) || below(path, b"*", suffix.as_bytes())
+                    })
+            }
+            Changed::Named(name) => {
+                let name = name.as_bytes();
+                path == name
+                    || path
+                        .strip_suffix(name)
+                        .is_some_and(|before| before.ends_with(b"/"))
+                    || below(path, b"**/", name)
+            }
+        }
+    }
+
+    fn entries(&mut self, tree: Option<gix::ObjectId>) -> Answer<Rc<Vec<Entry>>> {
+        let Some(tree) = tree else {
+            return Ok(Rc::default());
+        };
+        if let Some(entries) = self.trees.get(&tree) {
+            return Ok(Rc::clone(entries));
+        }
+        let entries = Rc::new(self.repo.tree(tree)?);
+        self.trees.insert(tree, Rc::clone(&entries));
+        Ok(entries)
+    }
+
+    fn record(&mut self, old: Option<&Entry>, new: Option<&Entry>, status: char, path: &[u8]) {
+        let side = |entry: Option<&Entry>| match entry {
+            Some(entry) => (entry_text(entry.kind).0, entry.id.to_hex().to_string()),
+            None => ("000000", self.zero.clone()),
+        };
+        let ((old_mode, old_oid), (new_mode, new_oid)) = (side(old), side(new));
+        self.records.push(super::TreeChange {
+            old_mode: old_mode.to_owned(),
+            new_mode: new_mode.to_owned(),
+            old_oid,
+            new_oid,
+            status,
+            path: String::from_utf8_lossy(path).into_owned(),
+        });
+    }
+
+    /// An entry only one side has.
+    fn one_sided(
+        &mut self,
+        entry: &Entry,
+        added: bool,
+        path: &mut Vec<u8>,
+        depth: usize,
+    ) -> Answer<()> {
+        let start = path.len();
+        path.extend_from_slice(&entry.name);
+        if entry.kind == EntryKind::Tree {
+            path.push(b'/');
+            let (old, new) = match added {
+                true => (None, Some(entry.id)),
+                false => (Some(entry.id), None),
+            };
+            self.compare(old, new, path, depth + 1)?;
+        } else if self.keeps(path) {
+            match added {
+                true => self.record(None, Some(entry), 'A', path),
+                false => self.record(Some(entry), None, 'D', path),
+            }
+        }
+        path.truncate(start);
+        Ok(())
+    }
+
+    fn compare(
+        &mut self,
+        old: Option<gix::ObjectId>,
+        new: Option<gix::ObjectId>,
+        path: &mut Vec<u8>,
+        depth: usize,
+    ) -> Answer<()> {
+        if depth > TREE_DEPTH {
+            return doubt(DEEP_TREE);
+        }
+        let (before, after) = (self.entries(old)?, self.entries(new)?);
+        let (mut left, mut right) = (before.iter().peekable(), after.iter().peekable());
+        loop {
+            let order = match (left.peek(), right.peek()) {
+                (None, None) => return Ok(()),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                // A file and a directory of one name are two entries, the
+                // file first.
+                (Some(one), Some(other)) => gix::objs::tree::name_order(
+                    &one.name,
+                    one.kind == EntryKind::Tree,
+                    &other.name,
+                    other.kind == EntryKind::Tree,
+                ),
+            };
+            let one = left.next_if(|_| order.is_le());
+            let other = right.next_if(|_| order.is_ge());
+            match (one, other) {
+                (Some(one), None) => self.one_sided(one, false, path, depth)?,
+                (None, Some(other)) => self.one_sided(other, true, path, depth)?,
+                (Some(one), Some(other)) if one.kind == other.kind && one.id == other.id => {}
+                (Some(one), Some(other)) => {
+                    let start = path.len();
+                    path.extend_from_slice(&one.name);
+                    if one.kind == EntryKind::Tree {
+                        path.push(b'/');
+                        self.compare(Some(one.id), Some(other.id), path, depth + 1)?;
+                    } else if self.keeps(path) {
+                        // `git` leaves this change out when a setting, also
+                        // one in the work tree's `.gitmodules`, says so.
+                        if one.kind == EntryKind::Commit && other.kind == EntryKind::Commit {
+                            return doubt(HIDDEN_SUBMODULE);
+                        }
+                        let (from, to) = (entry_text(one.kind).0, entry_text(other.kind).0);
+                        let status = if from[..3] == to[..3] { 'M' } else { 'T' };
+                        self.record(Some(one), Some(other), status, path);
+                    }
+                    path.truncate(start);
+                }
+                (None, None) => return Ok(()),
+            }
+        }
+    }
+}
+
+impl Repo {
+    /// The directory of this checkout's own files, where its index is.
+    pub(super) fn git_dir(&self) -> &Path {
+        self.inner.git_dir()
+    }
+
+    /// Without `--` before them `git` takes a revision that is also the
+    /// name of a file below the root for ambiguous, and fails.
+    fn not_a_file(&self, revision: &str) -> Answer<()> {
+        match std::fs::symlink_metadata(self.root.join(revision)) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(())
+            }
+            _ => doubt(NAMED_FILE),
+        }
+    }
+
+    fn compared(&self, old: &str, new: &str, keep: Changed<'_>) -> Answer<Vec<super::TreeChange>> {
+        let mut comparison = Comparison::new(self, keep)?;
+        let (old, new) = (self.root_tree(old)?, self.root_tree(new)?);
+        comparison.compare(Some(old), Some(new), &mut Vec::new(), 0)?;
+        Ok(comparison.records)
+    }
+
+    /// The records of `git diff-tree -r --no-renames <old> <new>` for the
+    /// kept paths, in its order.
+    pub(super) fn tree_changes(
+        &self,
+        facts: &Facts,
+        old: &str,
+        new: &str,
+        keep: Changed<'_>,
+    ) -> Answer<Vec<super::TreeChange>> {
+        facts.quiet_for(Reads::DiffTree)?;
+        if keep.pathspecs().is_empty() {
+            self.not_a_file(old)?;
+            self.not_a_file(new)?;
+        }
+        self.compared(old, new, keep)
+    }
+
+    /// The paths of `git diff --name-only --no-renames <old> <new> --`,
+    /// sorted.
+    pub(super) fn changed_paths(&self, facts: &Facts, old: &str, new: &str) -> Answer<Vec<String>> {
+        facts.quiet_for(Reads::Diff)?;
+        let records = self.compared(old, new, Changed::All)?;
+        let mut paths: Vec<String> = records.into_iter().map(|record| record.path).collect();
+        paths.sort();
+        Ok(paths)
     }
 }
 
