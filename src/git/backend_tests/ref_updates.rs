@@ -1394,5 +1394,17 @@ fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
             repo.write_blob(b"beside a replace ref\n")
         });
         stored.unwrap();
+        // Among the packed refs it is found only when they are read.
+        let twin = Twin::of(&lab, "replacing-packed", Form::Loose);
+        for repo in twin.both() {
+            git(repo, ["replace", lab.id("third"), lab.id("second")]);
+            git(repo, ["pack-refs", "--all"]);
+        }
+        let update = Update::of(UNRELATED, lab.id("third"), Expected::Any);
+        assert_eq!(left(&twin, "replace refs", update), Ok(()));
+        assert_eq!(
+            tip(&twin.library, UNRELATED).as_deref(),
+            Some(lab.id("third"))
+        );
     }
 }

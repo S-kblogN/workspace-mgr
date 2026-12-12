@@ -1026,3 +1026,24 @@ fn concurrent_writers_and_a_collection_lose_nothing() {
         fsck(&repo);
     }
 }
+
+/// What would keep the library from reading an object back is looked for
+/// before it writes: beside an index over several packs, which it does
+/// not read, the write is the one of `git`.
+#[test]
+fn a_store_the_library_does_not_read_leaves_the_write_to_git() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let twin = Twin::of(&lab, "indexed", Form::Packed);
+        for repo in twin.both() {
+            git(repo, ["multi-pack-index", "write"]);
+        }
+        let written = agree_written(&twin, Expect::Git("multi-pack index"), |repo| {
+            repo.write_blob(b"beside an index of packs\n")
+        });
+        written.unwrap();
+    }
+}
