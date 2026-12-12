@@ -19,6 +19,7 @@ mod environment;
 mod facts;
 mod fallbacks;
 mod generated;
+mod listings;
 mod objects;
 mod objects_written;
 mod paths;
@@ -1306,6 +1307,88 @@ fn bench_tree_comparisons() {
                     [300, 300],
                     |_| repo.tree_changes(old, new, pointers),
                 );
+            }
+        }
+    }
+}
+
+/// Per-call times of the listing a plan and a publish ask for: a projected
+/// tree against the target and the base, over a base of 2400 files in 80
+/// trees and of 20 000 files in about 2000 trees, loose and then packed.
+#[test]
+#[ignore = "a measurement; run in a release build with --nocapture"]
+fn bench_object_listings() {
+    use std::fmt::Write as _;
+
+    use super::Start;
+
+    type Place = fn(usize) -> String;
+    let sizes: [(&str, usize, Place, u32); 2] = [
+        (
+            "2400 files",
+            2400,
+            |file| format!("d{:02}/f{file:04}", file % 79),
+            100,
+        ),
+        (
+            "20000 files",
+            20_000,
+            |file| format!("a{:02}/b{:02}/f{file:05}", file % 40, file / 40 % 50),
+            30,
+        ),
+    ];
+    for format in FORMATS {
+        for (label, files, place, calls) in sizes {
+            let directory = tempfile::tempdir().unwrap();
+            let repo = init(directory.path(), format);
+            git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+            let mut script = String::new();
+            for (commit, changed) in [(0..files).collect(), vec![7, 1500], vec![9, 11, 2000]]
+                .into_iter()
+                .enumerate()
+            {
+                let changed: Vec<usize> = changed;
+                write!(
+                    script,
+                    "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+                     data 1\nc\n",
+                    1_700_000_000 + commit
+                )
+                .unwrap();
+                for file in changed {
+                    let content = format!("content of {file} in commit {commit}\n");
+                    let path = place(file);
+                    write!(
+                        script,
+                        "M 100644 inline {path}\ndata {}\n{content}",
+                        content.len()
+                    )
+                    .unwrap();
+                }
+                script.push('\n');
+            }
+            git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+            let base = git(&repo, ["rev-parse", "refs/heads/main~2"]);
+            let target = git(&repo, ["rev-parse", "refs/heads/main~1"]);
+            let projected = git(&repo, ["rev-parse", "refs/heads/main^{tree}"]);
+            let trees = git(&repo, ["ls-tree", "-r", "-t", "-d", &base]);
+            let trees = trees.lines().count() + 1;
+            let known = [
+                Start::TreeOf(&target),
+                Start::Commit(&base),
+                Start::TreeOf(&base),
+            ];
+            for state in ["loose", "packed"] {
+                if state == "packed" {
+                    git(&repo, ["gc", "-q", "--prune=now"]);
+                }
+                println!("-- {format}, {label} in {trees} trees, objects {state}");
+                race("new_objects, tree beside target", [calls, calls], |_| {
+                    repo.new_objects(&[Start::Tree(&projected)], &known)
+                });
+                race("new_objects, tree against base", [calls, calls], |_| {
+                    repo.new_objects(&[Start::Tree(&projected)], &known[1..])
+                });
             }
         }
     }

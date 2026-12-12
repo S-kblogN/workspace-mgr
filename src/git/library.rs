@@ -2131,6 +2131,200 @@ impl Repo {
     }
 }
 
+const COMMIT_WALK: &str = "a walk of commits";
+const NOTHING_WANTED: &str = "nothing is wanted";
+const MANY_TREES: &str = "many trees";
+const TWO_KINDS: &str = "an object is named as a directory and as a file";
+const UNSTORED_FILE: &str = "a listed file is not stored as a blob";
+
+/// The most trees one listing reads, each of them whole and hashed. From
+/// packs `git` is the quicker one past about this many; where the trees
+/// are loose files it is so much earlier.
+const LISTED_TREES: usize = 4_000;
+
+type Start<'a> = super::Start<'a>;
+
+/// One listing as `git rev-list --objects` makes it of trees: the objects
+/// it has met, by whether a directory named them. `git` gives up when one
+/// id is named as a directory and as a file.
+struct ObjectListing<'a> {
+    repo: &'a Repo,
+    met: HashMap<gix::ObjectId, bool>,
+    read: usize,
+    most: usize,
+    objects: Vec<super::ListedObject>,
+    files: Vec<gix::ObjectId>,
+}
+
+impl ObjectListing<'_> {
+    /// Whether the object is met for the first time.
+    fn meet(&mut self, id: gix::ObjectId, tree: bool) -> Answer<bool> {
+        match self.met.insert(id, tree) {
+            None => Ok(true),
+            Some(before) if before == tree => Ok(false),
+            Some(_) => doubt(TWO_KINDS),
+        }
+    }
+
+    fn tree(&mut self, id: gix::ObjectId) -> Answer<Vec<Entry>> {
+        if self.read == self.most {
+            return doubt(MANY_TREES);
+        }
+        self.read += 1;
+        self.repo.tree(id)
+    }
+
+    /// Takes a tree and all that is below it for known. `git` passes over
+    /// a tree it does not find here; the library does not judge that.
+    fn exclude(&mut self, tree: gix::ObjectId, depth: usize) -> Answer<()> {
+        if depth > TREE_DEPTH {
+            return doubt(DEEP_TREE);
+        }
+        if !self.meet(tree, true)? {
+            return Ok(());
+        }
+        for entry in self.tree(tree)? {
+            match entry.kind {
+                EntryKind::Tree => self.exclude(entry.id, depth + 1)?,
+                // A submodule's commit is no object of this repository.
+                EntryKind::Commit => {}
+                _ => {
+                    self.meet(entry.id, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, id: gix::ObjectId, path: &[u8]) {
+        // `git` ends the name where the path has a line feed.
+        let end = path.iter().position(|byte| *byte == b'\n');
+        let name = &path[..end.unwrap_or(path.len())];
+        self.objects.push(super::ListedObject {
+            oid: id.to_hex().to_string(),
+            name: Some(String::from_utf8_lossy(name).into_owned()),
+        });
+    }
+
+    /// Lists a tree and what is below it in the stored order, each object
+    /// where it is met first and under the path it has there.
+    fn list(&mut self, tree: gix::ObjectId, path: &mut Vec<u8>, depth: usize) -> Answer<()> {
+        if depth > TREE_DEPTH {
+            return doubt(DEEP_TREE);
+        }
+        if !self.meet(tree, true)? {
+            return Ok(());
+        }
+        let entries = self.tree(tree)?;
+        self.show(tree, path);
+        let start = path.len();
+        if start > 0 {
+            path.push(b'/');
+        }
+        let below = path.len();
+        for entry in entries {
+            path.extend_from_slice(&entry.name);
+            match entry.kind {
+                EntryKind::Tree => self.list(entry.id, path, depth + 1)?,
+                EntryKind::Commit => {}
+                _ => {
+                    if self.meet(entry.id, false)? {
+                        self.files.push(entry.id);
+                        self.show(entry.id, path);
+                    }
+                }
+            }
+            path.truncate(below);
+        }
+        path.truncate(start);
+        Ok(())
+    }
+}
+
+impl Repo {
+    /// The tree of a commit that is given by its own id.
+    fn tree_of(&self, commit: gix::ObjectId) -> Answer<gix::ObjectId> {
+        let (kind, data) = self.read(commit)?;
+        if kind != gix::objs::Kind::Commit {
+            return doubt(NOT_A_COMMIT);
+        }
+        let Some(tree) = commit_tree(&data, self.hex_length()) else {
+            return doubt(ODD_OBJECT);
+        };
+        let theirs = gix::objs::CommitRefIter::from_bytes(&data, commit.kind()).tree_id()?;
+        if theirs.to_hex().to_string().as_bytes() != tree {
+            return doubt(ODD_OBJECT);
+        }
+        Ok(theirs)
+    }
+
+    /// The lines of `git rev-list --objects <wanted> --not <known>` where
+    /// no commit is wanted: the wanted trees and what is below them, less
+    /// the known trees and what is below those. A known commit takes
+    /// nothing away then; `git` reads it all the same.
+    pub(super) fn new_objects(
+        &self,
+        facts: &Facts,
+        wanted: &[Start<'_>],
+        known: &[Start<'_>],
+    ) -> Answer<Vec<super::ListedObject>> {
+        facts.quiet_for(Reads::RevList)?;
+        if wanted.is_empty() {
+            return doubt(NOTHING_WANTED);
+        }
+        if wanted.iter().any(|start| matches!(start, Start::Commit(_))) {
+            return doubt(COMMIT_WALK);
+        }
+        let mut roots = Vec::new();
+        for (start, known) in (wanted.iter().map(|start| (start, false)))
+            .chain(known.iter().map(|start| (start, true)))
+        {
+            let (Start::Commit(hex) | Start::Tree(hex) | Start::TreeOf(hex)) = *start;
+            // `git` reads other spellings of an id, and names.
+            if !matches!(hex.len(), 40 | 64) || !lower_hex(hex.as_bytes(), hex.len()) {
+                return doubt(ODD_ID);
+            }
+            // The revisions are given without `--` after them.
+            self.not_a_file(&start.revision())?;
+            let id = self.id(hex)?;
+            match start {
+                Start::Tree(_) => roots.push((id, known)),
+                Start::TreeOf(_) => roots.push((self.tree_of(id)?, known)),
+                Start::Commit(_) => {
+                    self.tree_of(id)?;
+                }
+            }
+        }
+        let mut listing = ObjectListing {
+            repo: self,
+            met: HashMap::new(),
+            read: 0,
+            #[cfg(test)]
+            most: super::LISTED_TREES.get().unwrap_or(LISTED_TREES),
+            #[cfg(not(test))]
+            most: LISTED_TREES,
+            objects: Vec::new(),
+            files: Vec::new(),
+        };
+        for (tree, _) in roots.iter().filter(|(_, known)| *known) {
+            listing.exclude(*tree, 0)?;
+        }
+        for (tree, _) in roots.iter().filter(|(_, known)| !*known) {
+            listing.list(*tree, &mut Vec::new(), 0)?;
+        }
+        // `git` fails when a file it lists is not stored. It does not read
+        // the file, and neither is it read here.
+        self.sound_packs()?;
+        for file in &listing.files {
+            match gix::prelude::Header::try_header(&self.inner.objects, file)? {
+                Some(header) if header.kind() == gix::objs::Kind::Blob => {}
+                _ => return doubt(UNSTORED_FILE),
+            }
+        }
+        Ok(listing.objects)
+    }
+}
+
 const NOT_A_COMMIT: &str = "the revision does not name a commit";
 const SHALLOW: &str = "a shallow repository";
 const LONG_HISTORY: &str = "the history is long";

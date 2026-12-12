@@ -43,7 +43,7 @@ pub(super) fn primed(repo: &GitRepo) {
     assert_eq!(taken, [Route::Subprocess(UNREAD_INDEX)]);
 }
 
-fn fresh(format: &str) -> (tempfile::TempDir, GitRepo) {
+pub(super) fn fresh(format: &str) -> (tempfile::TempDir, GitRepo) {
     let directory = tempfile::tempdir().unwrap();
     let repo = init(&directory.path().join("repo"), format);
     (directory, repo)
@@ -633,7 +633,7 @@ fn constructed_pairs_of_trees_compare_the_same() {
     }
 }
 
-fn store_tree(store: &mut Store, files: &[(&str, &'static str, usize)]) -> String {
+pub(super) fn store_tree(store: &mut Store, files: &[(&str, &'static str, usize)]) -> String {
     store.tree(&Node::of(files))
 }
 

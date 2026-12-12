@@ -179,9 +179,8 @@ enum Helper {
     RemoteUrls,
     ChangedPaths,
     TreeChanges,
-    // The next two have no library body yet.
-    #[cfg_attr(not(test), expect(dead_code))]
     NewObjects,
+    // The next one has no library body yet.
     #[cfg_attr(not(test), expect(dead_code))]
     HistoryChanges,
     #[cfg(test)]
@@ -446,6 +445,13 @@ thread_local! {
     /// reading that confirms it.
     static AFTER_OBJECT_WRITE: std::cell::Cell<Option<fn(&Path)>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most trees an object listing of this thread reads, for a test
+    /// that passes the bound with few trees.
+    static LISTED_TREES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -2422,7 +2428,12 @@ impl GitRepo {
         wanted: &[Start<'_>],
         known: &[Start<'_>],
     ) -> Result<Vec<ListedObject>> {
-        self.new_objects_git(wanted, known)
+        self.route_facts(
+            Helper::NewObjects,
+            library::Purpose::Replaced,
+            |repo, facts| repo.new_objects(facts, wanted, known),
+            || self.new_objects_git(wanted, known),
+        )
     }
 
     fn new_objects_git(
