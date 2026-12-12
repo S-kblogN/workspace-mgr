@@ -909,72 +909,243 @@ fn race<T: PartialEq + Debug>(label: &str, calls: [u32; 2], query: impl Fn(usize
     );
 }
 
-/// Requirement to measure, not a test of behaviour: prints per-call times
-/// of the hottest queries with the objects loose and then packed.
-#[test]
-#[ignore = "a measurement; run in a release build with --nocapture"]
-fn bench_backends() {
-    use std::fmt::Write as _;
+/// The repository the measurements run on: 20 commits, the last with
+/// 1000 files, and 1000 refs outside the branches.
+struct Bench {
+    _directory: tempfile::TempDir,
+    repo: GitRepo,
+    head: String,
+    first: String,
+    paths: Vec<String>,
+    claims: Vec<String>,
+    ids: Vec<String>,
+}
 
-    let directory = tempfile::tempdir().unwrap();
-    let repo = init(directory.path(), "sha1");
-    git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
-    let paths: Vec<String> = (0..1000)
-        .map(|file| format!("d{:02}/f{file:04}.txt", file % 20))
-        .collect();
-    let mut script = String::new();
-    for commit in 0..20 {
-        let message = format!("commit {commit}");
-        let when = 1_700_000_000 + commit;
-        write!(
-            script,
-            "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {when} +0000\n\
-             data {}\n{message}\n",
-            message.len()
-        )
-        .unwrap();
-        let files = if commit == 19 {
-            &paths[..]
-        } else {
-            &paths[..1]
-        };
-        for path in files {
-            let content = format!("content of {path} in commit {commit}\n");
+impl Bench {
+    fn new(format: &str) -> Self {
+        use std::fmt::Write as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(directory.path(), format);
+        git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+        let paths: Vec<String> = (0..1000)
+            .map(|file| format!("d{:02}/f{file:04}.txt", file % 20))
+            .collect();
+        let mut script = String::new();
+        for commit in 0..20 {
+            let message = format!("commit {commit}");
+            let when = 1_700_000_000 + commit;
             write!(
                 script,
-                "M 100644 inline {path}\ndata {}\n{content}",
-                content.len()
+                "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {when} +0000\n\
+                 data {}\n{message}\n",
+                message.len()
             )
             .unwrap();
+            let files = if commit == 19 {
+                &paths[..]
+            } else {
+                &paths[..1]
+            };
+            for path in files {
+                let content = format!("content of {path} in commit {commit}\n");
+                write!(
+                    script,
+                    "M 100644 inline {path}\ndata {}\n{content}",
+                    content.len()
+                )
+                .unwrap();
+            }
+            script.push('\n');
         }
-        script.push('\n');
+        git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+        let head = git(&repo, ["rev-parse", "refs/heads/main"]);
+        let first = git(&repo, ["rev-list", "--max-parents=0", "refs/heads/main"]);
+        let claims: Vec<String> = (0..1000)
+            .map(|claim| format!("refs/workspace-mgr/claims/c{claim:04}"))
+            .collect();
+        let created: String = claims
+            .iter()
+            .map(|claim| format!("create {claim} {head}\n"))
+            .collect();
+        git_fed(&repo, &["update-ref", "--stdin"], created.as_bytes());
+        let ids = with_backend(Choice::Subprocess, || repo.blob_ids(&head, &paths)).unwrap();
+        let ids: Vec<String> = paths
+            .iter()
+            .map(|path| ids[path].clone().unwrap())
+            .collect();
+        git(
+            &repo,
+            ["remote", "add", "origin", "https://example.invalid/o/r.git"],
+        );
+        git(&repo, ["update-ref", "refs/heads/apart", &head]);
+        Self {
+            _directory: directory,
+            repo,
+            head,
+            first,
+            paths,
+            claims,
+            ids,
+        }
     }
-    git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
-    let head = git(&repo, ["rev-parse", "refs/heads/main"]);
-    let first = git(&repo, ["rev-list", "--max-parents=0", "refs/heads/main"]);
-    let claims: Vec<String> = (0..1000)
-        .map(|claim| format!("refs/workspace-mgr/claims/c{claim:04}"))
-        .collect();
-    let created: String = claims
-        .iter()
-        .map(|claim| format!("create {claim} {head}\n"))
-        .collect();
-    git_fed(&repo, &["update-ref", "--stdin"], created.as_bytes());
-    let ids = with_backend(Choice::Subprocess, || repo.blob_ids(&head, &paths)).unwrap();
-    let ids: Vec<String> = paths
-        .iter()
-        .map(|path| ids[path].clone().unwrap())
-        .collect();
+}
 
-    race("config_read", [100, 1000], |_| {
+/// The wall time of `calls` runs of `write` under each backend. Each
+/// backend gets inputs of its own, so that neither finds what the other
+/// left.
+fn race_written<T>(label: &str, calls: u32, write: impl Fn(Choice, u32) -> Result<T>) {
+    let run = |choice| {
+        let started = std::time::Instant::now();
+        let ((), taken) = routes(|| {
+            for call in 0..calls {
+                with_backend(choice, || write(choice, call)).unwrap();
+            }
+        });
+        let each = started.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
+        let answered = taken
+            .iter()
+            .filter(|(_, route)| *route == Route::Library)
+            .count();
+        (each, answered, taken.len())
+    };
+    let (git_each, ..) = run(Choice::Subprocess);
+    let (library_each, answered, asked) = run(Choice::Library);
+    println!(
+        "{label:<34} git {git_each:>10.1} us x{calls:<5} library {library_each:>10.1} us \
+         x{calls:<5} ({answered}/{asked} by the library) ratio {:.1}",
+        git_each / library_each
+    );
+}
+
+const FIRST_CALL: &str = "WORKSPACE_MGR_BENCH_FIRST_CALL";
+const FIRST_CALLS: [&str; 7] = [
+    "config_read",
+    "remote_urls",
+    "object_ids",
+    "object_ids written",
+    "write_blob",
+    "update_ref",
+    "update_ref of HEAD",
+];
+
+/// One call of each helper of this stage as the first thing a process asks
+/// of the repository, where the library still has to open it and to ask
+/// `git` for its configuration: each in a process of its own, five times.
+fn race_first_calls(bench: &Bench) {
+    for case in FIRST_CALLS {
+        let mut line = format!("first {case:<28}");
+        for choice in ["git", "library"] {
+            let mut times: Vec<f64> = (0..5)
+                .map(|round| {
+                    // The branches go to and fro, as one child after another
+                    // expects them.
+                    let (new, old) = match round % 2 {
+                        0 => (&bench.first, &bench.head),
+                        _ => (&bench.head, &bench.first),
+                    };
+                    let root = text(&bench.repo.root);
+                    let asked = [case, choice, root, new, old, &round.to_string()].join("\t");
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "git::backend_tests::bench_first_call"])
+                        .args(["--nocapture", "--include-ignored"])
+                        .env(FIRST_CALL, asked)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let time = stdout
+                        .lines()
+                        .find_map(|line| line.strip_prefix("first call: "))
+                        .unwrap_or_else(|| panic!("{case} by {choice}: {stdout}"));
+                    time.parse().unwrap()
+                })
+                .collect();
+            // Six rounds would leave the branches where they were; the
+            // sixth is not measured.
+            if case.starts_with("update_ref") {
+                let name = match case {
+                    "update_ref" => "refs/heads/apart",
+                    _ => "refs/heads/main",
+                };
+                git(&bench.repo, ["update-ref", name, &bench.head]);
+            }
+            times.sort_by(f64::total_cmp);
+            line += &format!(" {choice} {:>9.1} us (least {:.1})", times[2], times[0]);
+        }
+        println!("{line}");
+    }
+}
+
+/// The child of [`race_first_calls`]; does nothing when run by itself.
+#[test]
+#[ignore = "a measurement; started by bench_backends"]
+fn bench_first_call() {
+    let Ok(asked) = std::env::var(FIRST_CALL) else {
+        return;
+    };
+    let asked: Vec<&str> = asked.split('\t').collect();
+    let [case, choice, root, new, old, round] = asked[..] else {
+        panic!("{asked:?}");
+    };
+    let choice = match choice {
+        "git" => Choice::Subprocess,
+        _ => Choice::Library,
+    };
+    let repo = GitRepo::at(root);
+    let body = format!("{{\"first\":\"{choice:?} {case} {round}\"}}");
+    let expected = super::Expected::Value(old);
+    let started = std::time::Instant::now();
+    let (result, taken) = routes(|| {
+        with_backend(choice, || -> Result<()> {
+            match case {
+                "config_read" => {
+                    repo.config_read(ConfigForm::Bool, "core.filemode")?;
+                }
+                "remote_urls" => {
+                    repo.remote_urls("origin", false, true)?;
+                    repo.remote_urls("origin", true, true)?;
+                }
+                "object_ids" => {
+                    crate::archive_git_control::object_ids(&repo.root, &body, false)?;
+                }
+                "object_ids written" => {
+                    crate::archive_git_control::object_ids(&repo.root, &body, true)?;
+                }
+                "write_blob" => {
+                    repo.write_blob(body.as_bytes())?;
+                }
+                "update_ref" => {
+                    repo.update_ref("refs/heads/apart", new, expected, Some("bench"))?;
+                }
+                "update_ref of HEAD" => {
+                    repo.update_ref("refs/heads/main", new, expected, Some("bench"))?;
+                }
+                _ => panic!("{case}"),
+            }
+            Ok(())
+        })
+    });
+    let time = started.elapsed().as_secs_f64() * 1e6;
+    result.unwrap();
+    if choice == Choice::Library {
+        assert!(
+            taken.iter().all(|(_, route)| *route == Route::Library),
+            "{taken:?}"
+        );
+    }
+    println!("first call: {time:.1}");
+}
+
+/// The helpers that write, and the two that read the configuration.
+fn bench_writes(bench: &Bench) {
+    let Bench {
+        repo, head, first, ..
+    } = bench;
+    race("config_read", [300, 300], |_| {
         let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
         Ok(read.stdout)
     });
-    git(
-        &repo,
-        ["remote", "add", "origin", "https://example.invalid/o/r.git"],
-    );
-    race("remote_urls, fetch and push", [100, 1000], |_| {
+    race("remote_urls, fetch and push", [300, 300], |_| {
         let fetch = repo.remote_urls("origin", false, true)?;
         let push = repo.remote_urls("origin", true, true)?;
         Ok(fetch.stdout + &push.stdout)
@@ -983,67 +1154,72 @@ fn bench_backends() {
         let ids = crate::archive_git_control::object_ids(&repo.root, &body, write)?;
         Ok(ids.commit)
     };
-    race("object_ids, not written", [100, 300], |call| {
+    race("object_ids, not written", [300, 300], |call| {
         envelope(format!("{{\"claim\":{call}}}"), false)
     });
-    // Each backend writes objects of its own, so that neither finds them.
-    for (choice, calls) in [(Choice::Subprocess, 100), (Choice::Library, 300)] {
-        let started = std::time::Instant::now();
-        for call in 0..calls {
-            let body = format!("{{\"new\":\"{choice:?} {call}\"}}");
-            with_backend(choice, || envelope(body, true)).unwrap();
-        }
-        let each = started.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
-        println!("object_ids, new, by {choice:?}: {each:.1} us x{calls}");
-    }
-    for call in 0..300 {
-        let body = format!("{{\"claim\":{call}}}");
-        with_backend(Choice::Subprocess, || envelope(body, true)).unwrap();
-    }
-    race("object_ids, written again", [100, 300], |call| {
-        envelope(format!("{{\"claim\":{call}}}"), true)
+    race_written("object_ids, written, new", 300, |choice, call| {
+        envelope(format!("{{\"new\":\"{choice:?} {call}\"}}"), true)
     });
-    race("write_blob, written again", [100, 300], |call| {
-        repo.write_blob(format!("{{\"claim\":{call}}}").as_bytes())
+    race("object_ids, written again", [300, 300], |call| {
+        envelope(format!("{{\"new\":\"Subprocess {call}\"}}"), true)
     });
-    // Each backend moves the branch to and fro: `main`, which `HEAD`
-    // names, and one apart from it.
-    for name in ["refs/heads/main", "refs/heads/apart"] {
-        git(&repo, ["update-ref", name, &head]);
-        for (choice, calls) in [(Choice::Subprocess, 100), (Choice::Library, 300)] {
-            let started = std::time::Instant::now();
-            let ((), taken) = routes(|| {
-                for call in 0..calls {
-                    let (new, old) = match call % 2 {
-                        0 => (&first, &head),
-                        _ => (&head, &first),
-                    };
-                    let expected = super::Expected::Value(old);
-                    with_backend(choice, || {
-                        repo.update_ref(name, new, expected, Some("bench"))
-                    })
-                    .unwrap();
-                }
-            });
-            let each = started.elapsed().as_secs_f64() * 1e6 / f64::from(calls);
-            let answered = taken
-                .iter()
-                .filter(|(_, route)| *route == Route::Library)
-                .count();
-            println!(
-                "update_ref of {name} by {choice:?}: {each:.1} us x{calls} \
-                 ({answered} by the library)"
-            );
+    race_written("write_blob, new", 300, |choice, call| {
+        repo.write_blob(format!("{{\"blob\":\"{choice:?} {call}\"}}").as_bytes())
+    });
+    race("write_blob, written again", [300, 300], |call| {
+        repo.write_blob(format!("{{\"blob\":\"Subprocess {call}\"}}").as_bytes())
+    });
+    // Each backend moves the branch to and fro: one apart from `HEAD`,
+    // and `main`, which `HEAD` names.
+    for (label, name) in [
+        ("update_ref, plain form", "refs/heads/apart"),
+        ("update_ref, HEAD form", "refs/heads/main"),
+    ] {
+        race_written(label, 300, |_, call| {
+            let (new, old) = match call % 2 {
+                0 => (first, head),
+                _ => (head, first),
+            };
+            repo.update_ref(name, new, super::Expected::Value(old), Some("bench"))
+        });
+    }
+    race_first_calls(bench);
+}
+
+/// Requirement to measure, not a test of behaviour: prints per-call times
+/// of the helpers that write in both object formats, and of the hottest
+/// queries with the objects loose and then packed.
+#[test]
+#[ignore = "a measurement; run in a release build with --nocapture"]
+fn bench_backends() {
+    for format in FORMATS {
+        let bench = Bench::new(format);
+        println!("-- {format}");
+        bench_writes(&bench);
+        if format == "sha1" {
+            bench_reads(&bench);
         }
     }
+}
+
+fn bench_reads(bench: &Bench) {
+    let Bench {
+        repo,
+        head,
+        first,
+        paths,
+        claims,
+        ids,
+        ..
+    } = bench;
     for state in ["loose", "packed"] {
         if state == "packed" {
-            git(&repo, ["gc", "-q", "--prune=now"]);
+            git(repo, ["gc", "-q", "--prune=now"]);
         }
-        let count = git(&repo, ["count-objects", "-v"]).replace('\n', " ");
+        let count = git(repo, ["count-objects", "-v"]).replace('\n', " ");
         println!("-- objects and refs {state}: {count}");
         race("blob_text", [100, 1000], |call| repo.blob_text(&ids[call]));
-        race("read_blobs of 1000", [3, 3], |_| repo.read_blobs(&ids));
+        race("read_blobs of 1000", [3, 3], |_| repo.read_blobs(ids));
         race("optional_oid, existing ref", [100, 1000], |call| {
             repo.optional_oid(&claims[call])
         });
@@ -1051,13 +1227,13 @@ fn bench_backends() {
             repo.optional_oid(&format!("refs/workspace-mgr/claims/absent{call}"))
         });
         race("tree_entry", [100, 1000], |call| {
-            repo.tree_entry(&head, &paths[call])
+            repo.tree_entry(head, &paths[call])
         });
         race("file_text_at", [100, 1000], |call| {
-            repo.file_text_at(&head, &paths[call])
+            repo.file_text_at(head, &paths[call])
         });
         race("list_tree of 1000 files", [3, 3], |_| {
-            let listed = repo.list_tree(&head, &[], false, false)?;
+            let listed = repo.list_tree(head, &[], false, false)?;
             Ok(listed
                 .into_iter()
                 .map(|record| (record.path, record.oid))
@@ -1068,7 +1244,7 @@ fn bench_backends() {
             GitRepo::discover(&repo.root).map(|found| found.root)
         });
         race("is_ancestor over 20 commits", [100, 200], |_| {
-            repo.is_ancestor(&first, &head)
+            repo.is_ancestor(first, head)
         });
     }
 
@@ -1076,9 +1252,9 @@ fn bench_backends() {
     let tags: String = (0..100_000)
         .map(|tag| format!("create refs/tags/t{tag:06} {head}\n"))
         .collect();
-    git_fed(&repo, &["update-ref", "--stdin"], tags.as_bytes());
-    git(&repo, ["pack-refs", "--all", "--prune"]);
-    git(&repo, ["update-ref", "refs/heads/loose", &first]);
+    git_fed(repo, &["update-ref", "--stdin"], tags.as_bytes());
+    git(repo, ["pack-refs", "--all", "--prune"]);
+    git(repo, ["update-ref", "refs/heads/loose", first]);
     let size = fs::metadata(repo.root.join(".git/packed-refs")).unwrap();
     println!("-- 101,000 packed refs, {} bytes", size.len());
     race("current_branch", [50, 50], |_| repo.current_branch());

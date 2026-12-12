@@ -677,7 +677,8 @@ impl GitRepo {
     /// Answers `helper` from the library when the backend choice allows it
     /// and the library is sure, and from `git` otherwise. A doubt is not an
     /// answer: every error, and every absent ref or object, is the one `git`
-    /// gives.
+    /// gives. A new helper keeps its `git` body, gets a comparison test on
+    /// equal repositories, and enters `MOVED` last.
     fn decide<T>(
         &self,
         helper: Helper,
@@ -788,7 +789,9 @@ impl GitRepo {
     /// has a doubt before its first byte, and then `git` does all of it;
     /// so everything that can doubt is asked before `library` runs. What
     /// the library began and could not finish is an error made by `failed`,
-    /// and `git` is not run after it.
+    /// and `git` is not run after it. A body added here must return a
+    /// doubt only while it has written nothing, and `Outcome::Failed` from
+    /// then on.
     fn route_write<T>(
         &self,
         helper: Helper,
