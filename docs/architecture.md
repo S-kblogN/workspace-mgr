@@ -212,10 +212,12 @@ release, a repository declares the oldest compatible release in
 
 ## Git access
 
-Git is reached in two ways: local read-only queries are answered inside the
-process by the `gix` library when it is sure of the answer, and everything
-else runs the `git` executable. The rules for the first are under
-[Queries answered in the process](#queries-answered-in-the-process).
+Git is reached in two ways: local read-only queries, and local writes that
+need no index and no work tree, are done inside the process by the `gix`
+library when it is sure of the result, and everything else runs the `git`
+executable. The rules for the first are under
+[Queries answered in the process](#queries-answered-in-the-process) and
+[Writes made in the process](#writes-made-in-the-process).
 
 - Git 2.36.0 or newer is required. The version is asked once per process,
   before the first Git command, and an older Git is refused with one error.
@@ -245,8 +247,11 @@ else runs the `git` executable. The rules for the first are under
   whether S3 data may be deleted. Tests run each function and the Git command
   it stands for on the same temporary repository and require equal answers,
   including the absent and error cases.
-- Writes, index and work-tree operations, and network operations (`fetch`,
-  `push`, `ls-remote`) call Git with their argument lists as before.
+- Ref updates, loose object writes, object IDs, config reads and remote
+  URLs are functions of `GitRepo` as well (`update_ref`, `write_blob`,
+  `hash_object`, `config_read`, `remote_urls`). Ref deletions, commits, index
+  and work-tree operations, and network operations (`fetch`, `push`,
+  `ls-remote`) call Git with their argument lists as before.
 
 ### Queries answered in the process
 
@@ -340,12 +345,15 @@ These stay on `git` by design: ref listings (`refs_under`: the library takes
 its `packed-refs` snapshot before it walks the loose refs, so a ref packed in
 between could be missing from a listing that protects S3 data), the worktree
 listing, on-disk object sizes, everything that touches the index or the work
-tree, every write, and every network operation.
+tree, every network operation, and the writes listed under
+[Writes made in the process](#writes-made-in-the-process).
 
 The library reads the repository's config file only, and never the user's,
 the system's or the installation's Git config. The keys there that could
 change a read (`core.useReplaceRefs`, `core.precomposeUnicode`,
 `safe.directory`, `safe.bareRepository`) are covered by the rules above.
+Values that a write or a config read needs from those files come from `git`
+itself; see [Git's configuration](#gits-configuration).
 
 Git reads its whole configuration before every command and refuses to run
 with a value it cannot read (`core.filemode = maybe`, a `user.name` without a
@@ -358,7 +366,8 @@ error. A success is remembered for the process and asked again when one of
 these files has changed (size, times, inode): the repository's `config` and
 `config.worktree`, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` (or
 `~/.config/git/config`) and `/etc/gitconfig`. A command therefore starts one
-extra `git` process per repository; the library itself starts none.
+extra `git` process per repository, and a second one when it needs Git's
+configuration (below); the library itself starts none.
 
 Differences that are known and left:
 
@@ -384,6 +393,133 @@ repository shape above, and require equal results and the expected route.
 Each test runs in a process of its own without `GIT_` variables and with an
 empty home directory, so a variable set by `git bisect run` or a hook and the
 settings of whoever runs the tests decide nothing.
+
+### Git's configuration
+
+A config read, a remote URL, and every write need values that may be set in
+any of Git's config files: the committer, `core.hooksPath`,
+`core.logAllRefUpdates`, `core.fsync`, `url.<base>.insteadOf`. The library
+does not work out which files Git reads. `git` is asked once, with `git config
+--null --list --show-origin --show-scope`, and every such value is taken from
+what it prints (`src/git/facts.rs`, which does not name `gix`). The answer is
+kept for the process and asked for again when one of the files named above,
+or a file the listing itself names, has changed. So a command that needs the
+configuration starts one `git config` process, however many values it reads.
+
+A listing with an `include.path` or `includeIf` key, an entry from the
+command line or from `config.worktree`, and a listing the parser does not
+take are a doubt for every helper that uses it. The time zone of a reflog
+entry is the system's, read by the `jiff` library at the moment of the
+write; a zone it cannot determine is a doubt.
+
+From the listing the library answers:
+
+- `git config --get`, `--bool` and `--path --get` for one key: the last
+  entry, as Git prints it. A boolean that is not one of `true`, `yes`, `on`,
+  `1`, `false`, `no`, `off`, `0` or empty, a path that is empty or starts
+  with `~` or `:`, and a value that is not UTF-8 are left to `git`. The two
+  reads of `core.worktree` run `git`.
+- `git remote get-url [--push] [--all]`, by Git's own rules for
+  `url.<base>.insteadOf` and `pushInsteadOf` over the values as listed; a
+  URL is never parsed. The result is part of a ref namespace (through its
+  SHA-256), so these are left to `git`: a remote that is not set in the
+  repository's own config file, a name outside `[A-Za-z0-9._/-]`, a file
+  `remotes/<name>` or `branches/<name>` in the Git directory, a `url`,
+  `pushurl` or rewrite rule that is missing, empty, not UTF-8 or holds a
+  control byte, one prefix rewritten to two bases, and any `remote.*` or
+  `branch.*` setting Git may refuse or warn about (a key without a value, an
+  unreadable boolean, an unusual refspec).
+
+### Writes made in the process
+
+The library performs:
+
+- the ID of a blob, and of the one tree and commit shape of an archive
+  control object, without writing (`git hash-object --stdin`);
+- the write of such an object as a loose object (`git hash-object -w
+  --stdin`): absent, it is written to a temporary file, renamed, and read
+  back; already loose in the repository's own store, it is read, compared,
+  and its file times are set, as Git freshens it;
+- the update or creation of a ref under `refs/heads/` or `refs/remotes/`
+  with an expected old value, an expected absence, or neither (`git
+  update-ref [-m <message>] <ref> <new> [<old>]`), with the reflog entries
+  Git writes, including the one of `HEAD` when `HEAD` names the branch.
+
+A write is decided before its first byte. Every check that can end in a doubt
+runs before anything is written, and on a doubt `git` does the whole
+operation, so each write is made by exactly one of the two. Once the library
+has begun to write, `git` is not run for that operation: the result is
+success or an error, and a ref update that fails inside its commit is
+reported only after the ref was read again and does not hold the new value.
+A failed compare-and-swap is never a success: an expectation that does not
+hold is found before the locks and again under them, and is then `git`'s to
+refuse in its own words. Every refusal a caller tells apart (a locked ref, a
+mismatch, an existing ref, a hook) is therefore still Git's text.
+
+The library locks a ref with the files Git uses (`<ref>.lock`, `HEAD.lock`,
+`packed-refs.lock`), created exclusively, so a `git` process and the library
+exclude each other. Git takes them in another order than the library, so the
+library waits for none: a lock that is not free at once is a doubt, the locks
+already taken are given up, and `git` does the update with its own waiting.
+Under its locks the library reads `HEAD` and the ref a second time and
+compares them with what it saw before.
+
+`git` makes the write, whole, in these cases, besides the cases of
+[Queries answered in the process](#queries-answered-in-the-process):
+
+- A ref outside `refs/heads/` and `refs/remotes/`; an ID that is not a full
+  lower-case one, or all zeros; an expected absence in a SHA-256 repository
+  (the callers pass 40 zeros, which Git refuses there); a message Git would
+  rewrite or refuse.
+- A `reference-transaction` entry in the hooks directory, executable or not,
+  and a `core.hooksPath` that is not an absolute path.
+- `core.logAllRefUpdates` set to anything but a true value in any file, any
+  `core.fsync`, `core.fsyncMethod`, `core.fsyncObjectFiles`,
+  `core.filesRefLockTimeout`, `core.packedRefsTimeout`,
+  `core.bigFileThreshold` or `core.preferSymlinkRefs`, and
+  `core.sharedRepository` set outside the repository's own file.
+- A committer that is not given by `GIT_COMMITTER_NAME` and
+  `GIT_COMMITTER_EMAIL` or by `committer.*` and `user.*` exactly as Git would
+  write it; `GIT_COMMITTER_DATE`.
+- A new value that is not stored, or is not a commit under `refs/heads/`; a
+  symbolic ref; `HEAD` reaching the ref through another symbolic ref; a ref
+  that does not hold the expected value.
+- Through `HEAD`: a ref that already holds the new value (Git notes it in
+  the reflog of `HEAD`), and a reflog of `HEAD` or of the branch that does
+  not exist yet, which includes the first commit of an unborn branch.
+- A file or directory where the ref or its reflog would be, a packed ref
+  above or below the name, any lock file in the way, and a `refs/heads` or
+  `refs/remotes` directory that holds no other loose entry: the library
+  would remove the empty directory with its lock where Git keeps it. The
+  first update after `git gc` packed every ref is therefore Git's.
+- An object that is in a pack or only in an alternate (Git freshens the
+  pack), an existing loose file that does not hold the object, a store that
+  cannot be written, a blob above 32 MiB, and any tree or commit that is not
+  the archive control shape (Git checks those as `fsck` does).
+
+These stay on `git` by design:
+
+- `git update-ref -d`: the library rewrites `packed-refs` whole, removes
+  `refs/heads` when it becomes empty, and orders the removal of reflog,
+  packed and loose ref differently. The six deletions are undo and cleanup
+  steps.
+- `git commit-tree`: it needs Git's author and committer rules and failure
+  texts, `i18n.commitEncoding` and Git's recoding of a message, and the ID
+  feeds the push and the purge queue.
+- `git hash-object` with filters, `git var`, `git remote`, the reads of
+  `core.worktree`, and `git config --list` itself.
+- Everything that touches the index or the work tree, and every network
+  operation.
+
+Tests in `src/git/backend_tests/` make each write once by `git` and once by
+the library on two copies of one repository and require equal results and
+equal repositories afterwards: refs, reflogs, `packed-refs`, `HEAD`, the
+object set, file modes, and no lock or temporary file. Writers of both kinds
+are also run against each other on one ref, and `tests/git_backends.rs` runs
+whole commands under each backend.
+
+The differences that are known and left are listed under
+[Platform support](platform-support.md).
 
 ## Update observation boundary
 

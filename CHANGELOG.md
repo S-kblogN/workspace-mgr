@@ -5,6 +5,79 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+Local Git writes that need no index and no work tree, config reads and
+remote URLs are now done inside the process by the `gix` library where the
+result is the one `git` gives. The `git` executable still does everything
+else, is still required, and remains the reference: every operation keeps
+its `git` body, and tests make each write by both on equal repositories and
+require equal repositories afterwards.
+
+### Changed
+
+- Ref updates and creations with an expected old value, an expected absence
+  or neither (`git update-ref` without `-d`) under `refs/heads/` and
+  `refs/remotes/`, with their reflog entries; loose object writes and object
+  IDs of blobs and of archive control objects (`git hash-object`); `git
+  config --get`, `--bool` and `--path` for one key; and `git remote get-url`
+  with `insteadOf` and `pushInsteadOf` rewriting are done by the library.
+- A write is decided before its first byte: every check runs before anything
+  is written, and when the library is not sure `git` makes the whole write.
+  After the library began to write, `git` is not run for that operation. A
+  compare-and-swap that does not hold, a locked ref and every other refusal
+  are still found and reported by `git`, with the same error text and class.
+  The library locks refs with Git's own `.lock` files and waits for none: a
+  lock that is not free at once sends the update to `git`.
+- Git's configuration is no longer read value by value. `git config --list`
+  is run once per repository and process, and again when a config file
+  changed; config values, remote URLs, the committer of a reflog entry, the
+  hooks path and the settings below all come from that one answer.
+- `git` makes the write when: a `reference-transaction` hook exists or
+  `core.hooksPath` is not an absolute path; `core.logAllRefUpdates` is not
+  true; any `core.fsync*`, ref lock timeout, `core.bigFileThreshold` or
+  `core.preferSymlinkRefs` is set; `core.sharedRepository` is set outside
+  the repository; the configuration has an `include` or `includeIf`; the
+  committer is not given plainly by `GIT_COMMITTER_NAME`/`_EMAIL`,
+  `committer.*` or `user.*`, or `GIT_COMMITTER_DATE` is set; the ref is
+  symbolic, outside the two namespaces, or its directory holds no other
+  loose ref (the first update after `git gc`); `HEAD` names the branch and
+  the branch is unborn or already holds the value; a file, directory, packed
+  ref or lock is in the way; the object is in a pack or an alternate, above
+  32 MiB, or a tree or commit that is not an archive control object. A
+  remote URL is left to `git` when the remote is not set in the repository's
+  own config file, has an old `remotes/` or `branches/` file, or has a URL
+  or rewrite rule that is empty or not plain text. The cases of 0.8.17 (a
+  `GIT_` variable that changes what Git does, a bare repository, reftable,
+  replace refs and the rest) apply as before.
+- Still always `git`: `update-ref -d` (the library removes directories and
+  rewrites `packed-refs` where Git does not), `commit-tree` (Git's identity
+  and encoding rules decide the commit ID), `hash-object` with filters,
+  `git var`, the two `core.worktree` reads, the index and work tree, and
+  every network operation.
+- `WORKSPACE_MGR_GIT_BACKEND=git` now sends these writes and reads to the
+  `git` executable as well, as in 0.8.15.
+- Known differences from `git`, each avoided by
+  `WORKSPACE_MGR_GIT_BACKEND=git`: a process killed by a signal during a
+  write by the library can leave a `.lock` file or an `objects/.tmp*` file,
+  which Git would have removed on `SIGINT` or `SIGTERM` (delete the file
+  when no other process works in the repository); `packed-refs.lock` is held
+  for the moment of a ref update, so a `git pack-refs` or `git gc` at that
+  moment waits; the compressed bytes of a loose object differ, its content,
+  ID and mode do not; a ref update that fails after its locks were taken (a
+  reflog that cannot be written) is reported with the library's description
+  behind Git's `update_ref failed for ref`; config values are as fresh as
+  the config files that are watched; the time zone of a reflog entry is read
+  by `jiff`, and a zone it cannot tell is left to `git`.
+- A repeated ref update takes about 0.6 to 0.8 ms instead of 7 ms, a blob
+  write 0.3 to 0.4 ms instead of 6 to 7 ms, the three objects of an archive
+  control envelope 1.1 ms instead of 20 ms, a remote's URL pair 0.3 ms
+  instead of 12 ms (Apple M4, Git 2.54.0). A command that makes one such
+  call gains nothing: the one `git config --list` stands in for the one
+  process saved. `refresh` over 1,200 changed paths starts 33 Git processes
+  instead of 35, `publish` 111 instead of 112, `task create` 11 as before,
+  and their times did not change measurably.
+- No dependency was added or changed: `Cargo.lock` and `deny.toml` are those
+  of 0.8.17. The release binary grows from 12.5 MB to 12.9 MB.
+
 ## [0.8.17] - 2026-12-11
 
 Local read-only Git queries are now answered inside the process by the `gix`
