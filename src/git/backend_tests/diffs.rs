@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::generated::{Node, Store};
+use super::generated::{Node, Store, seeds};
 use super::objects::{absent, other_format, same, usable};
 use super::trees::{Random, literal};
 use super::*;
@@ -79,11 +79,16 @@ fn paths(records: &[TreeChange]) -> Vec<&str> {
     records.iter().map(|record| record.path.as_str()).collect()
 }
 
-/// A change `git` shows or hides by settings the library does not read.
+/// A change `git` shows or hides by settings the library does not read:
+/// a submodule that moved, came or went. One that became a file, or a
+/// file that became one, is shown whatever the settings.
 fn hides(records: &[TreeChange]) -> bool {
-    records
-        .iter()
-        .any(|record| record.old_mode == "160000" && record.new_mode == "160000")
+    records.iter().any(|record| {
+        matches!(
+            (record.old_mode.as_str(), record.new_mode.as_str()),
+            ("160000", "160000" | "000000") | ("000000", "160000")
+        )
+    })
 }
 
 fn routed(records: &[TreeChange]) -> Vec<Route> {
@@ -102,7 +107,8 @@ fn random_pairs(format: &'static str) {
     let mut store = Store::new(&repo);
     let mut statuses = BTreeSet::new();
     let (mut hidden, mut pointers, mut receipts, mut not_text, mut records) = (0, 0, 0, 0, 0);
-    for seed in SEEDS {
+    let (seeds, own) = seeds(&SEEDS);
+    for seed in seeds {
         // Shown when the test fails: the seed to run again.
         eprintln!("seed {seed} ({format})");
         let mut random = Random(seed);
@@ -156,6 +162,13 @@ fn random_pairs(format: &'static str) {
             }
         }
     }
+    println!(
+        "{format}: {records} records, {pointers} of pointers, {receipts} of receipts, {hidden} \
+         pairs with a moved submodule, {not_text} with a name that is no text"
+    );
+    if !own {
+        return;
+    }
     // The generator reaches what the comparison has to tell apart.
     assert_eq!(statuses, BTreeSet::from(['A', 'D', 'M', 'T']), "{format}");
     assert!(hidden >= 3, "{format}: {hidden}");
@@ -189,6 +202,7 @@ fn constructed_pairs_of_trees_compare_the_same() {
         primed(&repo);
         let mut store = Store::new(&repo);
         let library = Expect::Library;
+        let hidden = Expect::Git(HIDDEN_SUBMODULE);
         let blobs = store.blobs.clone();
         let links = store.links.clone();
         let zero = "0".repeat(blobs[0].len());
@@ -208,7 +222,8 @@ fn constructed_pairs_of_trees_compare_the_same() {
         }
         assert_eq!(names(&repo, library, &empty, &empty), Ok(vec![]));
         assert_eq!(names(&repo, library, &full, &full), Ok(vec![]));
-        let added = changes(&repo, library, &empty, &full, Changed::All).unwrap();
+        // The submodule that comes or goes is `git`'s to show.
+        let added = changes(&repo, hidden, &empty, &full, Changed::All).unwrap();
         assert_eq!(
             paths(&added),
             [
@@ -227,7 +242,7 @@ fn constructed_pairs_of_trees_compare_the_same() {
             record(("000000", &zero), ("160000", &links[0]), 'A', "s"),
             "{format}"
         );
-        let deleted = changes(&repo, library, &full, &empty, Changed::All).unwrap();
+        let deleted = changes(&repo, hidden, &full, &empty, Changed::All).unwrap();
         assert_eq!(
             deleted[3],
             record(
@@ -249,9 +264,9 @@ fn constructed_pairs_of_trees_compare_the_same() {
             ]
         );
         // No suffix at all is no pathspec at all.
-        let unselected = changes(&repo, library, &empty, &full, Changed::Ending(&[]));
+        let unselected = changes(&repo, hidden, &empty, &full, Changed::Ending(&[]));
         assert_eq!(unselected.as_ref(), Ok(&added), "{format}");
-        assert_eq!(names(&repo, library, &full, &empty).unwrap().len(), 7);
+        assert_eq!(names(&repo, hidden, &full, &empty).unwrap().len(), 7);
 
         // A directory whose own name is the pattern is selected with all
         // that is below it; one that the pattern matches is not.
@@ -387,23 +402,21 @@ fn constructed_pairs_of_trees_compare_the_same() {
             modes('T', "160000", "120000")
         );
         assert_eq!(
-            status(&empty, module, library),
+            status(&empty, module, hidden),
             modes('A', "000000", "160000")
         );
         assert_eq!(
-            status(module, &empty, library),
+            status(module, &empty, hidden),
             modes('D', "160000", "000000")
         );
-        let hidden = Expect::Git(HIDDEN_SUBMODULE);
         assert_eq!(
             status(module, other_module, hidden),
             modes('M', "160000", "160000")
         );
         // A selection that leaves the submodule out leaves the doubt out.
-        assert_eq!(
-            changes(&repo, library, module, other_module, POINTERS),
-            Ok(vec![])
-        );
+        for (old, new) in [(module, other_module), (&empty, module), (module, &empty)] {
+            assert_eq!(changes(&repo, library, old, new, POINTERS), Ok(vec![]));
+        }
 
         // 3000 files of which every tenth changes.
         let file = |number: usize| format!("d{:02}/f{number:04}.dvc", number % 30);
@@ -708,16 +721,22 @@ fn tree_comparisons_agree_in_every_shape() {
             for (pair, (old, new)) in pairs.iter().enumerate() {
                 let mut all = Vec::new();
                 let mut found = Vec::new();
+                // The fixture's submodule comes or goes in four of the
+                // pairs: those are `git`'s where it is among the paths.
+                let mut hidden = Vec::new();
                 for keep in KEEPS {
                     let (records, taken) =
                         same(&shape.repo, &at, |repo| repo.tree_changes(old, new, keep));
                     all.extend(taken);
+                    hidden.push(records.as_ref().is_ok_and(|records| hides(records)));
                     found.push(records.map(|records| paths(&records).join("\n")));
                 }
                 let (named, taken) = same(&shape.repo, &at, |repo| repo.changed_paths(old, new));
                 all.extend(taken);
+                hidden.push(hidden[0]);
                 found.push(named.map(|named| named.join("\n")));
                 assert_eq!(all.len(), 4, "{at}");
+                assert_eq!(hidden[1..3], [false, false], "{at}");
                 match shape.expect {
                     Expect::Library => {
                         // A shallow copy has neither every object nor
@@ -727,11 +746,16 @@ fn tree_comparisons_agree_in_every_shape() {
                                 && shape.name == "shallow"
                                 && matches!(route, Route::Subprocess(MISSING | NO_REF))
                         };
-                        assert!(
-                            all.iter()
-                                .all(|route| *route == Route::Library || unstored(route)),
-                            "{at} pair {pair}: {all:?}"
-                        );
+                        for (route, hidden) in all.iter().zip(&hidden) {
+                            let expected = match hidden {
+                                true => Route::Subprocess(HIDDEN_SUBMODULE),
+                                false => Route::Library,
+                            };
+                            assert!(
+                                *route == expected || unstored(route),
+                                "{at} pair {pair}: {all:?}"
+                            );
+                        }
                     }
                     Expect::Git(doubt) => assert!(
                         all.iter().all(|route| *route == Route::Subprocess(doubt)),
@@ -1028,7 +1052,37 @@ fn configured(format: &'static str) {
         changes(&repo, library, &old, &moved, POINTERS).as_ref(),
         Ok(&kept)
     );
+    // One that comes or goes is hidden the same way; one that becomes a
+    // file is shown.
+    let without = store_tree(&mut store, &[("a.dvc", "100644", 2), ("c", "100755", 1)]);
+    let file = store_tree(
+        &mut store,
+        &[
+            ("a.dvc", "100644", 2),
+            ("c", "100755", 1),
+            ("s", "100644", 0),
+        ],
+    );
+    for (old, new) in [(&without, &new), (&new, &without)] {
+        assert_eq!(
+            changes(&repo, hidden, old, new, Changed::All),
+            Ok(vec![]),
+            "{format}"
+        );
+        assert_eq!(names(&repo, hidden, old, new), Ok(vec![]), "{format}");
+    }
+    for (old, new) in [(&file, &new), (&new, &file)] {
+        let shown = changes(&repo, library, old, new, Changed::All).unwrap();
+        assert_eq!(paths(&shown), ["s"], "{format}");
+        assert_eq!(shown[0].status, 'T', "{format}");
+        assert_eq!(names(&repo, library, old, new), Ok(vec!["s".to_owned()]));
+    }
     fs::remove_file(&modules).unwrap();
+    for (old, new) in [(&without, &new), (&new, &without)] {
+        let shown = changes(&repo, hidden, old, new, Changed::All).unwrap();
+        assert_eq!(paths(&shown), ["s"], "{format}");
+        assert_eq!(names(&repo, hidden, old, new), Ok(vec!["s".to_owned()]));
+    }
 
     // The same settings in the file of the user, which the library never
     // opens.
@@ -1094,6 +1148,14 @@ fn the_index_is_read_by_git_before_the_library_compares() {
         let mut store = Store::new(&repo);
         let old = store_tree(&mut store, &[("a.dvc", "100644", 0)]);
         let new = store_tree(&mut store, &[("a.dvc", "100644", 1), ("b", "100644", 0)]);
+        let linked_tree = store_tree(
+            &mut store,
+            &[
+                ("a.dvc", "100644", 1),
+                ("b", "100644", 0),
+                ("s", "160000", 0),
+            ],
+        );
         let library = Expect::Library;
         let unread = Expect::Git(UNREAD_INDEX);
         let ask = |repo: &GitRepo, expect: Expect| {
@@ -1143,12 +1205,18 @@ fn the_index_is_read_by_git_before_the_library_compares() {
         for keep in [POINTERS, RECEIPT] {
             changes(&repo, unread, &old, &new, keep).unwrap_err();
         }
-        // The other comparison does not read it.
+        // The other comparison does not read it, unless a submodule
+        // comes or goes.
         assert_eq!(
             names(&repo, library, &old, &new).unwrap().len(),
             2,
             "{format}"
         );
+        let hidden = Expect::Git(HIDDEN_SUBMODULE);
+        for (old, new) in [(&new, &linked_tree), (&linked_tree, &new)] {
+            let refused = names(&repo, hidden, old, new).unwrap_err();
+            assert!(refused.contains("index file smaller"), "{refused}");
+        }
         // The content `git` has read before is a new file all the same.
         fs::write(&index, &state).unwrap();
         ask(&repo, unread).unwrap();
@@ -1240,7 +1308,7 @@ fn comparisons_see_what_git_wrote_since() {
         let before = changes(
             &repo,
             library,
-            lab.id("first"),
+            lab.id("second"),
             "refs/heads/main",
             Changed::All,
         );
@@ -1273,7 +1341,7 @@ fn comparisons_see_what_git_wrote_since() {
             let after = changes(
                 &repo,
                 library,
-                lab.id("first"),
+                lab.id("second"),
                 "refs/heads/main",
                 Changed::All,
             );
@@ -1322,14 +1390,15 @@ fn threads_compare_through_one_handle_while_git_rewrites_the_store() {
                 ["update-ref", &format!("refs/heads/keep-{tree}"), &commit],
             );
         }
-        let (first, merge) = (lab.id("first"), lab.id("merge"));
+        // Between these the submodule of the fixture stays as it is.
+        let (second, merge) = (lab.id("second"), lab.id("merge"));
         let by_git = |old: &str, new: &str, keep: Changed<'_>| {
             with_backend(Choice::Subprocess, || repo.tree_changes(old, new, keep)).unwrap()
         };
         let names_by_git = |old: &str, new: &str| {
             with_backend(Choice::Subprocess, || repo.changed_paths(old, new)).unwrap()
         };
-        let whole = by_git(first, merge, Changed::All);
+        let whole = by_git(second, merge, Changed::All);
         let kept = by_git(&trees[0], &trees[1], POINTERS);
         let named = names_by_git(&trees[0], &trees[1]);
         assert!(!whole.is_empty() && !named.is_empty(), "{format}");
@@ -1358,7 +1427,7 @@ fn threads_compare_through_one_handle_while_git_rewrites_the_store() {
                     scope.spawn(move || {
                         let ask = |call: usize| match (call + reader) % 4 {
                             0 => {
-                                let found = repo.tree_changes(first, merge, Changed::All);
+                                let found = repo.tree_changes(second, merge, Changed::All);
                                 assert_eq!(&found.unwrap(), whole);
                             }
                             1 => {

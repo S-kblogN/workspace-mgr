@@ -37,6 +37,21 @@ pub(super) const MODES: [&str; 4] = ["100644", "100755", "120000", "160000"];
 pub(super) const CONTENTS: usize = 6;
 const DEPTH: usize = 5;
 
+/// Names further seeds for the randomized comparisons, separated by
+/// commas: they then run with these in place of their own.
+const SEEDS: &str = "WORKSPACE_MGR_TEST_SEEDS";
+
+/// The seeds of a randomized comparison and whether they are its own. The
+/// counts a comparison expects of its generator hold for its own seeds.
+pub(super) fn seeds(own: &[u64]) -> (Vec<u64>, bool) {
+    let Some(named) = std::env::var_os(SEEDS) else {
+        return (own.to_vec(), true);
+    };
+    let named = named.to_str().unwrap();
+    let further = named.split(',').map(|seed| seed.trim().parse().unwrap());
+    (further.collect(), false)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Node {
     /// A mode and which of the store's ids of that kind.
@@ -70,7 +85,9 @@ impl Node {
     }
 
     fn leaf(random: &mut Random) -> Self {
-        let mode = MODES[[0, 0, 0, 1, 2, 3][random.below(6)]];
+        // Few submodules: one that comes, goes or moves is `git`'s to
+        // compare.
+        let mode = MODES[[0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3][random.below(16)]];
         Self::Leaf(mode, random.below(CONTENTS))
     }
 

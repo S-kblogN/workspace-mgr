@@ -2009,6 +2009,9 @@ impl<'a> Comparison<'a> {
             };
             self.compare(old, new, path, depth + 1)?;
         } else if self.keeps(path) {
+            if entry.kind == EntryKind::Commit {
+                return doubt(HIDDEN_SUBMODULE);
+            }
             match added {
                 true => self.record(None, Some(entry), 'A', path),
                 false => self.record(Some(entry), None, 'D', path),
@@ -2057,8 +2060,10 @@ impl<'a> Comparison<'a> {
                         path.push(b'/');
                         self.compare(Some(one.id), Some(other.id), path, depth + 1)?;
                     } else if self.keeps(path) {
-                        // `git` leaves this change out when a setting, also
-                        // one in the work tree's `.gitmodules`, says so.
+                        // `git` leaves a submodule that moved, came or went
+                        // out when a setting says so, also one in a
+                        // `.gitmodules` of the work tree or of the index,
+                        // and reads the index to find it.
                         if one.kind == EntryKind::Commit && other.kind == EntryKind::Commit {
                             return doubt(HIDDEN_SUBMODULE);
                         }

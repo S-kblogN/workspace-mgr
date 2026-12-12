@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::diffs::fresh;
-use super::generated::{Dag, FIRST_TIME, Node, Store, Times, commit_body};
+use super::generated::{Dag, FIRST_TIME, Node, Store, Times, commit_body, seeds};
 use super::objects::{absent, same, usable};
 use super::trees::{Random, literal};
 use super::*;
@@ -889,10 +889,9 @@ struct Counts {
 
 /// One random history in one state of the store: every pair is asked for
 /// its range and for its objects, with and without the tree of the base.
-fn random_history(format: &'static str, index: usize, counts: &Counts) {
+fn random_history(format: &'static str, index: usize, seed: u64, counts: &Counts) {
     let (_directory, repo) = fresh(format);
     let mut store = Store::new(&repo);
-    let seed = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut random = Random(seed);
     let times = [Times::Rising, Times::Tied, Times::Skewed][index % 3];
     let state = index / 3 % 3;
@@ -946,15 +945,17 @@ fn random_ranges(format: &'static str) {
     let workers = std::thread::available_parallelism().map_or(2, usize::from);
     let next = AtomicUsize::new(0);
     let counts = Counts::default();
+    let golden = |index: u64| (index + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let (seeds, own) = seeds(&(0..HISTORIES as u64).map(golden).collect::<Vec<_>>());
     std::thread::scope(|scope| {
-        for _ in 0..workers.min(HISTORIES) {
+        for _ in 0..workers.min(seeds.len()) {
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= HISTORIES {
+                    let Some(seed) = seeds.get(index) else {
                         break;
-                    }
-                    random_history(format, index, &counts);
+                    };
+                    random_history(format, index, *seed, &counts);
                 }
             });
         }
@@ -968,7 +969,10 @@ fn random_ranges(format: &'static str) {
         count(&counts.merges),
         count(&counts.not_the_difference)
     );
-    assert_eq!(count(&counts.queries), HISTORIES * PAIRS, "{format}");
+    assert_eq!(count(&counts.queries), seeds.len() * PAIRS, "{format}");
+    if !own {
+        return;
+    }
     assert!(count(&counts.merges) >= 100, "{format}");
     // Without such a range the steps that make `git` differ from the
     // difference were not walked.

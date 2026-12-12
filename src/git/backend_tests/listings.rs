@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::diffs::{fresh, store_tree};
-use super::generated::{NAMES, Node, Store};
+use super::generated::{NAMES, Node, Store, seeds};
 use super::objects::{absent, other_format, same, usable};
 use super::trees::Random;
 use super::*;
@@ -113,7 +113,9 @@ fn random_listings(format: &'static str) {
     let mut store = Store::new(&repo);
     let (mut empty, mut full, mut shown, mut not_text, mut moved, mut narrowed) =
         (0, 0, 0, 0, 0, 0);
-    for seed in SEEDS {
+    let (seeds, own) = seeds(&SEEDS);
+    for seed in &seeds {
+        let seed = *seed;
         // Shown when the test fails: the seed to run again.
         eprintln!("seed {seed} ({format})");
         let mut random = Random(seed);
@@ -175,7 +177,10 @@ fn random_listings(format: &'static str) {
         "{format}: {empty} empty, {full} not, {shown} lines, {not_text} with a name that is \
          no text, {moved} with a moved directory, {narrowed} narrowed by the target"
     );
-    assert_eq!(empty + full, SEEDS.len() * QUERIES);
+    assert_eq!(empty + full, seeds.len() * QUERIES);
+    if !own {
+        return;
+    }
     assert!(empty + full >= 400, "{format}");
     assert!(empty >= 30 && full >= 250, "{format}: {empty} {full}");
     assert!(not_text >= 10, "{format}: {not_text}");

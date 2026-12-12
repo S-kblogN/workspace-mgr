@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::diffs::fresh;
-use super::generated::{Dag, FIRST_TIME, Node, Store, Times, commit_body};
+use super::generated::{Dag, FIRST_TIME, Node, Store, Times, commit_body, seeds};
 use super::objects::{absent, other_format, same, usable};
 use super::trees::Random;
 use super::*;
@@ -476,6 +476,31 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
         let shown = history(&repo, hidden, kinds.id("m"), kinds.id("c3"), POINTERS).unwrap();
         assert_eq!(kinds.told(&shown), ["m:"], "{format}");
 
+        // A submodule that comes and one that goes, shown or hidden by a
+        // file of the work tree; `git` reads the index to find that file.
+        let mut links = Story::new(&repo, "links");
+        links.add("r", &[], 0, &[("a.dvc", "100644", 0)]);
+        let with = [("a.dvc", "100644", 0), ("s.dvc", "160000", 0)];
+        links.add("c1", &["r"], 10, &with);
+        links.add("c2", &["c1"], 20, &[("a.dvc", "100644", 0)]);
+        let (tip, base) = (links.id("c2"), links.id("r"));
+        let shown = history(&repo, hidden, tip, base, POINTERS).unwrap();
+        assert_eq!(links.told(&shown), ["c1:A s.dvc", "c2:D s.dvc"], "{format}");
+        let modules = repo.root.join(".gitmodules");
+        let ignored = "[submodule \"s\"]\n\tpath = s.dvc\n\turl = /nowhere\n\tignore = all\n";
+        fs::write(&modules, ignored).unwrap();
+        let shown = history(&repo, hidden, tip, base, POINTERS).unwrap();
+        assert_eq!(links.told(&shown), ["c1:", "c2:"], "{format}");
+        fs::remove_file(&modules).unwrap();
+        let index = repo.root.join(".git/index");
+        fs::write(&index, "garbage").unwrap();
+        let refused = history(&repo, hidden, tip, base, POINTERS).unwrap_err();
+        assert!(
+            refused.contains("index file smaller"),
+            "{format}: {refused}"
+        );
+        fs::remove_file(&index).unwrap();
+
         let mut names = Story::new(&repo, "names");
         names.add("r", &[], 0, &[("f", "100644", 0)]);
         let leaf = |id: usize| Node::Leaf("100644", id);
@@ -657,7 +682,12 @@ fn a_grafted_history_is_left_to_git() {
         let lab = Lab::new(format);
         let (first, side, merge) = (lab.id("first"), lab.id("side"), lab.id("merge"));
         let ask = |repo: &GitRepo, expect: Expect| {
-            let shown = history(repo, expect, merge, side, Changed::All).unwrap();
+            // The submodule the fixture adds is `git`'s to show.
+            let all = match expect {
+                Expect::Library => Expect::Git(HIDDEN_SUBMODULE),
+                other => other,
+            };
+            let shown = history(repo, all, merge, side, Changed::All).unwrap();
             let texts = history(repo, expect, merge, side, TEXTS).unwrap();
             (shown.len(), texts.len())
         };
@@ -698,9 +728,20 @@ fn histories_agree_in_every_shape() {
                         repo.history_commits(tip, base, keep)
                     });
                     assert_eq!(taken.len(), 1, "{at}");
+                    // The fixture's second commit adds a submodule.
+                    let hidden = groups.as_ref().is_ok_and(|groups| {
+                        let modes = |change: &TreeChange| {
+                            change.old_mode == "160000" || change.new_mode == "160000"
+                        };
+                        groups.iter().any(|(_, changes)| changes.iter().any(modes))
+                    });
+                    assert!(!hidden || keep == Changed::All, "{at}");
                     match shape.expect {
                         Expect::Library if shape.name == "shallow" => {
                             assert_eq!(taken[0], Route::Subprocess(SHALLOW), "{at}");
+                        }
+                        Expect::Library if hidden => {
+                            assert_eq!(taken[0], Route::Subprocess(HIDDEN_SUBMODULE), "{at}");
                         }
                         Expect::Library => assert_eq!(taken[0], Route::Library, "{at}"),
                         Expect::Git(doubt) => {
@@ -1183,10 +1224,9 @@ struct Counts {
 
 /// One random history in one state of the store: every pair is asked for
 /// what its commits changed among the pointers and among all paths.
-fn random_history(format: &'static str, index: usize, counts: &Counts) {
+fn random_history(format: &'static str, index: usize, seed: u64, counts: &Counts) {
     let (_directory, repo) = fresh(format);
     let mut store = Store::new(&repo);
-    let seed = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut random = Random(seed);
     let times = [Times::Rising, Times::Tied, Times::Skewed][index % 3];
     let state = index / 3 % 3;
@@ -1221,8 +1261,8 @@ fn random_history(format: &'static str, index: usize, counts: &Counts) {
         for keep in [POINTERS, Changed::All] {
             let (found, taken) = same(&repo, &at, |repo| repo.history_commits(tip, base, keep));
             let found = found.unwrap_or_else(|error| panic!("{at}: {error}"));
-            // Only a submodule that moved sends a generated history to
-            // `git`.
+            // Only a submodule that moved, came or went sends a generated
+            // history to `git`.
             let by_library = match taken[..] {
                 [Route::Library] => true,
                 [Route::Subprocess(HIDDEN_SUBMODULE)] => false,
@@ -1260,15 +1300,17 @@ fn random_histories(format: &'static str) {
     let workers = std::thread::available_parallelism().map_or(2, usize::from);
     let next = AtomicUsize::new(0);
     let counts = Counts::default();
+    let golden = |index: u64| (index + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let (seeds, own) = seeds(&(0..HISTORIES as u64).map(golden).collect::<Vec<_>>());
     std::thread::scope(|scope| {
-        for _ in 0..workers.min(HISTORIES) {
+        for _ in 0..workers.min(seeds.len()) {
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= HISTORIES {
+                    let Some(seed) = seeds.get(index) else {
                         break;
-                    }
-                    random_history(format, index, &counts);
+                    };
+                    random_history(format, index, *seed, &counts);
                 }
             });
         }
@@ -1286,8 +1328,11 @@ fn random_histories(format: &'static str) {
         count(&counts.merges_shown),
         count(&counts.merges_left_out)
     );
-    let pairs = HISTORIES * PAIRS;
+    let pairs = seeds.len() * PAIRS;
     assert_eq!(count(&counts.queries), 2 * pairs, "{format}");
+    if !own {
+        return;
+    }
     // A quarter of the ranges have a merge among their commits.
     assert!(4 * count(&counts.merges) >= pairs, "{format}");
     assert!(4 * count(&counts.merges_by_library) >= pairs, "{format}");
