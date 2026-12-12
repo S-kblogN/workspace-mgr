@@ -39,11 +39,12 @@ known differences. `WORKSPACE_MGR_GIT_BACKEND=git` avoids each of them.
   file (`<ref>.lock`, `HEAD.lock` or `packed-refs.lock` in the Git directory)
   or a temporary object file (`objects/.tmp*`). `git` removes its own files
   on `SIGINT` and `SIGTERM`. The window is under a millisecond per write. A
-  lock left behind makes the next update of that ref fail with Git's `Unable
-  to create '...lock': File exists`; when no `git` and no `workspace-mgr`
-  process is running in the repository, delete the lock file. A temporary
-  object file is harmless and can be deleted the same way; `git gc` does not
-  remove it.
+  ref or `HEAD` lock left behind makes the next update of that ref fail with
+  Git's `Unable to create '...lock': File exists`, and a `packed-refs.lock`
+  left behind stops `git pack-refs` and `git gc`; when no `git` and no
+  `workspace-mgr` process is running in the repository, delete the lock
+  file. A temporary object file is harmless and can be deleted the same way;
+  `git gc` does not remove it.
 - While the library updates a ref it holds `packed-refs.lock` when a
   `packed-refs` file exists. Git takes that lock only to delete or pack refs.
   A `git pack-refs`, `git gc` or ref deletion that runs at that moment waits
