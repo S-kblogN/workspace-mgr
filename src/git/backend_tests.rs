@@ -19,6 +19,7 @@ mod environment;
 mod facts;
 mod fallbacks;
 mod generated;
+mod histories;
 mod listings;
 mod objects;
 mod objects_written;
@@ -1448,6 +1449,65 @@ fn bench_ranges() {
                     &format!("new_objects, range of {label}"),
                     [100, 100],
                     |_| repo.new_objects(&[Start::Commit(tip)], &known),
+                );
+            }
+        }
+    }
+}
+
+/// Per-call times of what the commits of a branch changed among the
+/// pointers: ranges of 5 and of 50 commits, two pointers changed in each,
+/// on a base of 2400 pointers, the objects loose and then packed.
+#[test]
+#[ignore = "a measurement; run in a release build with --nocapture"]
+fn bench_histories() {
+    use std::fmt::Write as _;
+
+    use super::Changed;
+
+    for format in FORMATS {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(directory.path(), format);
+        git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+        let mut script = String::new();
+        for commit in 0..=50usize {
+            let changed: Vec<usize> = match commit {
+                0 => (0..2400).collect(),
+                _ => vec![commit * 7, 1200 + commit * 11],
+            };
+            write!(
+                script,
+                "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+                 data 1\nc\n",
+                1_700_000_000 + commit
+            )
+            .unwrap();
+            for file in changed {
+                let content = format!("content of {file} in commit {commit}\n");
+                let path = format!("d{:02}/f{file:04}.dvc", file % 79);
+                write!(
+                    script,
+                    "M 100644 inline {path}\ndata {}\n{content}",
+                    content.len()
+                )
+                .unwrap();
+            }
+            script.push('\n');
+        }
+        git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+        let at = |back: usize| git(&repo, ["rev-parse", &format!("refs/heads/main~{back}")]);
+        let (base, five, fifty) = (at(50), at(45), at(0));
+        let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
+        for state in ["loose", "packed"] {
+            if state == "packed" {
+                git(&repo, ["gc", "-q", "--prune=now"]);
+            }
+            println!("-- {format}, objects {state}");
+            for (label, tip) in [("5 commits", &five), ("50 commits", &fifty)] {
+                race(
+                    &format!("history_changes, range of {label}"),
+                    [100, 100],
+                    |_| repo.history_changes(tip, &base, pointers),
                 );
             }
         }

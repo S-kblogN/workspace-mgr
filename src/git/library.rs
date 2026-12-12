@@ -2726,6 +2726,136 @@ impl<'repo> Range<'repo> {
     }
 }
 
+/// Whether `git log` leaves a commit out as one that changed nothing: by
+/// its relevant parents when it has any, else by the others. `relevant` and
+/// `same` hold one answer for each parent.
+fn unchanged(relevant: &[bool], same: &[bool]) -> bool {
+    let judged = relevant.contains(&true);
+    let mut parents = relevant.iter().zip(same);
+    parents.all(|(relevant, same)| *relevant != judged || *same)
+}
+
+impl Range<'_> {
+    /// Whether `git` counts a parent when it judges a commit: one it has
+    /// not excluded, or the excluded commit the caller named.
+    fn is_relevant(&self, commit: &gix::oid) -> bool {
+        (self.commits.get(commit)).is_none_or(|walked| !walked.excluded || walked.bottom)
+    }
+}
+
+impl Repo {
+    /// The commits of `git log --reverse --full-history --raw <tip> --not
+    /// <base> -- <kept paths>`, each with the records `git` prints below
+    /// it: none for a merge. With paths to keep, `git` leaves out every
+    /// commit that changed none of them, and judges that while it walks:
+    /// by the parents it has not excluded at that moment, and once more for
+    /// the merges when the walk is over.
+    pub(super) fn history_changes(
+        &self,
+        facts: &Facts,
+        tip: &str,
+        base: &str,
+        keep: Changed<'_>,
+    ) -> Answer<Vec<(String, Vec<super::TreeChange>)>> {
+        facts.quiet_for(Reads::Log)?;
+        if matches!(keep, Changed::Named(_)) {
+            return doubt(ODD_SELECTION);
+        }
+        let mut comparison = Comparison::new(self, keep)?;
+        self.whole_history()?;
+        let id = |hex: &str| {
+            // `git` reads other spellings of an id, and names.
+            if !lower_hex(hex.as_bytes(), self.hex_length()) {
+                return doubt(ODD_ID);
+            }
+            self.id(hex)
+        };
+        let (tip, base) = (id(tip)?, id(base)?);
+        let mut compare = |old: Option<gix::ObjectId>, new: gix::ObjectId| {
+            comparison.compare(old, Some(new), &mut Vec::new(), 0)?;
+            Ok::<_, Doubt>(std::mem::take(&mut comparison.records))
+        };
+        // Without paths `git` shows every commit of the range.
+        let pruned = !keep.pathspecs().is_empty();
+        let mut same: HashSet<gix::ObjectId> = HashSet::new();
+        let mut merges: HashMap<gix::ObjectId, Vec<bool>> = HashMap::new();
+        let mut changes: HashMap<gix::ObjectId, Vec<super::TreeChange>> = HashMap::new();
+        let mut range = Range::new(self, &[tip], &[base])?;
+        let walked = range.limit(|range, commit| {
+            if !pruned {
+                return Ok(());
+            }
+            let tree = range.tree(&commit)?;
+            let parents = range.parents(&commit).to_vec();
+            if parents.len() < 2 {
+                let relevant = parents
+                    .first()
+                    .is_none_or(|parent| range.is_relevant(parent));
+                let old = match parents.first() {
+                    Some(parent) => {
+                        range.parse(parent)?;
+                        Some(range.tree(parent)?)
+                    }
+                    None => None,
+                };
+                let records = compare(old, tree)?;
+                if unchanged(&[relevant], &[records.is_empty()]) {
+                    same.insert(commit);
+                }
+                changes.insert(commit, records);
+                return Ok(());
+            }
+            let mut relevant = Vec::new();
+            let mut equal = Vec::new();
+            for parent in &parents {
+                relevant.push(range.is_relevant(parent));
+                range.parse(parent)?;
+                equal.push(compare(Some(range.tree(parent)?), tree)?.is_empty());
+            }
+            if unchanged(&relevant, &equal) {
+                same.insert(commit);
+            }
+            merges.insert(commit, equal);
+            Ok(())
+        });
+        #[cfg(test)]
+        super::COMMITS_READ.set(range.history.read.get());
+        walked?;
+        // A parent excluded since may have been the one that differed.
+        for commit in &range.taken {
+            if let Some(equal) = merges.get(commit)
+                && !range.is_excluded(commit)
+            {
+                let parents = range.parents(commit).iter();
+                let relevant: Vec<bool> = parents.map(|parent| range.is_relevant(parent)).collect();
+                if unchanged(&relevant, equal) {
+                    same.insert(*commit);
+                }
+            }
+        }
+        let mut groups = Vec::new();
+        for commit in range.shown() {
+            if same.contains(&commit) {
+                continue;
+            }
+            let records = match (range.parents(&commit), changes.remove(&commit)) {
+                ([_, _, ..], _) => Vec::new(),
+                (_, Some(records)) => records,
+                (parents, None) => {
+                    let old = match parents.first() {
+                        Some(parent) => Some(range.tree(parent)?),
+                        None => None,
+                    };
+                    compare(old, range.tree(&commit)?)?
+                }
+            };
+            groups.push((commit.to_hex().to_string(), records));
+        }
+        groups.reverse();
+        Ok(groups)
+    }
+}
+
 impl Repo {
     /// The commit a revision names, through any tags.
     fn commit(&self, revision: &str) -> Answer<gix::ObjectId> {

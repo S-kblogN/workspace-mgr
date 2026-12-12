@@ -180,8 +180,6 @@ enum Helper {
     ChangedPaths,
     TreeChanges,
     NewObjects,
-    // The next one has no library body yet.
-    #[cfg_attr(not(test), expect(dead_code))]
     HistoryChanges,
     #[cfg(test)]
     Probe,
@@ -2496,7 +2494,24 @@ impl GitRepo {
         base: &str,
         keep: Changed<'_>,
     ) -> Result<Vec<Vec<TreeChange>>> {
-        self.history_changes_git(tip, base, keep)
+        let commits = self.history_commits(tip, base, keep)?;
+        Ok(commits.into_iter().map(|(_, changes)| changes).collect())
+    }
+
+    /// [`Self::history_changes`] with the id of the commit before each
+    /// group.
+    fn history_commits(
+        &self,
+        tip: &str,
+        base: &str,
+        keep: Changed<'_>,
+    ) -> Result<Vec<(String, Vec<TreeChange>)>> {
+        self.route_facts(
+            Helper::HistoryChanges,
+            library::Purpose::Replaced,
+            |repo, facts| repo.history_changes(facts, tip, base, keep),
+            || self.history_changes_git(tip, base, keep),
+        )
     }
 
     fn history_changes_git(
@@ -2504,9 +2519,9 @@ impl GitRepo {
         tip: &str,
         base: &str,
         keep: Changed<'_>,
-    ) -> Result<Vec<Vec<TreeChange>>> {
+    ) -> Result<Vec<(String, Vec<TreeChange>)>> {
         let output = self.run_bytes(history_changes_args(tip, base, keep), None)?;
-        parse_raw_commits(&String::from_utf8_lossy(&output.stdout))
+        parse_raw_groups(&String::from_utf8_lossy(&output.stdout))
     }
 
     /// The paths that differ between two commits, one per line as
@@ -2967,20 +2982,24 @@ fn is_object_id(value: &str) -> bool {
 
 /// Parses `-z --raw` output, skipping the commit IDs that `log` interleaves.
 fn parse_raw_changes(output: &str) -> Result<Vec<TreeChange>> {
-    Ok(parse_raw_commits(output)?.into_iter().flatten().collect())
+    let groups = parse_raw_groups(output)?;
+    Ok(groups
+        .into_iter()
+        .flat_map(|(_, changes)| changes)
+        .collect())
 }
 
 /// Parses `-z --raw` output into one group per commit ID that `log`
-/// interleaves. Output without commit IDs, such as `diff-tree`, forms one
-/// group.
-fn parse_raw_commits(output: &str) -> Result<Vec<Vec<TreeChange>>> {
+/// interleaves, each after that line of `log`. Output without commit IDs,
+/// such as `diff-tree`, forms one group after an empty line.
+fn parse_raw_groups(output: &str) -> Result<Vec<(String, Vec<TreeChange>)>> {
     let mut tokens = output.split('\0');
-    let mut commits: Vec<Vec<TreeChange>> = Vec::new();
+    let mut commits: Vec<(String, Vec<TreeChange>)> = Vec::new();
     while let Some(token) = tokens.next() {
         let token = token.trim_start_matches('\n');
         let Some(meta) = token.strip_prefix(':') else {
             if !token.is_empty() {
-                commits.push(Vec::new());
+                commits.push((token.to_owned(), Vec::new()));
             }
             continue;
         };
@@ -3002,8 +3021,8 @@ fn parse_raw_commits(output: &str) -> Result<Vec<Vec<TreeChange>>> {
             path: path.to_owned(),
         };
         match commits.last_mut() {
-            Some(commit) => commit.push(change),
-            None => commits.push(vec![change]),
+            Some((_, changes)) => changes.push(change),
+            None => commits.push((String::new(), vec![change])),
         }
     }
     Ok(commits)
@@ -3129,19 +3148,30 @@ mod tests {
         assert_eq!(changes[1].new_mode, "000000");
         assert_eq!(changes[1].new_oid, zero);
         assert_eq!(changes[2].path, ":odd/path.dvc");
-        let commits = parse_raw_commits(&output).unwrap();
+        let commits = parse_raw_groups(&output).unwrap();
+        let paths = |changes: &[TreeChange]| -> Vec<String> {
+            changes.iter().map(|change| change.path.clone()).collect()
+        };
         assert_eq!(
             commits
                 .iter()
-                .map(|commit| commit.iter().map(|change| change.path.as_str()).collect())
-                .collect::<Vec<Vec<_>>>(),
-            vec![vec!["T/a b.dvc", "T/c.dvc"], vec![":odd/path.dvc"]]
+                .map(|(commit, changes)| (commit.as_str(), paths(changes)))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    one.as_str(),
+                    vec!["T/a b.dvc".to_owned(), "T/c.dvc".to_owned()]
+                ),
+                (two.as_str(), vec![":odd/path.dvc".to_owned()])
+            ]
         );
         let diff = format!(
             ":100644 100644 {one} {two} M\0T/a.dvc\0:100644 000000 {two} {zero} D\0T/b.dvc\0"
         );
-        assert_eq!(parse_raw_commits(&diff).unwrap().len(), 1);
-        assert!(parse_raw_commits("").unwrap().is_empty());
+        let groups = parse_raw_groups(&diff).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!((groups[0].0.as_str(), groups[0].1.len()), ("", 2));
+        assert!(parse_raw_groups("").unwrap().is_empty());
         assert!(parse_raw_changes(":100644 100644 x\0path\0").is_err());
         assert!(parse_raw_changes(&format!(":100644 100644 {one} {two} M")).is_err());
     }
