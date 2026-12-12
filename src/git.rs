@@ -208,6 +208,7 @@ const MOVED: &[Helper] = &[
     Helper::ObjectWrite,
     Helper::RemoteUrls,
     Helper::RefUpdate,
+    Helper::TreeChanges,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3177,10 +3178,9 @@ mod tests {
     }
 
     #[test]
-    fn the_new_helpers_wait_for_their_library_bodies() {
+    fn helpers_wait_until_their_library_bodies_are_proven() {
         for helper in [
             Helper::ChangedPaths,
-            Helper::TreeChanges,
             Helper::NewObjects,
             Helper::HistoryChanges,
         ] {
