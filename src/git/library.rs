@@ -2131,7 +2131,6 @@ impl Repo {
     }
 }
 
-const COMMIT_WALK: &str = "a walk of commits";
 const NOTHING_WANTED: &str = "nothing is wanted";
 const MANY_TREES: &str = "many trees";
 const TWO_KINDS: &str = "an object is named as a directory and as a file";
@@ -2258,10 +2257,34 @@ impl Repo {
         Ok(theirs)
     }
 
-    /// The lines of `git rev-list --objects <wanted> --not <known>` where
-    /// no commit is wanted: the wanted trees and what is below them, less
-    /// the known trees and what is below those. A known commit takes
-    /// nothing away then; `git` reads it all the same.
+    /// The object each argument names. `git` reads an argument in many
+    /// ways; here it is a full id in lower case that names no file.
+    fn starts<'a>(
+        &self,
+        starts: impl Iterator<Item = &'a Start<'a>>,
+    ) -> Answer<Vec<(&'a Start<'a>, gix::ObjectId)>> {
+        let mut found = Vec::new();
+        for start in starts {
+            let (Start::Commit(hex) | Start::Tree(hex) | Start::TreeOf(hex)) = *start;
+            // `git` reads other spellings of an id, and names.
+            if !matches!(hex.len(), 40 | 64) || !lower_hex(hex.as_bytes(), hex.len()) {
+                return doubt(ODD_ID);
+            }
+            // The revisions are given without `--` after them.
+            self.not_a_file(&start.revision())?;
+            found.push((start, self.id(hex)?));
+        }
+        Ok(found)
+    }
+
+    /// The lines of `git rev-list --objects <wanted> --not <known>`: the
+    /// commits of the range from the wanted commits down to the known
+    /// ones, then the wanted trees and the trees of those commits with
+    /// what is below them, less what `git` takes for known. That is what
+    /// is below the known trees and below the trees of the commits at the
+    /// edge of the range, not all that the known commits reach. Where no
+    /// commit is wanted a known commit takes nothing away; `git` reads it
+    /// all the same.
     pub(super) fn new_objects(
         &self,
         facts: &Facts,
@@ -2272,26 +2295,21 @@ impl Repo {
         if wanted.is_empty() {
             return doubt(NOTHING_WANTED);
         }
-        if wanted.iter().any(|start| matches!(start, Start::Commit(_))) {
-            return doubt(COMMIT_WALK);
+        let walked = wanted.iter().any(|start| matches!(start, Start::Commit(_)));
+        if walked {
+            self.whole_history()?;
         }
-        let mut roots = Vec::new();
-        for (start, known) in (wanted.iter().map(|start| (start, false)))
-            .chain(known.iter().map(|start| (start, true)))
-        {
-            let (Start::Commit(hex) | Start::Tree(hex) | Start::TreeOf(hex)) = *start;
-            // `git` reads other spellings of an id, and names.
-            if !matches!(hex.len(), 40 | 64) || !lower_hex(hex.as_bytes(), hex.len()) {
-                return doubt(ODD_ID);
-            }
-            // The revisions are given without `--` after them.
-            self.not_a_file(&start.revision())?;
-            let id = self.id(hex)?;
-            match start {
-                Start::Tree(_) => roots.push((id, known)),
-                Start::TreeOf(_) => roots.push((self.tree_of(id)?, known)),
-                Start::Commit(_) => {
-                    self.tree_of(id)?;
+        let mut trees = Vec::new();
+        let mut commits = [Vec::new(), Vec::new()];
+        for (side, starts) in [wanted, known].into_iter().enumerate() {
+            for (start, id) in self.starts(starts.iter())? {
+                match start {
+                    Start::Tree(_) => trees.push((id, side)),
+                    Start::TreeOf(_) => trees.push((self.tree_of(id)?, side)),
+                    Start::Commit(_) if walked => commits[side].push(id),
+                    Start::Commit(_) => {
+                        self.tree_of(id)?;
+                    }
                 }
             }
         }
@@ -2306,10 +2324,38 @@ impl Repo {
             objects: Vec::new(),
             files: Vec::new(),
         };
-        for (tree, _) in roots.iter().filter(|(_, known)| *known) {
+        for (tree, _) in trees.iter().filter(|(_, side)| *side == 1) {
             listing.exclude(*tree, 0)?;
         }
-        for (tree, _) in roots.iter().filter(|(_, known)| !*known) {
+        let mut shown = Vec::new();
+        if walked {
+            let [wanted, known] = &commits;
+            let mut range = Range::new(self, wanted, known)?;
+            range.limit(|_, _| Ok(()))?;
+            // `git` takes the trees at the edge of the range for known:
+            // of a commit the walk took and excluded later, and of each
+            // excluded parent of a commit it kept.
+            for commit in &range.taken {
+                if range.is_excluded(commit) {
+                    listing.exclude(range.tree(commit)?, 0)?;
+                    continue;
+                }
+                for parent in range.parents(commit) {
+                    if range.is_excluded(parent) {
+                        listing.exclude(range.tree(parent)?, 0)?;
+                    }
+                }
+            }
+            for commit in range.shown() {
+                listing.objects.push(super::ListedObject {
+                    oid: commit.to_hex().to_string(),
+                    name: None,
+                });
+                shown.push(range.tree(&commit)?);
+            }
+        }
+        let wanted = trees.iter().filter(|(_, side)| *side == 0);
+        for tree in wanted.map(|(tree, _)| tree).chain(&shown) {
             listing.list(*tree, &mut Vec::new(), 0)?;
         }
         // `git` fails when a file it lists is not stored. It does not read
@@ -2323,12 +2369,37 @@ impl Repo {
         }
         Ok(listing.objects)
     }
+
+    /// The commits of `git rev-list <wanted> --not <excluded>`, in its
+    /// order.
+    #[cfg(test)]
+    pub(super) fn range(
+        &self,
+        facts: &Facts,
+        wanted: &[&str],
+        excluded: &[&str],
+    ) -> Answer<Vec<String>> {
+        facts.quiet_for(Reads::RevList)?;
+        self.whole_history()?;
+        let ids = |side: &[&str]| -> Answer<Vec<gix::ObjectId>> {
+            let starts: Vec<Start<'_>> = side.iter().map(|hex| Start::Commit(hex)).collect();
+            let found = self.starts(starts.iter())?;
+            Ok(found.into_iter().map(|(_, id)| id).collect())
+        };
+        let mut range = Range::new(self, &ids(wanted)?, &ids(excluded)?)?;
+        let walked = range.limit(|_, _| Ok(()));
+        super::COMMITS_READ.set(range.history.read.get());
+        walked?;
+        let shown = range.shown();
+        Ok(shown.iter().map(|id| id.to_hex().to_string()).collect())
+    }
 }
 
 const NOT_A_COMMIT: &str = "the revision does not name a commit";
 const SHALLOW: &str = "a shallow repository";
 const LONG_HISTORY: &str = "the history is long";
 const SEVERAL_BASES: &str = "more than one best common ancestor";
+const UNREAD_COMMIT: &str = "a commit the walk did not read";
 
 /// The most commits one question about ancestry reads. Each is read whole
 /// and hashed; past this many `git`, which may have a commit-graph file, is
@@ -2442,6 +2513,216 @@ impl gix::objs::Find for History<'_> {
                 Err(gix::Error::from_error(std::io::Error::other(reason)))
             }
         }
+    }
+}
+
+/// What a range walk knows of one commit, as `git` flags it.
+#[derive(Default)]
+struct Walked {
+    /// The tree, the parents in their order and the committer time, once
+    /// the commit is read.
+    parsed: Option<(gix::ObjectId, Vec<gix::ObjectId>, i64)>,
+    seen: bool,
+    excluded: bool,
+    added: bool,
+    /// Named as excluded by the caller.
+    bottom: bool,
+}
+
+/// The commits `git rev-list <wanted> --not <excluded>` walks, by the
+/// steps of its `limit_list`. Where commit times are not in the order of
+/// the history that is not the set of commits the wanted ones reach and
+/// the excluded ones do not: `git` stops looking for excluded commits a
+/// few commits after the last one it needed, and what it prints then is
+/// what has to be printed here.
+struct Range<'repo> {
+    history: History<'repo>,
+    commits: HashMap<gix::ObjectId, Walked>,
+    /// By time, latest first; of equal times the one queued first.
+    queue: Vec<gix::ObjectId>,
+    /// The commits taken while they were not excluded, in that order.
+    taken: Vec<gix::ObjectId>,
+}
+
+/// How many excluded commits in a row `git` looks at once nothing but
+/// excluded commits is queued and none of them is later than the last
+/// commit it took.
+const SLOP: u32 = 5;
+
+impl<'repo> Range<'repo> {
+    fn new(
+        repo: &'repo Repo,
+        wanted: &[gix::ObjectId],
+        excluded: &[gix::ObjectId],
+    ) -> Answer<Self> {
+        let history = History {
+            repo,
+            read: Cell::new(0),
+            spoiled: Cell::new(None),
+        };
+        let mut range = Self {
+            history,
+            commits: HashMap::new(),
+            queue: Vec::new(),
+            taken: Vec::new(),
+        };
+        // `git` flags the arguments while it reads its command line,
+        // before it reads a commit.
+        for commit in excluded {
+            let walked = range.commits.entry(*commit).or_default();
+            walked.excluded = true;
+            walked.bottom = true;
+        }
+        for commit in wanted.iter().chain(excluded) {
+            range.parse(commit)?;
+            if range.is_excluded(commit) {
+                range.exclude_parents(commit);
+            }
+            let walked = range.commits.entry(*commit).or_default();
+            if !walked.seen {
+                walked.seen = true;
+                range.queue.push(*commit);
+            }
+        }
+        let mut queue = std::mem::take(&mut range.queue);
+        queue.sort_by_key(|commit| std::cmp::Reverse(range.time(commit)));
+        range.queue = queue;
+        Ok(range)
+    }
+
+    /// Reads a commit, once. Anything that is not a commit `git` and the
+    /// library read alike ends the walk.
+    fn parse(&mut self, commit: &gix::oid) -> Answer<()> {
+        if self.commits.get(commit).is_some_and(|c| c.parsed.is_some()) {
+            return Ok(());
+        }
+        let hex = self.history.repo.hex_length();
+        let data = self.history.commit(commit)?;
+        let (Some(tree), Some((parents, time))) =
+            (commit_tree(&data, hex), commit_links(&data, hex))
+        else {
+            return doubt(ODD_OBJECT);
+        };
+        let theirs = gix::objs::CommitRefIter::from_bytes(&data, commit.kind()).tree_id()?;
+        if theirs.to_hex().to_string().as_bytes() != tree {
+            return doubt(ODD_OBJECT);
+        }
+        let parents = parents.into_iter().map(gix::ObjectId::from_hex);
+        let parents = parents.collect::<Result<_, _>>()?;
+        self.commits.entry(commit.to_owned()).or_default().parsed = Some((theirs, parents, time));
+        Ok(())
+    }
+
+    fn is_excluded(&self, commit: &gix::oid) -> bool {
+        self.commits.get(commit).is_some_and(|c| c.excluded)
+    }
+
+    /// The parents of a commit that is read; none of one that is not, as
+    /// `git` knows none then.
+    fn parents(&self, commit: &gix::oid) -> &[gix::ObjectId] {
+        match self.commits.get(commit).and_then(|c| c.parsed.as_ref()) {
+            Some((_, parents, _)) => parents,
+            None => &[],
+        }
+    }
+
+    fn tree(&self, commit: &gix::oid) -> Answer<gix::ObjectId> {
+        match self.commits.get(commit).and_then(|c| c.parsed.as_ref()) {
+            Some((tree, ..)) => Ok(*tree),
+            None => doubt(UNREAD_COMMIT),
+        }
+    }
+
+    fn time(&self, commit: &gix::oid) -> i64 {
+        let parsed = self.commits.get(commit).and_then(|c| c.parsed.as_ref());
+        parsed.map_or(0, |(.., time)| *time)
+    }
+
+    /// Excludes what a commit is known to reach: its parents, and from
+    /// each that was not excluded before, as far as commits are read.
+    fn exclude_parents(&mut self, commit: &gix::oid) {
+        let mut pending = self.parents(commit).to_vec();
+        while let Some(parent) = pending.pop() {
+            let walked = self.commits.entry(parent).or_default();
+            if walked.excluded {
+                continue;
+            }
+            walked.excluded = true;
+            if let Some((_, parents, _)) = &walked.parsed {
+                pending.extend_from_slice(parents);
+            }
+        }
+    }
+
+    /// Queues a commit that was not queued before, after every queued
+    /// commit of its time or a later one.
+    fn queue(&mut self, commit: gix::ObjectId) {
+        let walked = self.commits.entry(commit).or_default();
+        if walked.seen {
+            return;
+        }
+        walked.seen = true;
+        let time = self.time(&commit);
+        let at = self
+            .queue
+            .partition_point(|queued| self.time(queued) >= time);
+        self.queue.insert(at, commit);
+    }
+
+    /// Walks the range. `changed` is asked about each commit that is not
+    /// excluded when the walk comes to it, before its parents are read.
+    fn limit(
+        &mut self,
+        mut changed: impl FnMut(&mut Self, gix::ObjectId) -> Answer<()>,
+    ) -> Answer<()> {
+        let mut slop = SLOP;
+        // Later than every time, as `git` starts.
+        let mut last_taken = i64::MAX;
+        while !self.queue.is_empty() {
+            let commit = self.queue.remove(0);
+            let walked = self.commits.entry(commit).or_default();
+            if !walked.added {
+                walked.added = true;
+                let excluded = walked.excluded;
+                if !excluded {
+                    changed(self, commit)?;
+                }
+                for parent in self.parents(&commit).to_vec() {
+                    if excluded {
+                        self.commits.entry(parent).or_default().excluded = true;
+                    }
+                    self.parse(&parent)?;
+                    if excluded {
+                        self.exclude_parents(&parent);
+                    }
+                    self.queue(parent);
+                }
+            }
+            if !self.is_excluded(&commit) {
+                last_taken = self.time(&commit);
+                self.taken.push(commit);
+                continue;
+            }
+            self.exclude_parents(&commit);
+            let Some(first) = self.queue.first() else {
+                break;
+            };
+            if last_taken <= self.time(first) || !self.queue.iter().all(|c| self.is_excluded(c)) {
+                slop = SLOP;
+                continue;
+            }
+            slop -= 1;
+            if slop == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The commits `git` prints: those taken that no later step excluded.
+    fn shown(&self) -> Vec<gix::ObjectId> {
+        let kept = self.taken.iter().filter(|c| !self.is_excluded(c));
+        kept.copied().collect()
     }
 }
 

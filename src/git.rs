@@ -455,6 +455,12 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// How many commits the last range walk of this thread read.
+    static COMMITS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 fn after_object_write(file: &Path) {
     if let Some(spoil) = AFTER_OBJECT_WRITE.take() {
         spoil(file);
@@ -2460,6 +2466,25 @@ impl GitRepo {
             });
         }
         Ok(objects)
+    }
+
+    /// The commits reachable from `wanted` and not from `excluded`, in
+    /// the order of `git rev-list`: the walk below `new_objects`, alone.
+    #[cfg(test)]
+    fn range(&self, wanted: &[&str], excluded: &[&str]) -> Result<Vec<String>> {
+        self.route_facts(
+            Helper::Probe,
+            library::Purpose::Replaced,
+            |repo, facts| repo.range(facts, wanted, excluded),
+            || {
+                let mut args = vec!["rev-list"];
+                args.extend(wanted);
+                args.push("--not");
+                args.extend(excluded);
+                let output = self.run(args)?;
+                Ok(output.stdout.lines().map(str::to_owned).collect())
+            },
+        )
     }
 
     /// What each commit that is reachable from `tip` and not from `base`

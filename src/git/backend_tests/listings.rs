@@ -12,7 +12,6 @@ use super::trees::Random;
 use super::*;
 use crate::git::{ListedObject, Start};
 
-const COMMIT_WALK: &str = "a walk of commits";
 const NOTHING_WANTED: &str = "nothing is wanted";
 const MANY_TREES: &str = "many trees";
 const TWO_KINDS: &str = "an object is named as a directory and as a file";
@@ -598,13 +597,15 @@ fn a_doubt_of_a_listing_is_never_an_answer() {
         listed(&repo, spelt, &tree, &against(&base[..12])).unwrap();
 
         // What the library does not list at all.
-        let walk = Expect::Git(COMMIT_WALK);
+        // A wanted commit is walked: the commit, the wanted tree with the
+        // five objects below it, then the tree of the commit with what is
+        // new there.
         let both = [Start::Tree(&wanted), Start::Commit(&base)];
-        assert_eq!(
-            listed(&repo, walk, &both, &[]).unwrap().len(),
-            9,
-            "{format}"
-        );
+        let walked = listed(&repo, library, &both, &[]).unwrap();
+        assert_eq!(walked.len(), 9, "{format}");
+        assert_eq!((&*walked[0].oid, &walked[0].name), (&*base, &None));
+        assert_eq!(lines(&walked[1..])[0], (&*wanted, ""), "{format}");
+        assert_eq!(lines(&walked[1..])[6], (&*base_tree, ""), "{format}");
         let none = Expect::Git(NOTHING_WANTED);
         assert_eq!(listed(&repo, none, &[], &against(&base)), Ok(Vec::new()));
         assert_eq!(listed(&repo, none, &[], &[]), Ok(Vec::new()));

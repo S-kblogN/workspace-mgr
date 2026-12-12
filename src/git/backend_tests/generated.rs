@@ -266,6 +266,25 @@ impl<'a> Store<'a> {
         self.trees(&[root]).remove(0)
     }
 
+    /// A commit as `git commit-tree` writes it at the time given.
+    pub(super) fn commit(&self, tree: &str, parents: &[&str], time: i64, message: &str) -> String {
+        let date = format!("@{time} +0000");
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(&self.repo.root)
+            .args(["commit-tree", tree, "-m", message]);
+        for parent in parents {
+            command.args(["-p", parent]);
+        }
+        command
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
     /// A commit without parents for each tree.
     pub(super) fn commits(&mut self, trees: &[String]) -> Vec<String> {
         let bodies: Vec<Vec<u8>> = trees
@@ -273,6 +292,86 @@ impl<'a> Store<'a> {
             .map(|tree| commit_body(tree, &[], 1_700_000_000, "made"))
             .collect();
         self.objects("commit", &bodies)
+    }
+}
+
+/// How the committer times of a generated history go with its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Times {
+    /// Every commit is later than the ones before it.
+    Rising,
+    /// Four times in all, in no order.
+    Tied,
+    /// Any time within a window: children older than their parents.
+    Skewed,
+}
+
+pub(super) const FIRST_TIME: i64 = 1_700_000_000;
+
+/// A history of 5 to 45 commits with up to three parents each among the
+/// eight commits before it, and several roots. The tree of a commit is
+/// the changed tree of one of its parents; a merge often keeps it as it is.
+pub(super) struct Dag {
+    pub(super) ids: Vec<String>,
+    pub(super) parents: Vec<Vec<usize>>,
+    /// For each commit the set of its ancestors, itself included, as bits.
+    pub(super) ancestors: Vec<u64>,
+}
+
+impl Dag {
+    pub(super) fn grow(store: &mut Store, random: &mut Random, times: Times) -> Self {
+        let count = 5 + random.below(41);
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut parents: Vec<Vec<usize>> = Vec::new();
+        let mut stamps = Vec::new();
+        for index in 0..count {
+            let wanted = match random.below(12) {
+                0 => 0,
+                1..=6 => 1,
+                7..=9 => 2,
+                _ => 3,
+            };
+            let from = index.saturating_sub(8);
+            let mut chosen: Vec<usize> = Vec::new();
+            while chosen.len() < wanted.min(index - from) {
+                let parent = from + random.below(index - from);
+                if !chosen.contains(&parent) {
+                    chosen.push(parent);
+                }
+            }
+            let node = if chosen.is_empty() {
+                Node::grown(random, 0)
+            } else {
+                let mut node = nodes[chosen[random.below(chosen.len())]].clone();
+                if chosen.len() == 1 || random.below(2) == 0 {
+                    node.mutate(random, 0);
+                }
+                node
+            };
+            stamps.push(match times {
+                Times::Rising => index * 10,
+                Times::Tied => random.below(4) * 10,
+                Times::Skewed => random.below(400),
+            });
+            nodes.push(node);
+            parents.push(chosen);
+        }
+        let trees = store.trees(&nodes.iter().collect::<Vec<_>>());
+        let mut ids: Vec<String> = Vec::new();
+        let mut ancestors: Vec<u64> = Vec::new();
+        for index in 0..count {
+            let above: Vec<&str> = parents[index].iter().map(|at| ids[*at].as_str()).collect();
+            let time = FIRST_TIME + stamps[index] as i64;
+            let id = store.commit(&trees[index], &above, time, &format!("commit {index}"));
+            let reached = parents[index].iter().map(|at| ancestors[*at]);
+            ancestors.push(reached.fold(1 << index, |all, one| all | one));
+            ids.push(id);
+        }
+        Self {
+            ids,
+            parents,
+            ancestors,
+        }
     }
 }
 
@@ -333,5 +432,10 @@ fn generated_trees_are_the_ones_git_makes_of_the_same_entries() {
             &repo,
             ["fsck", "--no-dangling", "--connectivity-only", &commits[0]],
         );
+        // `commit_body` is what `git commit-tree` writes.
+        let tree = store.tree(&Node::of(&[("f", "100644", 2)]));
+        let made = store.commit(&tree, &[&commits[0]], FIRST_TIME + 7, "seven");
+        let body = commit_body(&tree, &[&commits[0]], FIRST_TIME + 7, "seven");
+        assert_eq!(store.objects("commit", &[body]), [made], "{format}");
     }
 }
