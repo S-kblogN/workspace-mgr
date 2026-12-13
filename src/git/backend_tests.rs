@@ -923,9 +923,9 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
         assert!(error.contains("must be `git` or `auto`"), "{error}");
         assert!(error.contains(&format!("{value:?}")), "{error}");
     }
-    // Every query that has a library body but the listing of new objects,
-    // and not the probe of the tests.
-    assert_eq!(super::MOVED.len(), 24);
+    // Every query that has a library body but the listing of new objects
+    // and the ignore rules, and not the probe of the tests.
+    assert_eq!(super::MOVED.len(), 23);
     assert!(super::MOVED.contains(&Helper::IsAncestor));
     assert!(super::MOVED.contains(&Helper::ConfigRead));
     assert!(super::MOVED.contains(&Helper::ObjectId));
@@ -935,7 +935,7 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
     assert!(super::MOVED.contains(&Helper::TreeChanges));
     assert!(super::MOVED.contains(&Helper::ChangedPaths));
     assert!(super::MOVED.contains(&Helper::HistoryChanges));
-    assert!(super::MOVED.contains(&Helper::IgnoreRules));
+    assert!(!super::MOVED.contains(&Helper::IgnoreRules));
     assert!(!super::MOVED.contains(&Helper::Probe));
 }
 
@@ -1114,19 +1114,7 @@ fn race_first_calls(bench: &Bench) {
                         _ => (&bench.head, &bench.first),
                     };
                     let root = text(&bench.repo.root);
-                    let asked = [case, choice, root, new, old, &round.to_string()].join("\t");
-                    let output = std::process::Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", "git::backend_tests::bench_first_call"])
-                        .args(["--nocapture", "--include-ignored"])
-                        .env(FIRST_CALL, asked)
-                        .output()
-                        .unwrap();
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let time = stdout
-                        .lines()
-                        .find_map(|line| line.strip_prefix("first call: "))
-                        .unwrap_or_else(|| panic!("{case} by {choice}: {stdout}"));
-                    time.parse().unwrap()
+                    first_call(&[case, choice, root, new, old, &round.to_string()])
                 })
                 .collect();
             // Six rounds would leave the branches where they were; the
@@ -1145,7 +1133,24 @@ fn race_first_calls(bench: &Bench) {
     }
 }
 
-/// The child of [`race_first_calls`]; does nothing when run by itself.
+/// Microseconds the call `asked` names took as the first of a process.
+fn first_call(asked: &[&str; 6]) -> f64 {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "git::backend_tests::bench_first_call"])
+        .args(["--nocapture", "--include-ignored"])
+        .env(FIRST_CALL, asked.join("\t"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let time = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("first call: "))
+        .unwrap_or_else(|| panic!("{asked:?}: {stdout}"));
+    time.parse().unwrap()
+}
+
+/// The child of [`race_first_calls`] and of [`bench_ignore_rules`]; does
+/// nothing when run by itself.
 #[test]
 #[ignore = "a measurement; started by bench_backends"]
 fn bench_first_call() {
@@ -1201,6 +1206,11 @@ fn bench_first_call() {
                 }
                 "history_changes" => {
                     repo.history_changes(old, new, super::Changed::Ending(&[".txt"]))?;
+                }
+                "ignore_rules" => {
+                    let names = ignored_names(50);
+                    let paths: Vec<&[u8]> = names.iter().map(String::as_bytes).collect();
+                    repo.ignore_rules(&paths, "cannot ask")?;
                 }
                 _ => panic!("{case}"),
             }
@@ -1275,6 +1285,123 @@ fn bench_writes(bench: &Bench) {
     race_first_calls(bench);
 }
 
+/// `count` paths below the five directories of [`bench_ignore_rules`], a
+/// third of them hidden by a rule.
+fn ignored_names(count: usize) -> Vec<String> {
+    let directories = ["", "a/", "a/b/", "c/", "d/e/"];
+    let endings = [
+        "log", "txt", "tmp", "md", "global", "rs", "local", "o", "toml",
+    ];
+    (0..count)
+        .map(|path| {
+            let directory = directories[path % directories.len()];
+            let ending = endings[path % endings.len()];
+            format!("{directory}f{path:04}.{ending}")
+        })
+        .collect()
+}
+
+/// Per-call times of `ignore_rules` in a repository with five `.gitignore`
+/// files, `info/exclude` and an exclude file of the user: 1, 50 and 1000
+/// paths a call, 1000 paths asked one by one, the first call of a process,
+/// and the product's root rules where case is folded, which the library
+/// leaves to `git`.
+fn bench_ignore_rules() {
+    const FILES: [(&str, &[u8]); 7] = [
+        (".gitignore", b"# root\n*.log\n!keep.log\n/build/\n*.tmp\n"),
+        ("a/.gitignore", b"*.o\n!f0001.txt\nlocal-*\n"),
+        ("a/b/.gitignore", b"/deep/\n*.md\n"),
+        ("c/.gitignore", b"**/cache/\n*.rs\n"),
+        ("d/e/.gitignore", b"f00[0-4]?.toml\n"),
+        (ignores::INFO, b"*.local\n"),
+        (ignores::GLOBAL, b"*.global\n.DS_Store\n"),
+    ];
+    let timed = |choice: Choice, calls: usize, query: &dyn Fn(usize) -> usize| {
+        let mut each = Vec::with_capacity(calls);
+        let mut decided = 0;
+        let (_, taken) = routes(|| {
+            with_backend(choice, || {
+                for call in 0..calls {
+                    let started = std::time::Instant::now();
+                    decided += query(call);
+                    each.push(started.elapsed().as_secs_f64() * 1e6);
+                }
+            })
+        });
+        let total: f64 = each.iter().sum();
+        each.sort_by(f64::total_cmp);
+        let answered = taken
+            .iter()
+            .filter(|(_, route)| *route == Route::Library)
+            .count();
+        (each[calls / 2], total / 1e3, decided, answered, taken.len())
+    };
+    let race = |label: &str, calls: usize, query: &dyn Fn(usize) -> usize| {
+        let git = timed(Choice::Subprocess, calls, query);
+        let library = timed(Choice::Library, calls, query);
+        assert_eq!(git.2, library.2, "{label}");
+        println!(
+            "{label:<40} git median {:>9.1} us total {:>8.1} ms x{calls:<5} library median \
+             {:>9.1} us total {:>8.1} ms ({}/{} by the library) ratio {:.1}",
+            git.0,
+            git.1,
+            library.0,
+            library.1,
+            library.3,
+            library.4,
+            git.0 / library.0
+        );
+    };
+    for format in FORMATS {
+        let ground = ignores::Ground::new(format);
+        let (repo, _) = ground.repo(false, &FILES);
+        println!("-- {format}, ignore rules");
+        let names = ignored_names(1000);
+        let paths: Vec<&[u8]> = names.iter().map(String::as_bytes).collect();
+        let ask = |paths: &[&[u8]]| {
+            let rules = repo.ignore_rules(paths, "cannot ask").unwrap();
+            rules.iter().flatten().count()
+        };
+        for count in [1, 50, 1000] {
+            race(
+                &format!("ignore_rules, {count} paths a call"),
+                200,
+                &|call| ask(&paths[call % (1001 - count)..][..count]),
+            );
+        }
+        race("ignore_rules, 1000 paths, one a call", 1000, &|call| {
+            ask(&paths[call..=call])
+        });
+        let mut line = format!("first {:<28}", "ignore_rules, 50 paths");
+        for choice in ["git", "library"] {
+            let mut times: Vec<f64> = (0..5)
+                .map(|round| {
+                    let root = text(&repo.root);
+                    first_call(&["ignore_rules", choice, root, "", "", &round.to_string()])
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            line += &format!(" {choice} {:>9.1} us (least {:.1})", times[2], times[0]);
+        }
+        println!("{line}");
+
+        let mut product = String::new();
+        for rule in crate::scaffold::product_ignore_rules() {
+            product.push_str(rule);
+            product.push('\n');
+        }
+        for fold in [false, true] {
+            let (repo, _) = ground.repo(fold, &[(".gitignore", product.as_bytes())]);
+            let label = format!("the product's rules, fold {fold}, 50 paths");
+            race(&label, 200, &|call| {
+                let paths = &paths[call % 951..][..50];
+                let rules = repo.ignore_rules(paths, "cannot ask").unwrap();
+                rules.iter().flatten().count()
+            });
+        }
+    }
+}
+
 /// Requirement to measure, not a test of behaviour: prints per-call times
 /// of the helpers that write, compare and walk in both object formats, and
 /// of the hottest queries with the objects loose and then packed.
@@ -1296,6 +1423,7 @@ fn bench_backends() {
     bench_object_listings();
     bench_ranges();
     bench_histories();
+    bench_ignore_rules();
 }
 
 /// Per-call times of the two tree comparisons over 2400 files in 80 trees,

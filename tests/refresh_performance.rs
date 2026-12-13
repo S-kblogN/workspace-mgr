@@ -205,6 +205,16 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
         commands.iter().filter(names).count()
     };
     assert_eq!([named(&commands), named(&commands_of_git)], [0, 1]);
+    // A refresh asks for no ignore rule, whoever answers.
+    let rules = [&commands, &commands_of_git].map(|commands| count(commands, "check-ignore"));
+    assert_eq!(rules, [0, 0]);
+    println!(
+        "refresh of {} paths: {} git processes by default, {} with git",
+        paths.len(),
+        commands.len(),
+        commands_of_git.len()
+    );
+    assert!(commands.len() < commands_of_git.len());
 }
 
 #[cfg(unix)]

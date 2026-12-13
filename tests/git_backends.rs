@@ -491,7 +491,7 @@ fn foreign_home(home: &Path) {
 
 /// Runs `scenario` once per backend choice and asserts that the runs said
 /// and left the same. Gives the state of the `git` run.
-fn compare(format: &'static str, home: Home, scenario: fn(&Run)) -> Compared {
+fn compare(format: &'static str, home: Home, scenario: impl Fn(&Run)) -> Compared {
     compare_under(&BACKENDS, format, home, scenario)
 }
 
@@ -500,7 +500,7 @@ fn compare_under(
     backends: &[&'static str],
     format: &'static str,
     home: Home,
-    scenario: fn(&Run),
+    scenario: impl Fn(&Run),
 ) -> Compared {
     let directory = tempfile::tempdir().unwrap();
     let base = directory.path().canonicalize().unwrap();
@@ -588,6 +588,22 @@ impl Compared {
             .collect()
     }
 
+    /// The `git` processes each command of the run `backend` started, by
+    /// subcommand.
+    fn by_subcommand(&self, backend: &str) -> Vec<BTreeMap<String, usize>> {
+        let (_, commands) = (self.started.iter())
+            .find(|(name, _)| *name == backend)
+            .unwrap();
+        let count = |started: &Started| {
+            let mut counts = BTreeMap::new();
+            for argv in started {
+                *counts.entry(subcommand(argv)).or_insert(0) += 1;
+            }
+            counts
+        };
+        commands.iter().map(count).collect()
+    }
+
     /// How many processes of each command of the run `backend` are of
     /// `kind`.
     fn walks(&self, backend: &str, kind: Walk) -> Vec<usize> {
@@ -645,6 +661,11 @@ impl Compared {
 const DEFAULT_COMPARES_TREES: bool = true;
 const DEFAULT_NAMES_PATHS: bool = true;
 const DEFAULT_SHOWS_HISTORIES: bool = true;
+/// Whether the library names the rule that decides a path for such a user.
+/// It does not: under the root ignore file of the product the library
+/// leaves every such question to `git` where case is folded, and its look
+/// costs more there than it saves.
+const DEFAULT_RESOLVES_RULES: bool = false;
 
 /// The `git` processes behind the comparisons, the listings and the
 /// histories.
@@ -660,6 +681,29 @@ enum Walk {
     Transfer,
     /// `history_changes`.
     History,
+}
+
+/// The subcommand of a `git` process, `config --list` apart from the other
+/// uses of `config`.
+fn subcommand(argv: &[String]) -> String {
+    let mut words = argv.iter().skip(1);
+    let mut name = "?";
+    while let Some(word) = words.next() {
+        if ["-C", "-c", "--git-dir", "--work-tree"].contains(&word.as_str()) {
+            words.next();
+        } else if !word.starts_with('-') {
+            name = word;
+            break;
+        }
+    }
+    // What `git` starts itself is named by its program.
+    let program = argv.first().map_or("", |program| program.as_str());
+    let program = program.rsplit('/').next().unwrap_or(program);
+    match (program.strip_prefix("git-"), name) {
+        (Some(helper), _) => helper.to_owned(),
+        (None, "config") if argv.iter().any(|word| word == "--list") => "config --list".to_owned(),
+        (None, name) => name.to_owned(),
+    }
 }
 
 /// The arguments of every `git` process in the trace Git wrote.
@@ -1159,9 +1203,18 @@ fn a_refresh_moves_the_branch_and_rolls_it_back_alike() {
 
 const SOURCE: &str = "20260712-120000-completed";
 
-/// An archive whose push the remote rejects is cancelled: the task branch
-/// is put back, once to the commit it had and once by a new commit.
-fn cancel_an_archive(run: &Run) {
+/// A completed task that is merged into the base branch, the shared
+/// checkout, an infrastructure task that may archive it, and a hosting
+/// answer that says so. The completed task carries `rules` as its own
+/// ignore file.
+struct Completed {
+    remote: PathBuf,
+    shared: PathBuf,
+    manifest: String,
+    gh: PathBuf,
+}
+
+fn completed_task(run: &Run, rules: &str) -> Completed {
     let (remote, seed) = run.fixture();
     run.workspace(&seed, &["manage"]);
     run.commit_seed("Initialize");
@@ -1180,6 +1233,9 @@ fn cancel_an_archive(run: &Run) {
     std::fs::write(task.join("README.md"), "# Completed\n").unwrap();
     std::fs::write(task.join("record.md"), "Retained the results.\n").unwrap();
     std::fs::write(task.join("result.md"), "original result\n").unwrap();
+    if !rules.is_empty() {
+        std::fs::write(task.join(".gitignore"), rules).unwrap();
+    }
     run.git(&seed, &["add", SOURCE]);
     run.git(&seed, &["commit", "-q", "-m", "Complete task"]);
     let head = run.git(&seed, &["rev-parse", "HEAD"]).trim().to_owned();
@@ -1203,7 +1259,6 @@ fn cancel_an_archive(run: &Run) {
     )
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let with_gh = [("WORKSPACE_MGR_TEST_GH", gh.to_str().unwrap())];
     let created = run.workspace(
         &shared,
         &[
@@ -1227,6 +1282,24 @@ fn cancel_an_archive(run: &Run) {
         ],
     );
     let manifest = created["manifest"].as_str().unwrap().to_owned();
+    Completed {
+        remote,
+        shared,
+        manifest,
+        gh,
+    }
+}
+
+/// An archive whose push the remote rejects is cancelled: the task branch
+/// is put back, once to the commit it had and once by a new commit.
+fn cancel_an_archive(run: &Run) {
+    let Completed {
+        remote,
+        shared,
+        manifest,
+        gh,
+    } = completed_task(run, "");
+    let with_gh = [("WORKSPACE_MGR_TEST_GH", gh.to_str().unwrap())];
     let archive = ["archive", SOURCE, "--manifest", &manifest];
     let cancel = ["archive", SOURCE, "--manifest", &manifest, "--cancel"];
     let publish = [
@@ -1513,19 +1586,214 @@ fn folds_case() -> bool {
 /// The `git` process that names the deciding rule of each path it reads.
 const RULES: [&str; 2] = ["check-ignore", "--stdin"];
 
-/// The rule that hides a file of a task is named by the library for a
-/// user who chose no backend, and by `git check-ignore` for one who chose
-/// `git`.
+/// The rule that hides a file of a task is named by `git check-ignore`,
+/// and by the library where it is asked first and case is not folded.
 #[test]
-fn a_plan_over_ignored_content_names_the_rule_without_git() {
+fn a_plan_over_ignored_content_names_the_rule_alike() {
+    let moved = usize::from(!DEFAULT_RESOLVES_RULES);
     let compared = compare("sha1", Home::Empty, plan_with_ignored_content);
     // `manage`, the creation of the task, then the plan.
-    assert_eq!(compared.each(&RULES), [[0, 0, 1], [0, 0, 0], [0, 0, 0]]);
+    assert_eq!(compared.each(&RULES), [[0, 0, 1], [0, 0, 0], [0, 0, moved]]);
     // The question `manage` asks about its private state stays with `git`.
-    assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1]);
+    assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1 + moved]);
     // The root ignore file of the product holds a class with a capital
     // letter, which the library leaves to `git` where case is folded.
     let compared = compare("sha1", Home::Empty, plan_with_ignored_content_as_cloned);
     let left = usize::from(folds_case());
-    assert_eq!(compared.counts(&RULES), [1, left, left]);
+    assert_eq!(compared.counts(&RULES), [1, left, left.max(moved)]);
+}
+
+/// What a scenario puts into the scopes of its task for ignore rules to
+/// hide.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hidden {
+    Nothing,
+    /// Hidden content, in a checkout as `git clone` made it.
+    AsCloned,
+    /// Hidden content, in a checkout whose `core.ignoreCase` is false.
+    Unfolded,
+}
+
+const HIDDEN: [Hidden; 3] = [Hidden::Nothing, Hidden::AsCloned, Hidden::Unfolded];
+/// The ignore file a task carries in the scenarios with hidden content.
+const TASK_RULES: &str = "*.log\n/vendor/\n";
+
+/// A file the task's own rule hides, one a root rule of the product hides,
+/// and a directory of by-products that no rule names as a directory.
+fn hide_content(task: &Path) {
+    std::fs::write(task.join("debug.log"), "hidden by the task's own rule\n").unwrap();
+    std::fs::write(task.join(".DS_Store"), "hidden by a root rule\n").unwrap();
+    std::fs::create_dir(task.join("logs")).unwrap();
+    for name in ["logs/one.log", "logs/two.log"] {
+        std::fs::write(task.join(name), "a by-product\n").unwrap();
+    }
+}
+
+/// A nested repository below a directory the task's own rule hides.
+fn nest_a_repository(task: &Path) {
+    std::fs::create_dir_all(task.join("vendor/.git")).unwrap();
+    std::fs::write(task.join("vendor/local-content"), "opaque payload\n").unwrap();
+}
+
+fn unfold(run: &Run, shared: &Path, hidden: Hidden) {
+    if hidden == Hidden::Unfolded {
+        run.git(shared, &["config", "core.ignoreCase", "false"]);
+    }
+}
+
+const FLOWS: [&str; 7] = [
+    "manage",
+    "task create",
+    "plan",
+    "first publish",
+    "second publish",
+    "refresh",
+    "task rename",
+];
+
+/// The commands of [`FLOWS`] in their order.
+fn work_through_a_task(run: &Run, hidden: Hidden) {
+    let shared = run.managed();
+    unfold(run, &shared, hidden);
+    let task = create_task(run, &shared);
+    std::fs::write(task.join("record.md"), "# Record\n\nFirst result.\n").unwrap();
+    std::fs::write(task.join("result.txt"), "one\n").unwrap();
+    if hidden != Hidden::Nothing {
+        std::fs::write(task.join(".gitignore"), TASK_RULES).unwrap();
+        hide_content(&task);
+    }
+    let planned = run.workspace(&task, &["plan"]);
+    let entries = if hidden == Hidden::Nothing { 0 } else { 3 };
+    assert_eq!(planned["ignored_entries"], entries, "{planned}");
+    let first = run.workspace(&task, &["publish", "-m", "Publish the task"]);
+    assert_eq!(first["status"], "pushed");
+    std::fs::write(task.join("result.txt"), "two\n").unwrap();
+    let second = run.workspace(&task, &["publish", "-m", "Publish it again"]);
+    assert_eq!(second["status"], "pushed");
+
+    std::fs::write(run.path("seed").join("plain.txt"), "plain\n").unwrap();
+    run.commit_seed("Add a plain file");
+    run.workspace(&shared, &["refresh"]);
+    if hidden != Hidden::Nothing {
+        nest_a_repository(&task);
+    }
+    run.workspace(&task, &["task", "rename", "moved"]);
+    assert!(!task.exists());
+}
+
+const ARCHIVE_FLOWS: [&str; 4] = ["manage", "task create", "archive", "publish"];
+
+/// A completed task is archived and the archive is published.
+fn archive_a_task(run: &Run, hidden: Hidden) {
+    let rules = match hidden {
+        Hidden::Nothing => "",
+        _ => TASK_RULES,
+    };
+    let Completed {
+        shared,
+        manifest,
+        gh,
+        ..
+    } = completed_task(run, rules);
+    unfold(run, &shared, hidden);
+    if hidden != Hidden::Nothing {
+        hide_content(&shared.join(SOURCE));
+        nest_a_repository(&shared.join(SOURCE));
+    }
+    let with_gh = [("WORKSPACE_MGR_TEST_GH", gh.to_str().unwrap())];
+    let archive = ["archive", SOURCE, "--manifest", &manifest];
+    let archived = run.workspace_with(&shared, &archive, &with_gh);
+    assert!(
+        archived.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archived.stderr)
+    );
+    let publish = ["publish", "--manifest", &manifest, "-m", "Archive it"];
+    let published = run.workspace_with(&shared, &publish, &with_gh);
+    assert!(
+        published.status.success(),
+        "{}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+}
+
+/// The subcommands a table of process counts shows apart.
+const SHOWN: [&str; 5] = ["check-ignore", "status", "ls-files", "add", "config --list"];
+
+/// Prints the `git` processes of every command of `flows` by subcommand
+/// and asserts what does not depend on the machine: no command starts more
+/// processes with the library than with every query sent to `git`, the
+/// rules of a checkout itself are asked of `git` wherever the library is
+/// not asked or leaves them to it, and nothing but those questions and the
+/// listing of the configuration depends on whether case is folded.
+fn assert_flows(flows: &[&str], scenario: fn(&Run, Hidden)) {
+    let folds = folds_case();
+    let mut as_cloned = Vec::new();
+    for hidden in HIDDEN {
+        let compared = compare("sha1", Home::Empty, |run| scenario(run, hidden));
+        let counted = BACKENDS.map(|backend| compared.by_subcommand(backend));
+        // A question about a directory that stands in for the work tree
+        // stays with `git`.
+        let stood_in = compared.each(&["check-ignore", "--stdin", "--work-tree"]);
+        assert!(stood_in.iter().all(|run| *run == stood_in[0]), "{hidden:?}");
+        let rules = compared.each(&RULES);
+        let asked = |backend: usize, step: usize| rules[backend][step] - stood_in[backend][step];
+        let answered = hidden == Hidden::Unfolded || !folds;
+        for (step, flow) in flows.iter().enumerate() {
+            let at = format!("{flow}, {hidden:?}");
+            let mut line = format!("{flow:<15} {:<9}", format!("{hidden:?}"));
+            for (backend, counted) in BACKENDS.iter().zip(&counted) {
+                let total: usize = counted[step].values().sum();
+                line += &format!(" | {backend:<7} {total:>3}");
+                for shown in SHOWN {
+                    let count = counted[step].get(shown).copied().unwrap_or(0);
+                    line += &format!(" {count:>2}");
+                }
+            }
+            println!("{line}");
+            let total = |backend: usize| counted[backend][step].values().sum::<usize>();
+            assert!(total(1) <= total(0) && total(2) <= total(0), "{at}");
+            let by_git = asked(0, step);
+            let by_library = if answered { 0 } else { by_git };
+            let by_default = match DEFAULT_RESOLVES_RULES {
+                true => by_library,
+                false => by_git,
+            };
+            assert_eq!(
+                [asked(1, step), asked(2, step)],
+                [by_library, by_default],
+                "{at}"
+            );
+            if hidden == Hidden::Nothing {
+                assert_eq!(by_git, 0, "{at}");
+            }
+        }
+        let apart = |backend: usize| {
+            let mut counted = counted[backend].clone();
+            for step in &mut counted {
+                step.remove("check-ignore");
+            }
+            counted
+        };
+        match hidden {
+            Hidden::Nothing => {}
+            Hidden::AsCloned => {
+                // The scenario does ask for rules.
+                let asked: usize = (0..flows.len()).map(|step| asked(0, step)).sum();
+                assert!(asked >= 2, "{rules:?}");
+                as_cloned = vec![apart(0), apart(1), apart(2)];
+            }
+            Hidden::Unfolded => assert_eq!(vec![apart(0), apart(1), apart(2)], as_cloned),
+        }
+    }
+}
+
+/// A measurement as much as a test: the commands of a task's life over
+/// content that ignore rules hide, counted by `git` subcommand. Run with
+/// `--nocapture` for the table: per backend choice the total, then the
+/// subcommands of [`SHOWN`].
+#[test]
+fn commands_over_hidden_content_start_no_more_processes_than_with_git() {
+    assert_flows(&FLOWS, work_through_a_task);
+    assert_flows(&ARCHIVE_FLOWS, archive_a_task);
 }
