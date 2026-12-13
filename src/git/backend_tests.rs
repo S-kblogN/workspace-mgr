@@ -1065,7 +1065,7 @@ fn race_written<T>(label: &str, calls: u32, write: impl Fn(Choice, u32) -> Resul
 }
 
 const FIRST_CALL: &str = "WORKSPACE_MGR_BENCH_FIRST_CALL";
-const FIRST_CALLS: [&str; 7] = [
+const FIRST_CALLS: [&str; 11] = [
     "config_read",
     "remote_urls",
     "object_ids",
@@ -1073,11 +1073,16 @@ const FIRST_CALLS: [&str; 7] = [
     "write_blob",
     "update_ref",
     "update_ref of HEAD",
+    "changed_paths",
+    "tree_changes",
+    "new_objects",
+    "history_changes",
 ];
 
-/// One call of each helper of this stage as the first thing a process asks
-/// of the repository, where the library still has to open it and to ask
-/// `git` for its configuration: each in a process of its own, five times.
+/// One call of each helper that writes, compares or walks as the first
+/// thing a process asks of the repository, where the library still has to
+/// open it and to ask `git` for its configuration: each in a process of its
+/// own, five times.
 fn race_first_calls(bench: &Bench) {
     for case in FIRST_CALLS {
         let mut line = format!("first {case:<28}");
@@ -1086,8 +1091,10 @@ fn race_first_calls(bench: &Bench) {
                 .map(|round| {
                     // The branches go to and fro, as one child after another
                     // expects them.
+                    let reads = FIRST_CALLS[7..].contains(&case);
                     let (new, old) = match round % 2 {
                         0 => (&bench.first, &bench.head),
+                        _ if reads => (&bench.first, &bench.head),
                         _ => (&bench.head, &bench.first),
                     };
                     let root = text(&bench.repo.root);
@@ -1166,6 +1173,19 @@ fn bench_first_call() {
                 "update_ref of HEAD" => {
                     repo.update_ref("refs/heads/main", new, expected, Some("bench"))?;
                 }
+                "changed_paths" => {
+                    repo.changed_paths(new, old)?;
+                }
+                "tree_changes" => {
+                    repo.tree_changes(new, old, super::Changed::All)?;
+                }
+                "new_objects" => {
+                    let known = [super::Start::Commit(new), super::Start::TreeOf(new)];
+                    repo.new_objects(&[super::Start::Commit(old)], &known)?;
+                }
+                "history_changes" => {
+                    repo.history_changes(old, new, super::Changed::Ending(&[".txt"]))?;
+                }
                 _ => panic!("{case}"),
             }
             Ok(())
@@ -1173,7 +1193,14 @@ fn bench_first_call() {
     });
     let time = started.elapsed().as_secs_f64() * 1e6;
     result.unwrap();
-    if choice == Choice::Library {
+    // The first comparison of trees in a process is `git`'s, which reads
+    // the index for the library.
+    if case == "tree_changes" {
+        assert!(
+            taken.iter().all(|(_, route)| *route != Route::Library),
+            "{taken:?}"
+        );
+    } else if choice == Choice::Library {
         assert!(
             taken.iter().all(|(_, route)| *route == Route::Library),
             "{taken:?}"
@@ -1233,8 +1260,8 @@ fn bench_writes(bench: &Bench) {
 }
 
 /// Requirement to measure, not a test of behaviour: prints per-call times
-/// of the helpers that write in both object formats, and of the hottest
-/// queries with the objects loose and then packed.
+/// of the helpers that write, compare and walk in both object formats, and
+/// of the hottest queries with the objects loose and then packed.
 #[test]
 #[ignore = "a measurement; run in a release build with --nocapture"]
 fn bench_backends() {
@@ -1246,12 +1273,14 @@ fn bench_backends() {
             bench_reads(&bench);
         }
     }
+    bench_tree_comparisons();
+    bench_object_listings();
+    bench_ranges();
+    bench_histories();
 }
 
-/// Per-call times of the two tree comparisons over 2400 files, with one
-/// file changed and with 60, the objects loose and then packed.
-#[test]
-#[ignore = "a measurement; run in a release build with --nocapture"]
+/// Per-call times of the two tree comparisons over 2400 files in 80 trees,
+/// with one file changed and with 60, the objects loose and then packed.
 fn bench_tree_comparisons() {
     use std::fmt::Write as _;
 
@@ -1261,7 +1290,7 @@ fn bench_tree_comparisons() {
         let directory = tempfile::tempdir().unwrap();
         let repo = init(directory.path(), format);
         git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
-        let path = |file: usize| format!("d{:02}/f{file:04}.dvc", file % 40);
+        let path = |file: usize| format!("d{:02}/f{file:04}.dvc", file % 79);
         let mut script = String::new();
         for (commit, changed) in [
             (0..2400).collect(),
@@ -1313,38 +1342,37 @@ fn bench_tree_comparisons() {
                     [300, 300],
                     |_| repo.tree_changes(old, new, pointers),
                 );
+                race(
+                    &format!("tree_changes of one name, {label}"),
+                    [300, 300],
+                    |_| repo.tree_changes(old, new, Changed::Named(".workspace-mgr-archive.json")),
+                );
             }
         }
     }
 }
 
-/// Per-call times of the listing a plan and a publish ask for: a projected
-/// tree against the target and the base, over a base of 2400 files in 80
-/// trees and of 20 000 files in about 2000 trees, loose and then packed.
-#[test]
-#[ignore = "a measurement; run in a release build with --nocapture"]
+/// Per-call times of the two listings a plan and a publish ask for: what
+/// the target holds beyond the base, and a projected tree against the
+/// target and the base, over a base of 2400 files in 80 trees and of
+/// 20 000 files in about 2000 trees, loose and then packed.
 fn bench_object_listings() {
     use std::fmt::Write as _;
 
     use super::Start;
 
     type Place = fn(usize) -> String;
-    let sizes: [(&str, usize, Place, u32); 2] = [
-        (
-            "2400 files",
-            2400,
-            |file| format!("d{:02}/f{file:04}", file % 79),
-            100,
-        ),
-        (
-            "20000 files",
-            20_000,
-            |file| format!("a{:02}/b{:02}/f{file:05}", file % 40, file / 40 % 50),
-            30,
-        ),
+    let sizes: [(&str, usize, Place); 2] = [
+        ("2400 files", 2400, |file| {
+            format!("d{:02}/f{file:04}", file % 79)
+        }),
+        ("20000 files", 20_000, |file| {
+            format!("a{:02}/b{:02}/f{file:05}", file % 40, file / 40 % 50)
+        }),
     ];
+    let calls = 100;
     for format in FORMATS {
-        for (label, files, place, calls) in sizes {
+        for (label, files, place) in sizes {
             let directory = tempfile::tempdir().unwrap();
             let repo = init(directory.path(), format);
             git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
@@ -1389,6 +1417,9 @@ fn bench_object_listings() {
                     git(&repo, ["gc", "-q", "--prune=now"]);
                 }
                 println!("-- {format}, {label} in {trees} trees, objects {state}");
+                race("new_objects, target beyond base", [calls, calls], |_| {
+                    repo.new_objects(&[Start::Commit(&target)], &known[1..])
+                });
                 race("new_objects, tree beside target", [calls, calls], |_| {
                     repo.new_objects(&[Start::Tree(&projected)], &known)
                 });
@@ -1403,8 +1434,6 @@ fn bench_object_listings() {
 /// Per-call times of the listing of what a branch has published: the
 /// range of 5 and of 50 commits, two files changed in each, on a base of
 /// 2400 files, the objects loose and then packed.
-#[test]
-#[ignore = "a measurement; run in a release build with --nocapture"]
 fn bench_ranges() {
     use std::fmt::Write as _;
 
@@ -1462,8 +1491,6 @@ fn bench_ranges() {
 /// Per-call times of what the commits of a branch changed among the
 /// pointers: ranges of 5 and of 50 commits, two pointers changed in each,
 /// on a base of 2400 pointers, the objects loose and then packed.
-#[test]
-#[ignore = "a measurement; run in a release build with --nocapture"]
 fn bench_histories() {
     use std::fmt::Write as _;
 
