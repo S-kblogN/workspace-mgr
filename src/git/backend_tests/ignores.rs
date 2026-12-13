@@ -17,10 +17,10 @@ const FOLDED_ESCAPE: &str = "an escape while case is folded";
 const FOLDED_CLASS: &str = "a class while case is folded";
 
 /// A file name that stands for `.git/info/exclude`.
-const INFO: &str = "INFO";
+pub(super) const INFO: &str = "INFO";
 /// A file name, and a source, that stands for the file `core.excludesFile`
 /// names.
-const GLOBAL: &str = "GLOBAL";
+pub(super) const GLOBAL: &str = "GLOBAL";
 
 /// Source, line and pattern.
 type Rule<'a> = Option<(&'a str, usize, &'a [u8])>;
@@ -39,14 +39,14 @@ struct Case {
 
 /// One template repository. Every case gets a copy in a directory of its
 /// own and an exclude file of its own beside it.
-struct Ground {
+pub(super) struct Ground {
     directory: tempfile::TempDir,
     template: GitRepo,
     copies: std::cell::Cell<usize>,
 }
 
 impl Ground {
-    fn new(format: &str) -> Self {
+    pub(super) fn new(format: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let base = directory.path().canonicalize().unwrap();
         let template = init(&base.join("template"), format);
@@ -58,7 +58,7 @@ impl Ground {
     }
 
     /// A repository with `files`, and the exclude file of its user.
-    fn repo(&self, fold: bool, files: &[(&str, &[u8])]) -> (GitRepo, PathBuf) {
+    pub(super) fn repo(&self, fold: bool, files: &[(&str, &[u8])]) -> (GitRepo, PathBuf) {
         let number = self.copies.get();
         self.copies.set(number + 1);
         let base = self.directory.path().canonicalize().unwrap();

@@ -3488,11 +3488,16 @@ impl IgnoreFile {
     /// The patterns of `file`, which `git` prints as `source`. A file of a
     /// directory has the name `<directory>/.gitignore` below the root and
     /// its patterns count from that directory.
-    fn load(file: &Path, source: &[u8], shared: bool, fold: bool) -> Answer<Option<Rc<Self>>> {
+    fn load(
+        file: &Path,
+        source: &[u8],
+        shared: bool,
+        (fold, scanned): (bool, bool),
+    ) -> Answer<Option<Rc<Self>>> {
         let Some(bytes) = Self::read(file, shared)? else {
             return Ok(None);
         };
-        if let Some(reason) = ignore_file_doubt(&bytes, fold) {
+        if scanned && let Some(reason) = ignore_file_doubt(&bytes, fold) {
             return doubt(reason);
         }
         let parse = gix_ignore::search::Ignore {
@@ -3630,6 +3635,16 @@ impl Repo {
         settings: &IgnoreSettings,
         paths: &[&[u8]],
     ) -> Answer<Vec<Option<IgnoreRule>>> {
+        self.walk_ignore_rules(settings, paths, true)
+    }
+
+    /// [`Self::ignore_rules`]; only a test walks without the scanner.
+    fn walk_ignore_rules(
+        &self,
+        settings: &IgnoreSettings,
+        paths: &[&[u8]],
+        scanned: bool,
+    ) -> Answer<Vec<Option<IgnoreRule>>> {
         let root = self.root.as_path();
         let mut directories = HashMap::new();
         for path in paths {
@@ -3641,10 +3656,11 @@ impl Repo {
             false => gix::glob::pattern::Case::Sensitive,
         };
         const EXCLUDE: &[u8] = b".git/info/exclude";
+        let read = (fold, scanned);
         let exclude =
-            IgnoreFile::load(&self.common_dir().join("info/exclude"), EXCLUDE, true, fold)?;
+            IgnoreFile::load(&self.common_dir().join("info/exclude"), EXCLUDE, true, read)?;
         let global = match &settings.global {
-            Some(global) => IgnoreFile::load(&root.join(global), global.as_bytes(), true, fold)?,
+            Some(global) => IgnoreFile::load(&root.join(global), global.as_bytes(), true, read)?,
             None => None,
         };
         // `git` prints this name for the file of a repository whose `.git`
@@ -3685,7 +3701,7 @@ impl Repo {
                         }
                         source.extend_from_slice(b".gitignore");
                         let file = root.join(byte_path(&source)?);
-                        let file = IgnoreFile::load(&file, &source, false, fold)?;
+                        let file = IgnoreFile::load(&file, &source, false, read)?;
                         loaded.insert(directory.to_vec(), file.clone());
                         file
                     }
@@ -3707,6 +3723,20 @@ impl Repo {
             rules.push(decided);
         }
         Ok(rules)
+    }
+}
+
+#[cfg(test)]
+impl Repo {
+    /// [`Self::ignore_rules`] with the scanner of the ignore files switched
+    /// off and nothing else changed: what the tests hold against `git` to
+    /// show which doubts of the scanner are needed.
+    pub(super) fn ignore_rules_unscanned(
+        &self,
+        settings: &IgnoreSettings,
+        paths: &[&[u8]],
+    ) -> Answer<Vec<Option<IgnoreRule>>> {
+        self.walk_ignore_rules(settings, paths, false)
     }
 }
 

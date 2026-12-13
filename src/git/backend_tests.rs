@@ -23,6 +23,8 @@ mod histories;
 #[cfg(unix)]
 mod ignore_sources;
 mod ignores;
+#[cfg(unix)]
+mod ignores_generated;
 mod listings;
 mod objects;
 mod objects_written;
@@ -82,13 +84,8 @@ pub(super) fn agree<T: PartialEq + Debug>(
     expect: Expect,
     query: impl Fn(&GitRepo) -> Result<T>,
 ) -> std::result::Result<T, String> {
-    let text = |result: Result<T>| result.map_err(|error| untraced(&error.to_string()));
     let at = repo.root.display();
-    let git = text(with_backend(Choice::Subprocess, || query(repo)));
-    let (library, taken) = routes(|| with_backend(Choice::Library, || query(repo)));
-    let library = text(library);
-    assert_eq!(library, git, "the backends disagree at {at}");
-    let taken: Vec<Route> = taken.into_iter().map(|(_, route)| route).collect();
+    let (library, taken) = agree_however(repo, query);
     let expected = match expect {
         Expect::Library => Some(Route::Library),
         Expect::Git(doubt) => Some(Route::Subprocess(doubt)),
@@ -102,6 +99,21 @@ pub(super) fn agree<T: PartialEq + Debug>(
         None => assert!(taken.is_empty(), "expected no query at {at}: {taken:?}"),
     }
     library
+}
+
+/// [`agree`] for a query whose route the caller cannot know beforehand:
+/// the common result and the routes the library side took.
+pub(super) fn agree_however<T: PartialEq + Debug>(
+    repo: &GitRepo,
+    query: impl Fn(&GitRepo) -> Result<T>,
+) -> (std::result::Result<T, String>, Vec<Route>) {
+    let text = |result: Result<T>| result.map_err(|error| untraced(&error.to_string()));
+    let at = repo.root.display();
+    let git = text(with_backend(Choice::Subprocess, || query(repo)));
+    let (library, taken) = routes(|| with_backend(Choice::Library, || query(repo)));
+    let library = text(library);
+    assert_eq!(library, git, "the backends disagree at {at}");
+    (library, taken.into_iter().map(|(_, route)| route).collect())
 }
 
 /// Whether the `git` of this machine is of the version given or a later
