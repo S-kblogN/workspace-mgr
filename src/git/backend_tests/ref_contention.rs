@@ -1275,6 +1275,12 @@ fn readers_beside_writers_see_a_value_that_was_written() {
 
 #[cfg(unix)]
 const HOOK: &str = "a reference-transaction hook";
+
+/// `git` says "ref updates aborted by hook" up to 2.53 and "update aborted
+/// by the reference-transaction hook" from 2.54.
+fn aborted_by_the_hook(refusal: &str) -> bool {
+    refusal.contains("aborted by") && refusal.contains("hook")
+}
 #[cfg(unix)]
 const HOOKS: &str = "a hooks path git resolves in its own way";
 
@@ -1344,7 +1350,7 @@ fn a_reference_transaction_hook_is_run_by_git() {
                         }
                         "fails" => {
                             let refusal = refused(&twin, HOOK, update);
-                            assert!(refusal.contains("reference-transaction hook"), "{refusal}");
+                            assert!(aborted_by_the_hook(&refusal), "{refusal}");
                             let [by_git, by_library] =
                                 records.map(|record| fs::read_to_string(record).unwrap());
                             assert_eq!(by_library, by_git, "{label}");
@@ -1420,7 +1426,7 @@ fn a_hook_the_configuration_of_the_user_names_is_run_by_git() {
         assert_hooked(records, &line);
     } else {
         let refusal = refused(&twin, HOOK, update);
-        assert!(refusal.contains("reference-transaction hook"), "{refusal}");
+        assert!(aborted_by_the_hook(&refusal), "{refusal}");
         let [by_git, by_library] = records.map(|record| fs::read_to_string(record).unwrap());
         assert_eq!(by_library, by_git);
         assert!(by_library.contains(&line), "{by_library}");

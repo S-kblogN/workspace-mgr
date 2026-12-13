@@ -609,7 +609,9 @@ fn a_grafted_range_is_left_to_git() {
 }
 
 /// The library reads no commit-graph file, so a damaged one cannot change
-/// what it answers. What `git` makes of the file is printed.
+/// what it answers: always what the commits say. `git` follows the file,
+/// and then answers the same, something else, or fails; that difference is
+/// a recorded one, and how often each happens is printed.
 #[test]
 fn a_damaged_commit_graph_file_does_not_reach_a_range() {
     if !alone!() {
@@ -664,6 +666,9 @@ fn a_damaged_commit_graph_file_does_not_reach_a_range() {
             "{format}: with a damaged commit-graph file git answers as from the commits \
              {equal} times, otherwise {other} times, and fails {failed} times"
         );
+        // Most bytes of the file are not read for these ranges.
+        assert!(equal > 0, "{format}");
+        assert!(equal + other + failed >= 24 * pairs.len(), "{format}");
     }
 }
 

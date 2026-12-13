@@ -1142,6 +1142,73 @@ fn histories_see_what_git_wrote_since() {
     }
 }
 
+/// The library reads no commit-graph file, so a damaged one cannot change
+/// the history it shows: always what the commits say. `git` follows the
+/// file, and then answers the same, something else, or fails; that
+/// difference is a recorded one, and how often each happens is printed.
+#[test]
+fn a_damaged_commit_graph_file_does_not_reach_a_history() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let repo = lab.copy("graph-history");
+        let pairs = [("merge", "first"), ("merge", "side"), ("third", "side")];
+        // Everything would show a submodule that came, which is `git`'s.
+        let keeps = [TEXTS, POINTERS];
+        let ask = |choice: Choice| {
+            routes(|| {
+                with_backend(choice, || {
+                    let mut found = Vec::new();
+                    for (tip, base) in pairs {
+                        let (tip, base) = (lab.id(tip), lab.id(base));
+                        for keep in keeps {
+                            found.push(repo.history_commits(tip, base, keep).ok());
+                        }
+                    }
+                    found
+                })
+            })
+        };
+        let (stored, _) = ask(Choice::Subprocess);
+        assert!(stored.iter().all(Option::is_some), "{format}");
+        assert!(stored.iter().flatten().any(|groups| !groups.is_empty()));
+        git(&repo, ["commit-graph", "write", "--reachable"]);
+        assert_eq!(ask(Choice::Subprocess).0, stored, "{format}");
+        assert_eq!(ask(Choice::Library).0, stored, "{format}");
+        let file = repo.root.join(".git/objects/info/commit-graph");
+        let whole = fs::read(&file).unwrap();
+        let (mut equal, mut other, mut failed) = (0, 0, 0);
+        for at in (8..whole.len()).step_by(whole.len() / 24) {
+            let mut damaged = whole.clone();
+            damaged[at] ^= 0x55;
+            fs::remove_file(&file).unwrap();
+            fs::write(&file, damaged).unwrap();
+            let (found, taken) = ask(Choice::Library);
+            assert_eq!(found, stored, "{format} byte {at}");
+            assert_eq!(taken.len(), stored.len(), "{format} byte {at}");
+            assert!(
+                taken.iter().all(|(_, route)| *route == Route::Library),
+                "{format} byte {at}: {taken:?}"
+            );
+            for (by_git, stored) in ask(Choice::Subprocess).0.iter().zip(&stored) {
+                match by_git {
+                    Some(_) if by_git == stored => equal += 1,
+                    Some(_) => other += 1,
+                    None => failed += 1,
+                }
+            }
+        }
+        println!(
+            "{format}: with a damaged commit-graph file git shows the history of the commits \
+             {equal} times, another {other} times, and fails {failed} times"
+        );
+        assert!(equal > 0, "{format}");
+        assert!(equal + other + failed >= 24 * stored.len(), "{format}");
+    }
+}
+
 /// One handle shared by threads that ask for histories while `git` adds
 /// commits and rewrites the packs: every answer is the one `git` gives
 /// for the same ids.
