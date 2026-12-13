@@ -210,6 +210,7 @@ const MOVED: &[Helper] = &[
     Helper::RefUpdate,
     Helper::TreeChanges,
     Helper::ChangedPaths,
+    Helper::HistoryChanges,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3178,11 +3179,12 @@ mod tests {
         assert!(parse_raw_changes(&format!(":100644 100644 {one} {two} M")).is_err());
     }
 
+    /// Where the trees are loose files the library lists the objects of
+    /// a large tree slower than `git rev-list` does, and nothing bounds
+    /// that case.
     #[test]
-    fn helpers_wait_until_their_library_bodies_are_proven() {
-        for helper in [Helper::NewObjects, Helper::HistoryChanges] {
-            assert!(!MOVED.contains(&helper), "{helper:?}");
-        }
+    fn the_listing_of_new_objects_stays_with_git_by_default() {
+        assert!(!MOVED.contains(&Helper::NewObjects));
     }
 
     #[test]

@@ -908,8 +908,9 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
         assert!(error.contains("must be `git` or `auto`"), "{error}");
         assert!(error.contains(&format!("{value:?}")), "{error}");
     }
-    // Every query that has a library body, and not the probe of the tests.
-    assert_eq!(super::MOVED.len(), 22);
+    // Every query that has a library body but the listing of new objects,
+    // and not the probe of the tests.
+    assert_eq!(super::MOVED.len(), 23);
     assert!(super::MOVED.contains(&Helper::IsAncestor));
     assert!(super::MOVED.contains(&Helper::ConfigRead));
     assert!(super::MOVED.contains(&Helper::ObjectId));
@@ -918,6 +919,7 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
     assert!(super::MOVED.contains(&Helper::RefUpdate));
     assert!(super::MOVED.contains(&Helper::TreeChanges));
     assert!(super::MOVED.contains(&Helper::ChangedPaths));
+    assert!(super::MOVED.contains(&Helper::HistoryChanges));
     assert!(!super::MOVED.contains(&Helper::Probe));
 }
 
