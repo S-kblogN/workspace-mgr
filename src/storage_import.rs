@@ -808,12 +808,7 @@ pub(crate) fn protect_private_state(repo: &GitRepo) -> Result<()> {
         raw.push(b'\n');
         crate::storage_migration::atomic_write(&path, &raw, false)?;
     }
-    let ignored = repo.run_unchecked([
-        "check-ignore",
-        "--no-index",
-        ".workspace-mgr/local/storage-import.json",
-    ])?;
-    if !ignored.success() {
+    if !repo.ignores_unindexed(".workspace-mgr/local/storage-import.json")? {
         return Err(Error::message(
             "repository ignore rules expose private storage state; resolve conflicting .gitignore negations before manage",
         ));

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, IoContext, Result};
 use crate::process::{
     ByteOutput, CommandOutput, run_bytes, run_unchecked, run_with, run_within, stream,
 };
@@ -135,6 +135,24 @@ impl Start<'_> {
 pub(crate) struct ListedObject {
     pub oid: String,
     pub name: Option<String>,
+}
+
+/// The rule that decides a path, as `git check-ignore -v` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecidingRule {
+    /// The file the rule is in, as Git prints it.
+    pub source: Vec<u8>,
+    /// Counted from 1.
+    pub line: usize,
+    /// With its `!` and its trailing `/`.
+    pub pattern: Vec<u8>,
+}
+
+impl DecidingRule {
+    /// A negated rule decides that the path is not ignored.
+    pub(crate) fn negated(&self) -> bool {
+        self.pattern.starts_with(b"!")
+    }
 }
 
 /// Whether Git's refusal to find a top level says there is no repository
@@ -2603,6 +2621,145 @@ impl GitRepo {
         Ok(self.run(["show", "-s", "--format=%B", oid])?.stdout)
     }
 
+    /// For each path, in order, the rule that decides it in this checkout,
+    /// the index left aside. A path no rule matches gives `None`; a negated
+    /// rule that re-includes a path is a rule like any other.
+    pub(crate) fn ignore_rules(
+        &self,
+        paths: &[&[u8]],
+        failure: &str,
+    ) -> Result<Vec<Option<DecidingRule>>> {
+        self.ignore_rules_git(paths, failure)
+    }
+
+    fn ignore_rules_git(
+        &self,
+        paths: &[&[u8]],
+        failure: &str,
+    ) -> Result<Vec<Option<DecidingRule>>> {
+        let Some(query) = ignore_query(paths, failure)? else {
+            return Ok(Vec::new());
+        };
+        let args = vec!["-C".to_owned(), self.root.to_string_lossy().into_owned()];
+        deciding_rules(args, &self.root, paths, &query, failure)
+    }
+
+    /// [`Self::ignore_rules`] for a directory that stands in for the work
+    /// tree, with this repository's `info/exclude` and configuration. Stays
+    /// on `git`: the stand-in has no `.git`, Git prints `info/exclude` under
+    /// an absolute name of its own there, and a relative `core.excludesFile`
+    /// is read below the stand-in.
+    pub(crate) fn shadow_ignore_rules(
+        &self,
+        work_tree: &Path,
+        paths: &[&[u8]],
+        failure: &str,
+    ) -> Result<Vec<Option<DecidingRule>>> {
+        let Some(query) = ignore_query(paths, failure)? else {
+            return Ok(Vec::new());
+        };
+        let git_dir = self.git_dir()?;
+        let git_dir = git_dir.canonicalize().at(&git_dir)?;
+        let work_tree_text = work_tree.to_string_lossy().into_owned();
+        let args = vec![
+            "-C".to_owned(),
+            work_tree_text.clone(),
+            "--git-dir".to_owned(),
+            git_dir.to_string_lossy().into_owned(),
+            "--work-tree".to_owned(),
+            work_tree_text,
+        ];
+        deciding_rules(args, work_tree, paths, &query, failure)
+    }
+
+    /// The paths among `paths` that the ignore rules hide in a directory
+    /// standing in for the work tree, where `core.excludesFile` names the
+    /// file it names in this checkout. Stays on `git` for the reasons of
+    /// [`Self::shadow_ignore_rules`]. An answer that hides something always
+    /// names at least one path.
+    pub(crate) fn shadow_ignored(&self, work_tree: &Path, paths: &[String]) -> Result<Vec<String>> {
+        let mut input = paths.join("\0");
+        input.push('\0');
+        let git_dir = self.git_dir()?;
+        let git_dir = git_dir.canonicalize().at(&git_dir)?;
+        let mut args = vec![
+            "--git-dir".to_owned(),
+            git_dir.to_string_lossy().into_owned(),
+            "--work-tree".to_owned(),
+            work_tree.to_string_lossy().into_owned(),
+        ];
+        let excludes = self.config_read(ConfigForm::Path, "core.excludesFile")?;
+        if excludes.success() && !excludes.stdout.trim().is_empty() {
+            let configured = Path::new(excludes.stdout.trim());
+            let absolute = if configured.is_absolute() {
+                configured.to_path_buf()
+            } else {
+                self.root.join(configured)
+            };
+            args.extend([
+                "-c".to_owned(),
+                format!("core.excludesFile={}", absolute.display()),
+            ]);
+        }
+        args.extend(["check-ignore", "--no-index", "-z", "--stdin"].map(str::to_owned));
+        let output = run_with(
+            "git",
+            args,
+            work_tree,
+            &BTreeMap::new(),
+            Some(&input),
+            false,
+        )?;
+        match output.code {
+            0 => {
+                let printed = output.stdout.trim_end_matches('\0');
+                if printed.is_empty() {
+                    return Err(Error::message(
+                        "Git reported ignored paths without naming one",
+                    ));
+                }
+                Ok(printed.split('\0').map(str::to_owned).collect())
+            }
+            1 => Ok(Vec::new()),
+            _ => Err(Error::message(format!(
+                "cannot validate Git ignore rules: {}",
+                output.stderr.trim()
+            ))),
+        }
+    }
+
+    /// Whether the ignore rules hide `path`, tracked or not. Stays on `git`:
+    /// one process per import, and it guards private state. A Git failure
+    /// reads as "not hidden", which is the answer that refuses.
+    pub(crate) fn ignores_unindexed(&self, path: &str) -> Result<bool> {
+        Ok(self
+            .run_unchecked(["check-ignore", "--no-index", path])?
+            .success())
+    }
+
+    /// Whether `path` is untracked and hidden by the ignore rules. Stays on
+    /// `git`: the answer depends on the index. A Git failure reads as "not
+    /// hidden", which is the answer the diagnosis reports as an error.
+    pub(crate) fn ignores_untracked(&self, path: &str) -> Result<bool> {
+        Ok(self
+            .run_unchecked(["check-ignore", "--quiet", "--", path])?
+            .code
+            == 0)
+    }
+
+    /// The `filter` attribute of `path`: a filter name, `set`, `unset` or
+    /// `unspecified`. Stays on `git`: attributes come from the work tree,
+    /// the index and the installation's own attributes file.
+    pub(crate) fn filter_attribute(&self, path: &str) -> Result<String> {
+        let attributes = self.run(["check-attr", "-z", "filter", "--", path])?;
+        Ok(attributes
+            .stdout
+            .split('\0')
+            .nth(2)
+            .unwrap_or("unspecified")
+            .to_owned())
+    }
+
     pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<String> {
         self.fetch_branch_within(None, remote, branch)
     }
@@ -2811,6 +2968,87 @@ fn invalid_remote_name(remote: &str) -> Error {
     Error::message(format!(
         "invalid Git remote name {remote:?}; configure a named remote"
     ))
+}
+
+/// The standard input that asks `git check-ignore --stdin -z` about `paths`,
+/// or `None` when there is nothing to ask.
+fn ignore_query(paths: &[&[u8]], failure: &str) -> Result<Option<Vec<u8>>> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let mut query = Vec::new();
+    for path in paths {
+        if path.contains(&0) {
+            return Err(Error::message(format!(
+                "{failure}: a path holds a NUL byte"
+            )));
+        }
+        query.extend_from_slice(path);
+        query.push(0);
+    }
+    Ok(Some(query))
+}
+
+/// Asks `git check-ignore` for the deciding rule of every path. `args` are
+/// the options before the subcommand. `--no-index` keeps the index out of
+/// the answer, and `--non-matching` makes Git print one record per path, so a
+/// short answer is seen.
+fn deciding_rules(
+    mut args: Vec<String>,
+    cwd: &Path,
+    paths: &[&[u8]],
+    query: &[u8],
+    failure: &str,
+) -> Result<Vec<Option<DecidingRule>>> {
+    args.extend(
+        [
+            "check-ignore",
+            "-v",
+            "-z",
+            "--non-matching",
+            "--no-index",
+            "--stdin",
+        ]
+        .map(str::to_owned),
+    );
+    let output = run_bytes("git", args, cwd, &BTreeMap::new(), Some(query), false)?;
+    // 0: some rule matched; 1: none did.
+    if !matches!(output.code, 0 | 1) {
+        return Err(Error::message(format!(
+            "{failure}: {}",
+            output.stderr.trim()
+        )));
+    }
+    parse_deciding_rules(&output.stdout, paths)
+}
+
+fn parse_deciding_rules(stdout: &[u8], paths: &[&[u8]]) -> Result<Vec<Option<DecidingRule>>> {
+    let incomplete = || Error::message("Git returned an incomplete ignore inventory");
+    let fields = stdout.split(|byte| *byte == 0).collect::<Vec<_>>();
+    let (records, tail) = fields.as_chunks::<4>();
+    if records.len() != paths.len() || tail.len() != 1 || !tail[0].is_empty() {
+        return Err(incomplete());
+    }
+    let mut rules = Vec::with_capacity(paths.len());
+    for ([source, line, pattern, path], asked) in records.iter().zip(paths) {
+        if path != asked {
+            return Err(Error::message("Git returned a mismatched ignore path"));
+        }
+        if source.is_empty() {
+            rules.push(None);
+            continue;
+        }
+        let line = std::str::from_utf8(line)
+            .ok()
+            .and_then(|line| line.parse().ok())
+            .ok_or_else(incomplete)?;
+        rules.push(Some(DecidingRule {
+            source: source.to_vec(),
+            line,
+            pattern: pattern.to_vec(),
+        }));
+    }
+    Ok(rules)
 }
 
 /// Bounds the argument payload on all supported platforms. Input protocols are
@@ -5564,6 +5802,642 @@ mod tests {
         }
     }
 
+    /// The ignore and attribute helpers against the argv each call site
+    /// used before it had a helper.
+    mod ignores {
+        use super::*;
+
+        const FORMATS: [&str; 2] = ["sha1", "sha256"];
+
+        /// A repository whose answers cannot depend on the user's own
+        /// configuration: the case rule and the global files are set here.
+        struct Stage {
+            directory: tempfile::TempDir,
+            repo: GitRepo,
+        }
+
+        impl Stage {
+            fn new(format: &str) -> Self {
+                let directory = tempfile::tempdir().unwrap();
+                let root = directory.path().join("repo");
+                fs::create_dir(&root).unwrap();
+                let repo = GitRepo::at(root);
+                let object_format = format!("--object-format={format}");
+                repo.run(["init", "-q", "-b", "main", &object_format])
+                    .unwrap();
+                repo.run(["config", "user.name", "Ignore fixture"]).unwrap();
+                repo.run(["config", "user.email", "fixture@example.invalid"])
+                    .unwrap();
+                repo.run(["config", "core.ignoreCase", "false"]).unwrap();
+                let stage = Self { directory, repo };
+                stage.write_outside("global-ignore", b"*.global\n");
+                stage.write_outside("global-attributes", b"");
+                stage.configure("core.excludesFile", &stage.outside("global-ignore"));
+                stage.configure("core.attributesFile", &stage.outside("global-attributes"));
+                stage
+            }
+
+            fn outside(&self, name: &str) -> String {
+                self.directory
+                    .path()
+                    .join(name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            }
+
+            fn write_outside(&self, name: &str, bytes: &[u8]) {
+                fs::write(self.directory.path().join(name), bytes).unwrap();
+            }
+
+            fn configure(&self, key: &str, value: &str) {
+                self.repo.run(["config", key, value]).unwrap();
+            }
+
+            fn write(&self, path: &str, bytes: &[u8]) {
+                let file = self.repo.root.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, bytes).unwrap();
+            }
+
+            /// Three sources below the root, beside the global file.
+            fn with_rules(format: &str) -> Self {
+                let stage = Self::new(format);
+                stage.write(
+                    ".gitignore",
+                    b"*.log\n!keep.log\nbuild/\ncaf\xe9*\n# a comment\n\ntrail.txt  \n",
+                );
+                stage.write("sub/.gitignore", b"local.tmp\n!*.log\n");
+                stage.write(".git/info/exclude", b"excluded.txt\n");
+                stage
+            }
+
+            fn rules(&self, paths: &[&[u8]]) -> Vec<Option<DecidingRule>> {
+                self.repo.ignore_rules(paths, "cannot ask").unwrap()
+            }
+        }
+
+        fn rule(source: &[u8], line: usize, pattern: &[u8]) -> Option<DecidingRule> {
+            Some(DecidingRule {
+                source: source.to_vec(),
+                line,
+                pattern: pattern.to_vec(),
+            })
+        }
+
+        fn query(paths: &[&[u8]]) -> Vec<u8> {
+            let mut query = Vec::new();
+            for path in paths {
+                query.extend_from_slice(path);
+                query.push(0);
+            }
+            query
+        }
+
+        /// The exit status and the records of a `check-ignore -v -z` that
+        /// prints matching paths only.
+        fn matching(output: &ByteOutput) -> (i32, Vec<(Vec<u8>, DecidingRule)>) {
+            let fields = output.stdout.split(|byte| *byte == 0).collect::<Vec<_>>();
+            let (records, tail) = fields.as_chunks::<4>();
+            assert_eq!(tail, [b""], "{output:?}");
+            let records = records
+                .iter()
+                .map(|[source, line, pattern, path]| {
+                    let line = std::str::from_utf8(line).unwrap().parse().unwrap();
+                    (path.to_vec(), rule(source, line, pattern).unwrap())
+                })
+                .collect();
+            (output.code, records)
+        }
+
+        /// What the helper's answer says in the same terms.
+        fn decided(
+            paths: &[&[u8]],
+            rules: Vec<Option<DecidingRule>>,
+        ) -> (i32, Vec<(Vec<u8>, DecidingRule)>) {
+            assert_eq!(paths.len(), rules.len());
+            let records = paths
+                .iter()
+                .zip(rules)
+                .filter_map(|(path, rule)| Some((path.to_vec(), rule?)))
+                .collect::<Vec<_>>();
+            (i32::from(records.is_empty()), records)
+        }
+
+        #[test]
+        fn ignore_rules_names_the_deciding_rule_of_each_path_in_order() {
+            for format in FORMATS {
+                let stage = Stage::with_rules(format);
+                let global = stage.outside("global-ignore");
+                let paths: [&[u8]; 14] = [
+                    b"a.log",
+                    b"keep.log",
+                    b"plain.txt",
+                    b"build/",
+                    b"build",
+                    b"build/inner.txt",
+                    b"caf\xe9-au-lait",
+                    b"sub/local.tmp",
+                    b"sub/a.log",
+                    b"excluded.txt",
+                    b"deep/x.global",
+                    b"trail.txt",
+                    b"A.LOG",
+                    b"\xff\xfe.txt",
+                ];
+                let rules = stage.rules(&paths);
+                assert_eq!(
+                    rules,
+                    [
+                        rule(b".gitignore", 1, b"*.log"),
+                        rule(b".gitignore", 2, b"!keep.log"),
+                        None,
+                        rule(b".gitignore", 3, b"build/"),
+                        None,
+                        rule(b".gitignore", 3, b"build/"),
+                        rule(b".gitignore", 4, b"caf\xe9*"),
+                        rule(b"sub/.gitignore", 1, b"local.tmp"),
+                        rule(b"sub/.gitignore", 2, b"!*.log"),
+                        rule(b".git/info/exclude", 1, b"excluded.txt"),
+                        rule(global.as_bytes(), 1, b"*.global"),
+                        rule(b".gitignore", 7, b"trail.txt"),
+                        None,
+                        None,
+                    ],
+                    "{format}"
+                );
+                let negated = rules
+                    .iter()
+                    .map(|rule| rule.as_ref().map(DecidingRule::negated))
+                    .collect::<Vec<_>>();
+                assert_eq!(negated[..3], [Some(false), Some(true), None]);
+                assert_eq!(negated[8], Some(true));
+
+                stage.configure("core.ignoreCase", "true");
+                assert_eq!(stage.rules(&[b"A.LOG"]), [rule(b".gitignore", 1, b"*.log")]);
+            }
+        }
+
+        #[test]
+        fn ignore_rules_keeps_the_order_of_many_paths_and_asks_nothing_for_none() {
+            for format in FORMATS {
+                let stage = Stage::with_rules(format);
+                let names = (0..300)
+                    .map(|index| {
+                        let extension = ["log", "txt", "global"][index % 3];
+                        // Not sorted, so an answer in another order shows.
+                        format!("d{}/f{index}.{extension}", 299 - index)
+                    })
+                    .collect::<Vec<_>>();
+                let paths = names.iter().map(String::as_bytes).collect::<Vec<_>>();
+                let rules = stage.rules(&paths);
+                assert_eq!(rules.len(), 300);
+                for (index, rule) in rules.iter().enumerate() {
+                    let pattern = rule.as_ref().map(|rule| rule.pattern.as_slice());
+                    let expected: Option<&[u8]> =
+                        [Some(&b"*.log"[..]), None, Some(b"*.global")][index % 3];
+                    assert_eq!(pattern, expected, "{format} {}", names[index]);
+                }
+            }
+            // No repository is needed when nothing is asked.
+            let nowhere = GitRepo::at("/nonexistent/workspace-mgr-ignore-rules");
+            assert_eq!(nowhere.ignore_rules(&[], "cannot ask").unwrap(), []);
+            let error = nowhere
+                .ignore_rules(&[b"a", b"b\0c"], "cannot ask")
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "cannot ask: a path holds a NUL byte");
+        }
+
+        /// The call sites used to ask without `--non-matching`, and one of
+        /// them with a private index in `GIT_INDEX_FILE`.
+        #[test]
+        fn ignore_rules_agrees_with_the_argv_its_callers_used_before() {
+            for format in FORMATS {
+                let stage = Stage::with_rules(format);
+                stage.write("a.log", b"tracked\n");
+                stage.write("garbage-index", b"not an index\n");
+                let private = stage.outside("private-index");
+                stage
+                    .repo
+                    .run_with_index(Path::new(&private), ["add", "-f", "a.log"], None, true)
+                    .unwrap();
+                let some: Vec<&[u8]> = vec![
+                    b"a.log",
+                    b"plain.txt",
+                    b"keep.log",
+                    b"build/",
+                    b"caf\xe9x",
+                    b"sub/local.tmp",
+                    b"excluded.txt",
+                    b"x.global",
+                ];
+                let none: Vec<&[u8]> = vec![b"plain.txt", b"sub/other.txt", b"build"];
+                let garbage = stage.repo.root.join("garbage-index");
+                let indexes = [
+                    None,
+                    Some(garbage.to_str().unwrap()),
+                    Some(private.as_str()),
+                ];
+                for paths in [&some, &none] {
+                    let helper = decided(paths, stage.rules(paths));
+                    assert_eq!(helper.0 == 1, std::ptr::eq(paths, &none));
+                    for index in indexes {
+                        let mut environment = BTreeMap::new();
+                        if let Some(index) = index {
+                            environment.insert("GIT_INDEX_FILE".to_owned(), index.to_owned());
+                        }
+                        let before = run_bytes(
+                            "git",
+                            [
+                                "-C",
+                                stage.repo.root.to_str().unwrap(),
+                                "check-ignore",
+                                "-v",
+                                "-z",
+                                "--no-index",
+                                "--stdin",
+                            ],
+                            &stage.repo.root,
+                            &environment,
+                            Some(&query(paths)),
+                            false,
+                        )
+                        .unwrap();
+                        assert_eq!(matching(&before), helper, "{format} {index:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn ignore_rules_reports_a_refusal_of_git_as_an_error() {
+            for format in FORMATS {
+                let stage = Stage::with_rules(format);
+                let failure = "cannot resolve the rules";
+                let refused = |paths: &[&[u8]]| {
+                    let error = stage
+                        .repo
+                        .ignore_rules(paths, failure)
+                        .expect_err("git refuses")
+                        .to_string();
+                    let reason = error
+                        .strip_prefix("cannot resolve the rules: ")
+                        .unwrap_or_else(|| panic!("{error}"));
+                    assert!(reason.starts_with("fatal: "), "{error}");
+                    error
+                };
+                let outside = refused(&[b"a.log", b"../x"]);
+                assert!(outside.contains("is outside repository"), "{outside}");
+                #[cfg(unix)]
+                {
+                    fs::create_dir(stage.repo.root.join("real")).unwrap();
+                    std::os::unix::fs::symlink("real", stage.repo.root.join("link")).unwrap();
+                    let beyond = refused(&[b"link/x", b"a.log"]);
+                    assert!(beyond.contains("beyond a symbolic link"), "{beyond}");
+                    // The link itself is a path like any other.
+                    assert_eq!(stage.rules(&[b"link"]), [None]);
+                }
+                let exclude = stage.repo.root.join(".git/info/exclude");
+                fs::remove_file(&exclude).unwrap();
+                fs::create_dir(&exclude).unwrap();
+                refused(&[b"plain.txt"]);
+                refused(&[b"a.log"]);
+            }
+        }
+
+        #[test]
+        fn a_short_or_reordered_ignore_inventory_is_an_error() {
+            let paths: [&[u8]; 2] = [b"a.log", b"b"];
+            let parsed = |stdout: &[u8]| {
+                parse_deciding_rules(stdout, &paths).map_err(|error| error.to_string())
+            };
+            assert_eq!(
+                parsed(b".gitignore\x001\0*.log\0a.log\0\0\0\0b\0"),
+                Ok(vec![rule(b".gitignore", 1, b"*.log"), None])
+            );
+            let incomplete = Err("Git returned an incomplete ignore inventory".to_owned());
+            for stdout in [
+                &b""[..],
+                b".gitignore\x001\0*.log\0a.log\0",
+                b".gitignore\x001\0*.log\0a.log\0\0\0\0b",
+                b".gitignore\x001\0*.log\0a.log\0\0\0\0b\0\0",
+                b".gitignore\x001\0*.log\0a.log\0\0\0\0b\0\0\0\0c\0",
+                b".gitignore\0one\0*.log\0a.log\0\0\0\0b\0",
+                b".gitignore\0\0*.log\0a.log\0\0\0\0b\0",
+                b".gitignore\0-1\0*.log\0a.log\0\0\0\0b\0",
+            ] {
+                assert_eq!(parsed(stdout), incomplete, "{stdout:?}");
+            }
+            let mismatched = Err("Git returned a mismatched ignore path".to_owned());
+            assert_eq!(
+                parsed(b"\0\0\0b\0.gitignore\x001\0*.log\0a.log\0"),
+                mismatched
+            );
+            assert_eq!(
+                parsed(b".gitignore\x001\0*.log\0a.log\0\0\0\0b/\0"),
+                mismatched
+            );
+        }
+
+        /// A directory standing in for the work tree, with rules of its own
+        /// beside files of the same relative names in the real checkout.
+        fn shadow(stage: &Stage) -> tempfile::TempDir {
+            let shadow = tempfile::tempdir().unwrap();
+            fs::write(shadow.path().join(".gitignore"), "*.tmp\n!keep.tmp\n").unwrap();
+            fs::write(shadow.path().join("relative-ignore"), "*.shadow\n").unwrap();
+            stage.write("relative-ignore", b"*.real\n");
+            stage.write(".gitignore", b"*.only-real\n");
+            stage.write(".git/info/exclude", b"excluded.txt\n");
+            shadow
+        }
+
+        const SHADOW_PATHS: [&str; 9] = [
+            "a.tmp",
+            "keep.tmp",
+            "plain.txt",
+            "x.shadow",
+            "x.real",
+            "x.global",
+            "x.only-real",
+            "excluded.txt",
+            "sub/deep.tmp",
+        ];
+
+        /// The three states of `core.excludesFile` the shadow forms meet.
+        fn excludes_settings(stage: &Stage) -> [Option<String>; 3] {
+            [
+                Some(stage.outside("global-ignore")),
+                Some("relative-ignore".to_owned()),
+                None,
+            ]
+        }
+
+        fn set_excludes(stage: &Stage, setting: Option<&str>) {
+            match setting {
+                Some(value) => stage.configure("core.excludesFile", value),
+                None => {
+                    stage
+                        .repo
+                        .run(["config", "--unset", "core.excludesFile"])
+                        .unwrap();
+                }
+            }
+        }
+
+        fn pattern_of(rule: &Option<DecidingRule>) -> Option<&[u8]> {
+            rule.as_ref().map(|rule| rule.pattern.as_slice())
+        }
+
+        #[test]
+        fn shadow_ignore_rules_asks_as_the_move_validation_did() {
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                let shadow = shadow(&stage);
+                let paths = SHADOW_PATHS.map(str::as_bytes);
+                let git_dir = stage.repo.git_dir().unwrap().canonicalize().unwrap();
+                for setting in excludes_settings(&stage) {
+                    set_excludes(&stage, setting.as_deref());
+                    let rules = stage
+                        .repo
+                        .shadow_ignore_rules(shadow.path(), &paths, "cannot ask")
+                        .unwrap();
+                    let work_tree = shadow.path().to_str().unwrap();
+                    let before = run_bytes(
+                        "git",
+                        [
+                            "-C",
+                            work_tree,
+                            "--git-dir",
+                            git_dir.to_str().unwrap(),
+                            "--work-tree",
+                            work_tree,
+                            "check-ignore",
+                            "-v",
+                            "-z",
+                            "--non-matching",
+                            "--no-index",
+                            "--stdin",
+                        ],
+                        shadow.path(),
+                        &BTreeMap::new(),
+                        Some(&query(&paths)),
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(before.code, 0, "{before:?}");
+                    assert_eq!(
+                        parse_deciding_rules(&before.stdout, &paths).unwrap(),
+                        rules,
+                        "{format} {setting:?}"
+                    );
+
+                    // The rules of the shadow and of the shared exclude file
+                    // decide, and the real checkout's own ignore file does not.
+                    assert_eq!(rules[0], rule(b".gitignore", 1, b"*.tmp"));
+                    assert_eq!(rules[1], rule(b".gitignore", 2, b"!keep.tmp"));
+                    assert_eq!(rules[2], None);
+                    assert_eq!(rules[6], None);
+                    assert_eq!(pattern_of(&rules[7]), Some(&b"excluded.txt"[..]));
+                    assert_eq!(rules[8], rule(b".gitignore", 1, b"*.tmp"));
+                    match setting.as_deref() {
+                        Some("relative-ignore") => {
+                            // Read below the shadow, where Git runs.
+                            assert_eq!(rules[3], rule(b"relative-ignore", 1, b"*.shadow"));
+                            assert_eq!(rules[4], None);
+                            assert_eq!(rules[5], None);
+                        }
+                        Some(global) => {
+                            assert_eq!(rules[3], None);
+                            assert_eq!(rules[4], None);
+                            assert_eq!(rules[5], rule(global.as_bytes(), 1, b"*.global"));
+                        }
+                        // The user's own default file may decide anything else.
+                        None => {}
+                    }
+                }
+                assert_eq!(
+                    stage
+                        .repo
+                        .shadow_ignore_rules(shadow.path(), &[], "cannot ask")
+                        .unwrap(),
+                    []
+                );
+                let error = stage
+                    .repo
+                    .shadow_ignore_rules(shadow.path(), &[b"../x"], "cannot ask")
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.starts_with("cannot ask: fatal: "), "{error}");
+            }
+        }
+
+        #[test]
+        fn shadow_ignored_asks_as_the_storage_validation_did() {
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                let shadow = shadow(&stage);
+                let paths = SHADOW_PATHS.map(str::to_owned);
+                let git_dir = stage.repo.git_dir().unwrap().canonicalize().unwrap();
+                for setting in excludes_settings(&stage) {
+                    set_excludes(&stage, setting.as_deref());
+                    for asked in [&paths[..], &paths[1..3]] {
+                        let ignored = stage.repo.shadow_ignored(shadow.path(), asked).unwrap();
+
+                        let mut args = vec![
+                            "--git-dir".to_owned(),
+                            git_dir.to_str().unwrap().to_owned(),
+                            "--work-tree".to_owned(),
+                            shadow.path().to_str().unwrap().to_owned(),
+                        ];
+                        let configured = stage
+                            .repo
+                            .run_unchecked(["config", "--path", "--get", "core.excludesFile"])
+                            .unwrap();
+                        if configured.success() && !configured.stdout.trim().is_empty() {
+                            let absolute = stage.repo.root.join(configured.stdout.trim());
+                            args.extend([
+                                "-c".to_owned(),
+                                format!("core.excludesFile={}", absolute.display()),
+                            ]);
+                        }
+                        args.extend(
+                            ["check-ignore", "--no-index", "-z", "--stdin"].map(str::to_owned),
+                        );
+                        let mut input = asked.join("\0");
+                        input.push('\0');
+                        let before = run_with(
+                            "git",
+                            args,
+                            shadow.path(),
+                            &BTreeMap::new(),
+                            Some(&input),
+                            false,
+                        )
+                        .unwrap();
+                        let whole = asked.len() == paths.len();
+                        assert_eq!(before.code, i32::from(!whole), "{before:?}");
+                        assert_eq!(ignored.is_empty(), before.code == 1);
+                        // The refusal shows the paths joined like this.
+                        assert_eq!(
+                            ignored.join(", "),
+                            before.stdout.trim_end_matches('\0').replace('\0', ", "),
+                            "{format} {setting:?}"
+                        );
+                        if !whole {
+                            continue;
+                        }
+                        let named = |path: &str| ignored.iter().any(|ignored| ignored == path);
+                        assert!(named("a.tmp") && named("excluded.txt") && named("sub/deep.tmp"));
+                        assert!(!named("keep.tmp") && !named("plain.txt"));
+                        assert!(!named("x.only-real"));
+                        match setting.as_deref() {
+                            Some("relative-ignore") => {
+                                // Read below the real checkout, unlike the
+                                // form above.
+                                assert!(named("x.real"));
+                                assert!(!named("x.shadow") && !named("x.global"));
+                            }
+                            Some(_) => {
+                                assert!(named("x.global"));
+                                assert!(!named("x.shadow") && !named("x.real"));
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                let error = stage
+                    .repo
+                    .shadow_ignored(shadow.path(), &["../x".to_owned()])
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.starts_with("cannot validate Git ignore rules: fatal: "),
+                    "{error}"
+                );
+            }
+        }
+
+        #[test]
+        fn ignores_unindexed_leaves_the_index_aside_and_reads_a_failure_as_no() {
+            for format in FORMATS {
+                let stage = Stage::with_rules(format);
+                stage.write("a.log", b"tracked\n");
+                stage.repo.run(["add", "-f", "a.log"]).unwrap();
+                assert!(stage.repo.ignores_unindexed("a.log").unwrap());
+                assert!(stage.repo.ignores_unindexed("other.log").unwrap());
+                assert!(stage.repo.ignores_unindexed("build/inner").unwrap());
+                assert!(!stage.repo.ignores_unindexed("keep.log").unwrap());
+                assert!(!stage.repo.ignores_unindexed("plain.txt").unwrap());
+
+                let exclude = stage.repo.root.join(".git/info/exclude");
+                fs::remove_file(&exclude).unwrap();
+                fs::create_dir(&exclude).unwrap();
+                let raw = stage
+                    .repo
+                    .run_unchecked(["check-ignore", "--no-index", "other.log"])
+                    .unwrap();
+                assert_eq!(raw.code, 128, "{raw:?}");
+                assert!(!stage.repo.ignores_unindexed("other.log").unwrap());
+            }
+        }
+
+        #[test]
+        fn ignores_untracked_follows_the_index_and_reads_a_failure_as_no() {
+            for format in FORMATS {
+                let stage = Stage::with_rules(format);
+                stage.write("a.log", b"tracked\n");
+                stage.repo.run(["add", "-f", "a.log"]).unwrap();
+                assert!(stage.repo.ignores_untracked("other.log").unwrap());
+                assert!(!stage.repo.ignores_untracked("plain.txt").unwrap());
+                assert!(!stage.repo.ignores_untracked("keep.log").unwrap());
+                // Tracked, so not reported although a rule matches.
+                assert!(!stage.repo.ignores_untracked("a.log").unwrap());
+
+                stage.write(".git/index", b"not an index\n");
+                let raw = stage
+                    .repo
+                    .run_unchecked(["check-ignore", "--quiet", "--", "other.log"])
+                    .unwrap();
+                assert_eq!(raw.code, 128, "{raw:?}");
+                assert!(!stage.repo.ignores_untracked("other.log").unwrap());
+            }
+        }
+
+        #[test]
+        fn filter_attribute_names_each_state_of_the_attribute() {
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                stage.write(
+                    ".gitattributes",
+                    b"*.wm-lfs filter=lfs\n*.wm-set filter\n*.wm-unset -filter\n*.wm-reset filter=lfs\n*.wm-reset !filter\n",
+                );
+                stage.write("sub/.gitattributes", b"*.wm-lfs filter=other\n");
+                for (path, expected) in [
+                    ("payload.wm-lfs", "lfs"),
+                    ("sub/payload.wm-lfs", "other"),
+                    ("payload.wm-set", "set"),
+                    ("payload.wm-unset", "unset"),
+                    ("payload.wm-reset", "unspecified"),
+                    ("payload.wm-plain", "unspecified"),
+                    ("a name\nwith a line.wm-lfs", "lfs"),
+                ] {
+                    assert_eq!(
+                        stage.repo.filter_attribute(path).unwrap(),
+                        expected,
+                        "{format} {path:?}"
+                    );
+                }
+                let error = stage
+                    .repo
+                    .filter_attribute("../outside.wm-lfs")
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("is outside repository"), "{error}");
+            }
+        }
+    }
+
     /// Worker threads share one `GitRepo` and clone it freely.
     #[test]
     fn a_repository_handle_can_be_shared_between_threads() {
@@ -5592,6 +6466,8 @@ mod tests {
             "\"diff-tree\"",
             "\"rev-list\"",
             "\"log\"",
+            "\"check-ignore\"",
+            "\"check-attr\"",
         ];
 
         /// File, query, and the text of the one call that may use it there.

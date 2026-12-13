@@ -258,11 +258,11 @@ pub fn inspect(path: &Path, selector: Option<&str>) -> Result<DoctorReport> {
                 let relative = crate::native_s3::CREDENTIALS_NAME;
                 let primary =
                     GitRepo::discover(local.parent().expect("credentials have a parent"))?;
-                let ignored = primary.run_unchecked(["check-ignore", "--quiet", "--", relative])?;
+                let ignored = primary.ignores_untracked(relative)?;
                 checks.push(DoctorCheck {
                     name: "managed-storage-local-secrets".to_owned(),
-                    status: if ignored.code == 0 { "ok" } else { "error" }.to_owned(),
-                    detail: if ignored.code == 0 {
+                    status: if ignored { "ok" } else { "error" }.to_owned(),
+                    detail: if ignored {
                         format!("{relative} is ignored")
                     } else {
                         format!("{relative} exists but is not ignored")

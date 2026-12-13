@@ -67,8 +67,6 @@ pub(crate) fn validate_move(repo: &GitRepo, source: &str, destination: &str) -> 
         path: std::env::temp_dir(),
         source,
     })?;
-    let git_dir = repo.git_dir()?;
-    let git_dir = git_dir.canonicalize().at(&git_dir)?;
     let mut future_roots = Vec::new();
     let mut copied_rules = BTreeSet::new();
     for root in &roots {
@@ -101,8 +99,7 @@ pub(crate) fn validate_move(repo: &GitRepo, source: &str, destination: &str) -> 
         }
         future_roots.push(crate::path::to_slash(&future_root));
     }
-    let shadow_repo = GitRepo::at(shadow.path().to_path_buf());
-    let rules = shared_ignore_rules(&shadow_repo, &future_roots, Some(&git_dir))?;
+    let rules = shared_ignore_rules(repo, &future_roots, Some(shadow.path()))?;
     for (root, future_root) in roots.iter().zip(&future_roots) {
         let (source, pattern) = &rules[future_root];
         validate_shared_ignore_rule(future_root, source, pattern).map_err(|error| {
@@ -216,41 +213,13 @@ fn opaque_ignored_directories(repo: &GitRepo, source: &str) -> Result<BTreeSet<V
     if candidates.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let mut request = Vec::new();
-    for path in &candidates {
-        request.extend_from_slice(path);
-        request.push(0);
-    }
-    let output = crate::process::run_bytes(
-        "git",
-        [
-            "-C",
-            &repo.root.to_string_lossy(),
-            "check-ignore",
-            "-v",
-            "-z",
-            "--no-index",
-            "--stdin",
-        ],
-        &repo.root,
-        &BTreeMap::new(),
-        Some(&request),
-        false,
-    )?;
-    if !matches!(output.code, 0 | 1) {
-        return Err(Error::message(format!(
-            "cannot inspect outer Git ignore boundaries: {}",
-            output.stderr.trim()
-        )));
-    }
-    let fields = output
-        .stdout
-        .split(|byte| *byte == b'\0')
-        .collect::<Vec<_>>();
+    let candidates = candidates.into_iter().collect::<Vec<_>>();
+    let queried = candidates.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let rules = repo.ignore_rules(&queried, "cannot inspect outer Git ignore boundaries")?;
     let mut opaque = BTreeSet::new();
-    for fields in fields.as_chunks::<4>().0 {
-        if candidates.contains(fields[3]) && !fields[0].is_empty() && !fields[2].starts_with(b"!") {
-            opaque.insert(fields[3].to_vec());
+    for (candidate, rule) in candidates.iter().zip(rules) {
+        if rule.is_some_and(|rule| !rule.negated()) {
+            opaque.insert(candidate.clone());
         }
     }
     Ok(opaque)
@@ -338,66 +307,32 @@ fn repository_marker(directory: &Path) -> Result<bool> {
     )
 }
 
+/// The source and pattern of the rule that decides each root, both empty
+/// when no rule does. With a `shadow`, the roots are asked about in that
+/// directory standing in for the work tree.
 fn shared_ignore_rules(
     repo: &GitRepo,
     roots: &[String],
-    git_dir: Option<&Path>,
+    shadow: Option<&Path>,
 ) -> Result<BTreeMap<String, (String, String)>> {
-    let mut input = Vec::new();
-    for root in roots {
-        input.extend_from_slice(root.as_bytes());
-        input.push(0);
-    }
-    let mut args = vec!["-C".to_owned(), repo.root.to_string_lossy().into_owned()];
-    if let Some(git_dir) = git_dir {
-        args.extend([
-            "--git-dir".to_owned(),
-            git_dir.to_string_lossy().into_owned(),
-            "--work-tree".to_owned(),
-            repo.root.to_string_lossy().into_owned(),
-        ]);
-    }
-    args.extend(
-        [
-            "check-ignore",
-            "-v",
-            "-z",
-            "--non-matching",
-            "--no-index",
-            "--stdin",
-        ]
-        .map(str::to_owned),
-    );
-    let result = crate::process::run_bytes(
-        "git",
-        args,
-        &repo.root,
-        &BTreeMap::new(),
-        Some(&input),
-        false,
-    )?;
-    if result.code != 0 && result.code != 1 {
-        return Err(Error::message(format!(
-            "cannot verify the Git ignore boundaries for nested repositories {roots:?}: {}",
-            result.stderr.trim()
-        )));
-    }
-    let raw = std::str::from_utf8(&result.stdout)
-        .map_err(|_| Error::message("nested Git ignore rules must be UTF-8"))?;
-    let fields = raw.split_terminator('\0').collect::<Vec<_>>();
-    if fields.len() != roots.len() * 4 {
-        return Err(Error::message(
-            "Git returned an incomplete nested ignore inventory",
-        ));
-    }
+    let queried = roots.iter().map(String::as_bytes).collect::<Vec<_>>();
+    let failure =
+        format!("cannot verify the Git ignore boundaries for nested repositories {roots:?}");
+    let decided = match shadow {
+        Some(shadow) => repo.shadow_ignore_rules(shadow, &queried, &failure)?,
+        None => repo.ignore_rules(&queried, &failure)?,
+    };
+    let text = |bytes: Vec<u8>| {
+        String::from_utf8(bytes)
+            .map_err(|_| Error::message("nested Git ignore rules must be UTF-8"))
+    };
     let mut rules = BTreeMap::new();
-    for (root, fields) in roots.iter().zip(fields.as_chunks::<4>().0) {
-        if fields[3] != root {
-            return Err(Error::message(
-                "Git returned a mismatched nested ignore path",
-            ));
-        }
-        rules.insert(root.clone(), (fields[0].to_owned(), fields[2].to_owned()));
+    for (root, rule) in roots.iter().zip(decided) {
+        let rule = match rule {
+            Some(rule) => (text(rule.source)?, text(rule.pattern)?),
+            None => (String::new(), String::new()),
+        };
+        rules.insert(root.clone(), rule);
     }
     Ok(rules)
 }
