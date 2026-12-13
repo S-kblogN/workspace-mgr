@@ -14,12 +14,17 @@ use super::{BACKEND_VARIABLE, Choice, ConfigForm, GitRepo, Helper, Route, routes
 use crate::error::Result;
 
 mod ancestry;
+mod diffs;
 mod environment;
 mod facts;
 mod fallbacks;
+mod generated;
+mod histories;
+mod listings;
 mod objects;
 mod objects_written;
 mod paths;
+mod ranges;
 mod ref_contention;
 mod ref_updates;
 mod refs;
@@ -903,14 +908,18 @@ fn the_backend_variable_is_read_as_one_of_its_values() {
         assert!(error.contains("must be `git` or `auto`"), "{error}");
         assert!(error.contains(&format!("{value:?}")), "{error}");
     }
-    // Every query that has a library body, and not the probe of the tests.
-    assert_eq!(super::MOVED.len(), 20);
+    // Every query that has a library body but the listing of new objects,
+    // and not the probe of the tests.
+    assert_eq!(super::MOVED.len(), 23);
     assert!(super::MOVED.contains(&Helper::IsAncestor));
     assert!(super::MOVED.contains(&Helper::ConfigRead));
     assert!(super::MOVED.contains(&Helper::ObjectId));
     assert!(super::MOVED.contains(&Helper::ObjectWrite));
     assert!(super::MOVED.contains(&Helper::RemoteUrls));
     assert!(super::MOVED.contains(&Helper::RefUpdate));
+    assert!(super::MOVED.contains(&Helper::TreeChanges));
+    assert!(super::MOVED.contains(&Helper::ChangedPaths));
+    assert!(super::MOVED.contains(&Helper::HistoryChanges));
     assert!(!super::MOVED.contains(&Helper::Probe));
 }
 
@@ -1056,7 +1065,7 @@ fn race_written<T>(label: &str, calls: u32, write: impl Fn(Choice, u32) -> Resul
 }
 
 const FIRST_CALL: &str = "WORKSPACE_MGR_BENCH_FIRST_CALL";
-const FIRST_CALLS: [&str; 7] = [
+const FIRST_CALLS: [&str; 11] = [
     "config_read",
     "remote_urls",
     "object_ids",
@@ -1064,11 +1073,16 @@ const FIRST_CALLS: [&str; 7] = [
     "write_blob",
     "update_ref",
     "update_ref of HEAD",
+    "changed_paths",
+    "tree_changes",
+    "new_objects",
+    "history_changes",
 ];
 
-/// One call of each helper of this stage as the first thing a process asks
-/// of the repository, where the library still has to open it and to ask
-/// `git` for its configuration: each in a process of its own, five times.
+/// One call of each helper that writes, compares or walks as the first
+/// thing a process asks of the repository, where the library still has to
+/// open it and to ask `git` for its configuration: each in a process of its
+/// own, five times.
 fn race_first_calls(bench: &Bench) {
     for case in FIRST_CALLS {
         let mut line = format!("first {case:<28}");
@@ -1077,8 +1091,10 @@ fn race_first_calls(bench: &Bench) {
                 .map(|round| {
                     // The branches go to and fro, as one child after another
                     // expects them.
+                    let reads = FIRST_CALLS[7..].contains(&case);
                     let (new, old) = match round % 2 {
                         0 => (&bench.first, &bench.head),
+                        _ if reads => (&bench.first, &bench.head),
                         _ => (&bench.head, &bench.first),
                     };
                     let root = text(&bench.repo.root);
@@ -1157,6 +1173,19 @@ fn bench_first_call() {
                 "update_ref of HEAD" => {
                     repo.update_ref("refs/heads/main", new, expected, Some("bench"))?;
                 }
+                "changed_paths" => {
+                    repo.changed_paths(new, old)?;
+                }
+                "tree_changes" => {
+                    repo.tree_changes(new, old, super::Changed::All)?;
+                }
+                "new_objects" => {
+                    let known = [super::Start::Commit(new), super::Start::TreeOf(new)];
+                    repo.new_objects(&[super::Start::Commit(old)], &known)?;
+                }
+                "history_changes" => {
+                    repo.history_changes(old, new, super::Changed::Ending(&[".txt"]))?;
+                }
                 _ => panic!("{case}"),
             }
             Ok(())
@@ -1164,7 +1193,14 @@ fn bench_first_call() {
     });
     let time = started.elapsed().as_secs_f64() * 1e6;
     result.unwrap();
-    if choice == Choice::Library {
+    // The first comparison of trees in a process is `git`'s, which reads
+    // the index for the library.
+    if case == "tree_changes" {
+        assert!(
+            taken.iter().all(|(_, route)| *route != Route::Library),
+            "{taken:?}"
+        );
+    } else if choice == Choice::Library {
         assert!(
             taken.iter().all(|(_, route)| *route == Route::Library),
             "{taken:?}"
@@ -1224,8 +1260,8 @@ fn bench_writes(bench: &Bench) {
 }
 
 /// Requirement to measure, not a test of behaviour: prints per-call times
-/// of the helpers that write in both object formats, and of the hottest
-/// queries with the objects loose and then packed.
+/// of the helpers that write, compare and walk in both object formats, and
+/// of the hottest queries with the objects loose and then packed.
 #[test]
 #[ignore = "a measurement; run in a release build with --nocapture"]
 fn bench_backends() {
@@ -1235,6 +1271,337 @@ fn bench_backends() {
         bench_writes(&bench);
         if format == "sha1" {
             bench_reads(&bench);
+        }
+    }
+    bench_tree_comparisons();
+    for wide in [60, 150, 600] {
+        bench_wide_comparisons(wide);
+    }
+    bench_object_listings();
+    bench_ranges();
+    bench_histories();
+}
+
+/// Per-call times of the two tree comparisons over 2400 files in 80 trees,
+/// with one file changed and with 60, the objects loose and then packed.
+fn bench_tree_comparisons() {
+    use std::fmt::Write as _;
+
+    use super::Changed;
+
+    for format in FORMATS {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(directory.path(), format);
+        git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+        let path = |file: usize| format!("d{:02}/f{file:04}.dvc", file % 79);
+        let mut script = String::new();
+        for (commit, changed) in [
+            (0..2400).collect(),
+            vec![7],
+            (0..60).map(|n| n * 41).collect(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let changed: Vec<usize> = changed;
+            write!(
+                script,
+                "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+                 data 1\nc\n",
+                1_700_000_000 + commit
+            )
+            .unwrap();
+            for file in changed {
+                let content = format!("content of {file} in commit {commit}\n");
+                let path = path(file);
+                write!(
+                    script,
+                    "M 100644 inline {path}\ndata {}\n{content}",
+                    content.len()
+                )
+                .unwrap();
+            }
+            script.push('\n');
+        }
+        git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+        let base = git(&repo, ["rev-parse", "refs/heads/main~2"]);
+        let one = git(&repo, ["rev-parse", "refs/heads/main~1"]);
+        let sixty = git(&repo, ["rev-parse", "refs/heads/main"]);
+        let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
+        for state in ["loose", "packed"] {
+            if state == "packed" {
+                git(&repo, ["gc", "-q", "--prune=now"]);
+            }
+            println!("-- {format}, objects {state}");
+            for (label, old, new) in [("1 change", &base, &one), ("60 changes", &one, &sixty)] {
+                race(&format!("changed_paths, {label}"), [300, 300], |_| {
+                    repo.changed_paths(old, new)
+                });
+                race(&format!("tree_changes, {label}"), [300, 300], |_| {
+                    repo.tree_changes(old, new, Changed::All)
+                });
+                race(
+                    &format!("tree_changes of pointers, {label}"),
+                    [300, 300],
+                    |_| repo.tree_changes(old, new, pointers),
+                );
+                race(
+                    &format!("tree_changes of one name, {label}"),
+                    [300, 300],
+                    |_| repo.tree_changes(old, new, Changed::Named(".workspace-mgr-archive.json")),
+                );
+            }
+        }
+    }
+}
+
+/// Per-call times of a comparison in which one file changed in each of
+/// `wide` directories, the objects loose and then packed. Past its bound
+/// of loose trees the library hands the comparison to `git`, so the loose
+/// times show what that costs.
+fn bench_wide_comparisons(wide: usize) {
+    use std::fmt::Write as _;
+
+    use super::Changed;
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = init(directory.path(), "sha1");
+    git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+    let mut script = String::new();
+    for commit in 0..2 {
+        write!(
+            script,
+            "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+             data 1\nc\n",
+            1_700_000_000 + commit
+        )
+        .unwrap();
+        for file in 0..wide * [4, 1][commit] {
+            let content = format!("content of {file} in commit {commit}\n");
+            let path = format!("d{:04}/f{:02}.dvc", file % wide, file / wide);
+            write!(
+                script,
+                "M 100644 inline {path}\ndata {}\n{content}",
+                content.len()
+            )
+            .unwrap();
+        }
+        script.push('\n');
+    }
+    git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+    let old = git(&repo, ["rev-parse", "refs/heads/main~1"]);
+    let new = git(&repo, ["rev-parse", "refs/heads/main"]);
+    let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
+    for state in ["loose", "packed"] {
+        if state == "packed" {
+            git(&repo, ["gc", "-q", "--prune=now"]);
+        }
+        println!("-- sha1, {wide} changed directories, objects {state}");
+        race("changed_paths", [40, 40], |_| {
+            repo.changed_paths(&old, &new)
+        });
+        race("tree_changes of pointers", [40, 40], |_| {
+            repo.tree_changes(&old, &new, pointers)
+        });
+    }
+}
+
+/// Per-call times of the two listings a plan and a publish ask for: what
+/// the target holds beyond the base, and a projected tree against the
+/// target and the base, over a base of 2400 files in 80 trees and of
+/// 20 000 files in about 2000 trees, loose and then packed.
+fn bench_object_listings() {
+    use std::fmt::Write as _;
+
+    use super::Start;
+
+    type Place = fn(usize) -> String;
+    let sizes: [(&str, usize, Place); 2] = [
+        ("2400 files", 2400, |file| {
+            format!("d{:02}/f{file:04}", file % 79)
+        }),
+        ("20000 files", 20_000, |file| {
+            format!("a{:02}/b{:02}/f{file:05}", file % 40, file / 40 % 50)
+        }),
+    ];
+    let calls = 100;
+    for format in FORMATS {
+        for (label, files, place) in sizes {
+            let directory = tempfile::tempdir().unwrap();
+            let repo = init(directory.path(), format);
+            git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+            let mut script = String::new();
+            for (commit, changed) in [(0..files).collect(), vec![7, 1500], vec![9, 11, 2000]]
+                .into_iter()
+                .enumerate()
+            {
+                let changed: Vec<usize> = changed;
+                write!(
+                    script,
+                    "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+                     data 1\nc\n",
+                    1_700_000_000 + commit
+                )
+                .unwrap();
+                for file in changed {
+                    let content = format!("content of {file} in commit {commit}\n");
+                    let path = place(file);
+                    write!(
+                        script,
+                        "M 100644 inline {path}\ndata {}\n{content}",
+                        content.len()
+                    )
+                    .unwrap();
+                }
+                script.push('\n');
+            }
+            git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+            let base = git(&repo, ["rev-parse", "refs/heads/main~2"]);
+            let target = git(&repo, ["rev-parse", "refs/heads/main~1"]);
+            let projected = git(&repo, ["rev-parse", "refs/heads/main^{tree}"]);
+            let trees = git(&repo, ["ls-tree", "-r", "-t", "-d", &base]);
+            let trees = trees.lines().count() + 1;
+            let known = [
+                Start::TreeOf(&target),
+                Start::Commit(&base),
+                Start::TreeOf(&base),
+            ];
+            for state in ["loose", "packed"] {
+                if state == "packed" {
+                    git(&repo, ["gc", "-q", "--prune=now"]);
+                }
+                println!("-- {format}, {label} in {trees} trees, objects {state}");
+                race("new_objects, target beyond base", [calls, calls], |_| {
+                    repo.new_objects(&[Start::Commit(&target)], &known[1..])
+                });
+                race("new_objects, tree beside target", [calls, calls], |_| {
+                    repo.new_objects(&[Start::Tree(&projected)], &known)
+                });
+                race("new_objects, tree against base", [calls, calls], |_| {
+                    repo.new_objects(&[Start::Tree(&projected)], &known[1..])
+                });
+            }
+        }
+    }
+}
+
+/// Per-call times of the listing of what a branch has published: the
+/// range of 5 and of 50 commits, two files changed in each, on a base of
+/// 2400 files, the objects loose and then packed.
+fn bench_ranges() {
+    use std::fmt::Write as _;
+
+    use super::Start;
+
+    for format in FORMATS {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(directory.path(), format);
+        git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+        let mut script = String::new();
+        for commit in 0..=50usize {
+            let changed: Vec<usize> = match commit {
+                0 => (0..2400).collect(),
+                _ => vec![commit * 7, 1200 + commit * 11],
+            };
+            write!(
+                script,
+                "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+                 data 1\nc\n",
+                1_700_000_000 + commit
+            )
+            .unwrap();
+            for file in changed {
+                let content = format!("content of {file} in commit {commit}\n");
+                let path = format!("d{:02}/f{file:04}", file % 79);
+                write!(
+                    script,
+                    "M 100644 inline {path}\ndata {}\n{content}",
+                    content.len()
+                )
+                .unwrap();
+            }
+            script.push('\n');
+        }
+        git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+        let at = |back: usize| git(&repo, ["rev-parse", &format!("refs/heads/main~{back}")]);
+        let (base, five, fifty) = (at(50), at(45), at(0));
+        let known = [Start::Commit(&base), Start::TreeOf(&base)];
+        for state in ["loose", "packed"] {
+            if state == "packed" {
+                git(&repo, ["gc", "-q", "--prune=now"]);
+            }
+            println!("-- {format}, objects {state}");
+            for (label, tip) in [("5 commits", &five), ("50 commits", &fifty)] {
+                race(
+                    &format!("new_objects, range of {label}"),
+                    [100, 100],
+                    |_| repo.new_objects(&[Start::Commit(tip)], &known),
+                );
+            }
+        }
+    }
+}
+
+/// Per-call times of what the commits of a branch changed among the
+/// pointers: ranges of 5, 50, 300 and 700 commits, two pointers changed
+/// in each, on a base of 2400 pointers, the objects loose and then packed.
+fn bench_histories() {
+    use std::fmt::Write as _;
+
+    use super::Changed;
+
+    for format in FORMATS {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(directory.path(), format);
+        git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+        let mut script = String::new();
+        for commit in 0..=700usize {
+            let changed: Vec<usize> = match commit {
+                0 => (0..2400).collect(),
+                _ => vec![commit * 7 % 1200, 1200 + commit * 11 % 1200],
+            };
+            write!(
+                script,
+                "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+                 data 1\nc\n",
+                1_700_000_000 + commit
+            )
+            .unwrap();
+            for file in changed {
+                let content = format!("content of {file} in commit {commit}\n");
+                let path = format!("d{:02}/f{file:04}.dvc", file % 79);
+                write!(
+                    script,
+                    "M 100644 inline {path}\ndata {}\n{content}",
+                    content.len()
+                )
+                .unwrap();
+            }
+            script.push('\n');
+        }
+        git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+        let at = |back: usize| git(&repo, ["rev-parse", &format!("refs/heads/main~{back}")]);
+        let (base, five, fifty) = (at(700), at(695), at(650));
+        let (many, long) = (at(400), at(0));
+        let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
+        for state in ["loose", "packed"] {
+            if state == "packed" {
+                git(&repo, ["gc", "-q", "--prune=now"]);
+            }
+            println!("-- {format}, objects {state}");
+            for (label, tip, calls) in [
+                ("5 commits", &five, 100),
+                ("50 commits", &fifty, 100),
+                ("300 commits", &many, 20),
+                // Longer than the library walks: `git`'s after the walk.
+                ("700 commits", &long, 20),
+            ] {
+                race(
+                    &format!("history_changes, range of {label}"),
+                    [calls, calls],
+                    |_| repo.history_changes(tip, &base, pointers),
+                );
+            }
         }
     }
 }

@@ -32,6 +32,7 @@ const URL_VALUE: &str = "a URL or a rewrite rule that is not plain text";
 const NO_URL: &str = "the remote has no URL in the configuration";
 const AMBIGUOUS_RULE: &str = "one URL prefix is rewritten to two bases";
 const NOT_OWN_REMOTE: &str = "the remote is not set in the repository's own configuration";
+const READ_BY_COMMAND: &str = "configuration the command reads";
 
 fn doubt<T>(reason: &'static str) -> Answer<T> {
     Err(Doubt(reason))
@@ -470,6 +471,59 @@ impl Facts {
             return doubt(STORE);
         }
         self.unset(&["core.bigfilethreshold", "core.prefersymlinkrefs"], STORE)
+    }
+}
+
+/// A `git` command whose answer the library gives from objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reads {
+    RevList,
+    DiffTree,
+    Diff,
+    Log,
+}
+
+/// What the comparisons and the walks of the library depend on.
+impl Facts {
+    /// Whether no setting changes what `command` prints or makes it fail
+    /// where `git` otherwise starts. The rule goes by section, so that a
+    /// key nobody measured is left to `git`.
+    pub(super) fn quiet_for(&self, command: Reads) -> Answer<()> {
+        let switch = |value: &[u8]| {
+            [
+                "never", "always", "auto", "true", "false", "yes", "no", "on", "off", "0", "1",
+            ]
+            .iter()
+            .any(|word| value.eq_ignore_ascii_case(word.as_bytes()))
+        };
+        for entry in &self.entries {
+            let key = entry.key.as_slice();
+            let end = key.iter().position(|byte| *byte == b'.').unwrap_or(0);
+            let section = &key[..end];
+            let last = key.iter().rposition(|byte| *byte == b'.').unwrap_or(0);
+            let variable = &key[last + 1..];
+            let loud = match section {
+                // `git` dies on a hooks path without a value in any file.
+                b"core" => {
+                    key == b"core.maxtreedepth"
+                        || (key == b"core.hookspath" && entry.value.is_none())
+                }
+                b"remote" => matches!(variable, b"promisor" | b"partialclonefilter"),
+                b"diff" | b"color" if command != Reads::RevList => match key {
+                    b"color.ui" | b"color.diff" => !entry.value.as_deref().is_some_and(switch),
+                    b"diff.tool" | b"diff.guitool" => entry.value.is_none(),
+                    _ => true,
+                },
+                b"log" | b"format" | b"grep" | b"mailmap" => command == Reads::Log,
+                // `git diff-tree` reads the index, and these with it.
+                b"index" => command == Reads::DiffTree,
+                _ => false,
+            };
+            if loud {
+                return doubt(READ_BY_COMMAND);
+            }
+        }
+        Ok(())
     }
 }
 

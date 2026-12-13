@@ -193,6 +193,18 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
     // The branch is moved once, by `git` only when it is asked to.
     let moves = [&commands, &commands_of_git].map(|commands| count(commands, "update-ref"));
     assert_eq!(moves, [0, 1]);
+    // The paths that changed are named by one `git diff` only when `git`
+    // is asked to; the two others compare the index.
+    let diffs = [&commands, &commands_of_git].map(|commands| count(commands, "diff"));
+    assert_eq!(diffs, [2, 3]);
+    let named = |commands: &[Vec<String>]| {
+        let names = |argv: &&Vec<String>| {
+            count(std::slice::from_ref(*argv), "diff") == 1
+                && count(std::slice::from_ref(*argv), "--cached") == 0
+        };
+        commands.iter().filter(names).count()
+    };
+    assert_eq!([named(&commands), named(&commands_of_git)], [0, 1]);
 }
 
 #[cfg(unix)]

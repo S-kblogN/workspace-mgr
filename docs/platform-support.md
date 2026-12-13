@@ -14,23 +14,25 @@ binary, including AWS Signature Version 4, exact-version reads, history copying,
 registry publication, and cancellation. They require no Python or DVC install.
 
 Local read-only Git queries (refs, ancestry, trees, file content at a
-revision, object kinds, repository directories, config values, remote URLs)
-and local writes that need no index and no work tree (ref updates and
-creations, loose object writes) are done inside the process by a Git library
-where it is sure of the result; the `git` executable does the rest and is
-still required. The environment variable `WORKSPACE_MGR_GIT_BACKEND` chooses
-who does them:
+revision, object kinds, repository directories, config values, remote URLs,
+the differences between two trees and what the commits of a branch
+changed) and local writes that need no index and no work tree (ref updates
+and creations, loose object writes) are done inside the process by a Git
+library where it is sure of the result; the `git` executable does the rest
+and is still required. The environment variable `WORKSPACE_MGR_GIT_BACKEND`
+chooses who does them:
 
 - `auto`, empty or unset (the default): the library works where it can.
-- `git`: every local read and every one of these writes runs the `git`
-  executable, as releases up to 0.8.15 did.
+- `git`: every local read, every comparison and walk, and every one of
+  these writes runs the `git` executable, as releases up to 0.8.15 did.
 
 Any other value is an error. Set `WORKSPACE_MGR_GIT_BACKEND=git` when a
 command reads or writes something other than what `git` does for the same
 repository: it lets you keep working, and the difference is a bug to report.
 The cases in which the library stands back by itself are listed under
-[Git access](architecture.md#queries-answered-in-the-process) and
-[Writes made in the process](architecture.md#writes-made-in-the-process).
+[Git access](architecture.md#queries-answered-in-the-process),
+[Writes made in the process](architecture.md#writes-made-in-the-process) and
+[Comparisons and walks made in the process](architecture.md#comparisons-and-walks-made-in-the-process).
 
 A write by the library leaves the repository as `git` leaves it, with these
 known differences. `WORKSPACE_MGR_GIT_BACKEND=git` avoids each of them.
@@ -70,6 +72,32 @@ known differences. `WORKSPACE_MGR_GIT_BACKEND=git` avoids each of them.
   zone it cannot determine, a `TZ` that writes a rule out instead of naming
   a zone, and any `TZDIR` are left to `git`: there the C library of macOS
   and `jiff` were found to differ.
+
+A comparison of trees or a walk of history by the library gives what `git`
+prints, with these known differences, each avoided by
+`WORKSPACE_MGR_GIT_BACKEND=git` as well:
+
+- The commit-graph file is not read. A graph file that disagrees with the
+  stored commits (a damaged file, or one left from other objects) changes
+  what `git` walks, or makes it fail, and does not change the library's
+  answer, which comes from the commits. This holds for `history_changes`
+  as for the range walk. In tests of both with a damaged graph file `git`
+  failed or answered differently in about one case in eight.
+- A comparison of two trees is the library's only after `git` made one in
+  the same process while the index file had its present size, times and
+  inode. An index that became unreadable without any of these changing is
+  not noticed; `git diff-tree` would fail on it.
+- Which configuration keys send a comparison or a walk to `git` was
+  measured with the keys Git 2.54.0 documents, each with several values
+  and without a value, on a repository with an index file. The rule goes
+  by section (`diff`, `color`, `log`, `format`, `grep`, `mailmap`, and
+  `index` for `git diff-tree`), so a key of a later Git in those sections
+  is covered; a key elsewhere that changes these commands would not be.
+- `core.maxTreeDepth` sends these comparisons and walks to `git` wherever
+  it is set. The tree reads of 0.8.17 (a tree entry, a listing, a file at
+  a revision) follow it only from the repository's own config file: set in
+  the user's file with a value below the depth of a path, `git` would
+  refuse a tree the library reads.
 
 `workspace-mgr manage` converts legacy DVC metadata into versioned native JSON
 manifests while retaining exact object versions and reusable cache bytes.

@@ -105,7 +105,7 @@ pub fn execute(options: &RefreshOptions) -> Result<RefreshReport> {
     let incoming_paths = if old_oid == new_oid {
         Vec::new()
     } else {
-        tree_changed_paths(&repo, &old_oid, &new_oid)?
+        repo.changed_paths(&old_oid, &new_oid)?
     };
     let incoming_storage: Vec<String> = incoming_paths
         .iter()
@@ -595,18 +595,6 @@ fn ensure_shared_index_clean(repo: &GitRepo) -> Result<()> {
             }))
         }
     }
-}
-
-fn tree_changed_paths(repo: &GitRepo, old: &str, new: &str) -> Result<Vec<String>> {
-    let output = repo.run(["diff", "--name-only", "--no-renames", "-z", old, new, "--"])?;
-    let mut paths: Vec<String> = output
-        .stdout
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    paths.sort();
-    Ok(paths)
 }
 
 fn file_at(repo: &GitRepo, oid: &str, path: &str) -> Result<Option<String>> {

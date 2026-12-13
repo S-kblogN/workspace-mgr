@@ -426,21 +426,8 @@ fn retired_scopes(repo: &GitRepo, tasks: &[DoctorTask], all: bool) -> Result<Vec
             collect_retired_receipt(&receipt, &mut retired, 0)?;
         }
     }
-    let output = repo.run_bytes(
-        [
-            "log",
-            "--all",
-            "--format=",
-            "--raw",
-            "--no-abbrev",
-            "--no-renames",
-            "-z",
-            "--",
-            "**/.workspace-mgr-task.toml",
-        ],
-        None,
-    )?;
-    let mut records = output.stdout.split(|byte| *byte == 0);
+    let history = repo.manifest_history()?;
+    let mut records = history.split(|byte| *byte == 0);
     let mut seen = BTreeSet::new();
     let mut historical = Vec::new();
     while let Some(header) = records.next() {

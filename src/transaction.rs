@@ -3249,7 +3249,7 @@ pub(crate) fn validate_remote_task_identity(
 }
 
 fn commit_belongs_to_task(repo: &GitRepo, oid: &str, task: &ResolvedTask) -> Result<bool> {
-    let message = repo.run(["show", "-s", "--format=%B", oid])?.stdout;
+    let message = repo.commit_message(oid)?;
     Ok(message.lines().any(|line| {
         line.strip_prefix("Workspace-Task:")
             .is_some_and(|value| value.trim() == task.task_id)

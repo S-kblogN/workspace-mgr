@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::environment::{Stage, Variables, staged_in};
 use super::*;
-use crate::git::facts::Facts;
+use crate::git::facts::{Facts, Reads};
 
 const UNLISTED: &str = "git does not list its configuration";
 const INCLUDES: &str = "configuration includes";
@@ -17,6 +17,7 @@ const NOT_A_PLAIN_PATH: &str = "a path git would expand or refuse";
 const IDENTITY: &str = "a committer identity git would make up, rewrite or refuse";
 const HOOKS: &str = "a hooks path git resolves in its own way";
 const CONFIGURED_HOOK: &str = "a hook the configuration defines";
+const READ_BY_COMMAND: &str = "configuration the command reads";
 
 /// Exit code, standard output and standard error of a `git config`.
 type Printed = (i32, String, String);
@@ -179,6 +180,101 @@ fn the_listing_is_read_as_bytes() {
 }
 
 // Reads no environment either.
+/// Which settings send a comparison or a walk to `git`, by command. Reads
+/// no repository, so it runs where it is started.
+#[test]
+fn settings_a_command_reads_are_told_by_section() {
+    const ALL: [Reads; 4] = [Reads::RevList, Reads::DiffTree, Reads::Diff, Reads::Log];
+    const DIFFS: [Reads; 3] = [Reads::DiffTree, Reads::Diff, Reads::Log];
+    let loud_for = |entry: &[u8], scope: &str| -> Vec<Reads> {
+        let listing = [scope.as_bytes(), b"\0file:/x\0", entry, b"\0"].concat();
+        let facts = Facts::parse(&listing, Path::new("/root")).ok().unwrap();
+        let loud = |command: &Reads| match facts.quiet_for(*command) {
+            Ok(()) => false,
+            Err(doubt) => {
+                assert_eq!(doubt.0, READ_BY_COMMAND);
+                true
+            }
+        };
+        ALL.into_iter().filter(loud).collect()
+    };
+    let rows: [(&[u8], &[Reads]); 56] = [
+        (b"core.hookspath", &ALL),
+        (b"core.hookspath\n/hooks", &[]),
+        (b"core.hookspath\n", &[]),
+        (b"core.hookspathx", &[]),
+        (b"mailmap.file", &[Reads::Log]),
+        (b"mailmap.blob", &[Reads::Log]),
+        (b"mailmap.file\n/x", &[Reads::Log]),
+        (b"mailmap.blob\nHEAD:.mailmap", &[Reads::Log]),
+        (b"index.threads\ngarbage", &[Reads::DiffTree]),
+        (b"index.threads\n4", &[Reads::DiffTree]),
+        (b"index.version", &[Reads::DiffTree]),
+        (b"indexes.threads\ngarbage", &[]),
+        (b"core.maxtreedepth\n4096", &ALL),
+        (b"core.maxtreedepth", &ALL),
+        (b"remote.origin.promisor\ntrue", &ALL),
+        (b"remote.a.b.promisor\nfalse", &ALL),
+        (b"remote.origin.partialclonefilter\nblob:none", &ALL),
+        (b"remote.origin.promisor", &ALL),
+        (b"remote.origin.url\n/x", &[]),
+        (b"remote.promisor.url\n/x", &[]),
+        (b"core.maxtreedepthx\n1", &[]),
+        (b"core.filemode\ntrue", &[]),
+        (b"diff.renames\ntrue", &DIFFS),
+        (b"diff.renames", &DIFFS),
+        (b"diff.orderfile\n/x", &DIFFS),
+        (b"diff.ignoresubmodules\nall", &DIFFS),
+        (b"diff.external\nfalse", &DIFFS),
+        (b"diff.x.command\nfalse", &DIFFS),
+        (b"diff.Tool.binary\ntrue", &DIFFS),
+        (b"diff.never-heard-of\n1", &DIFFS),
+        (b"diff.tool\nvimdiff", &[]),
+        (b"diff.guitool\nmeld", &[]),
+        (b"diff.tool", &DIFFS),
+        (b"diff.guitool", &DIFFS),
+        (b"diff.tool.x\n1", &DIFFS),
+        (b"difftool.prompt\nfalse", &[]),
+        (b"color.ui\nalways", &[]),
+        (b"color.ui\nAuto", &[]),
+        (b"color.ui\n0", &[]),
+        (b"color.diff\nnever", &[]),
+        (b"color.diff\noff", &[]),
+        (b"color.ui", &DIFFS),
+        (b"color.diff", &DIFFS),
+        (b"color.ui\n", &DIFFS),
+        (b"color.ui\n2", &DIFFS),
+        (b"color.diff\nalways \n", &DIFFS),
+        (b"color.diff.new\nred", &DIFFS),
+        (b"color.ui.x\nalways", &DIFFS),
+        (b"color.status\nalways", &DIFFS),
+        (b"color.grep.match\nred", &DIFFS),
+        (b"log.showroot\nfalse", &[Reads::Log]),
+        (b"log.date", &[Reads::Log]),
+        (b"format.pretty\nfuller", &[Reads::Log]),
+        (b"grep.column\ntrue", &[Reads::Log]),
+        (b"logs.x\n1", &[]),
+        (b"submodule.s.ignore\nall", &[]),
+    ];
+    for (entry, loud) in rows {
+        let at = String::from_utf8_lossy(entry).into_owned();
+        for scope in ["local", "global", "system", "unknown"] {
+            assert_eq!(loud_for(entry, scope), loud, "{at:?} ({scope})");
+        }
+    }
+    // One loud entry among quiet ones decides.
+    let listing = b"local\0file:/x\0user.name\nLab\0global\0file:/y\0diff.renames\ncopies\0\
+                    local\0file:/x\0color.ui\nauto\0";
+    let facts = Facts::parse(listing, Path::new("/root")).ok().unwrap();
+    assert!(facts.quiet_for(Reads::RevList).is_ok());
+    assert_eq!(reason(facts.quiet_for(Reads::Diff)), Some(READ_BY_COMMAND));
+    let none = Facts::parse(b"", Path::new("/root")).ok().unwrap();
+    assert!(
+        ALL.into_iter()
+            .all(|command| none.quiet_for(command).is_ok())
+    );
+}
+
 #[test]
 fn a_zone_is_taken_by_its_name_only() {
     use crate::git::facts::zone_is_named;

@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::config::{CONFIG_NAME, Config};
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{Changed, GitRepo, ListedObject, Start, TreeChange};
 use crate::manifest::{CloudUsageApproval, ResolvedTask};
 use crate::path::resolved_under;
 use crate::policy::{CLOUD_USAGE_APPROVAL_BYTES, TASK_MANIFEST_NAME};
@@ -251,8 +251,8 @@ pub(crate) struct Measurement {
 
 #[derive(Debug, Clone, Default)]
 struct GitUsage {
-    published_objects: Vec<GitObject>,
-    delta_objects: Vec<GitObject>,
+    published_objects: Vec<ListedObject>,
+    delta_objects: Vec<ListedObject>,
     published_bytes: u64,
     delta_bytes: u64,
     published_lfs_bytes: u64,
@@ -856,12 +856,6 @@ pub(crate) fn approval_trailer(approval: &CloudUsageApproval) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct GitObject {
-    oid: String,
-    name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct ObjectInfo {
     kind: String,
     size: u64,
@@ -876,40 +870,27 @@ struct LfsObject {
 }
 
 fn measure_git(repo: &GitRepo, inputs: &UsageInputs<'_>) -> Result<GitUsage> {
-    let base_tree = format!("{}^{{tree}}", inputs.remote_base_oid);
+    let base = [
+        Start::Commit(inputs.remote_base_oid),
+        Start::TreeOf(inputs.remote_base_oid),
+    ];
     let published = match inputs.remote_target_oid {
-        Some(target) => list_objects(
-            repo,
-            &[target, "--not", inputs.remote_base_oid, base_tree.as_str()],
-        )?,
+        Some(target) => repo.new_objects(&[Start::Commit(target)], &base)?,
         None => Vec::new(),
     };
-    let target_tree = inputs
-        .remote_target_oid
-        .map(|target| format!("{target}^{{tree}}"));
-    let mut revisions = vec![inputs.projected_tree_oid, "--not"];
-    revisions.extend(target_tree.as_deref());
-    revisions.extend([inputs.remote_base_oid, base_tree.as_str()]);
+    let mut excluded = Vec::new();
+    excluded.extend(inputs.remote_target_oid.map(Start::TreeOf));
+    excluded.extend(base);
     let known = published
         .iter()
         .map(|object| object.oid.clone())
         .collect::<BTreeSet<_>>();
-    let delta = list_objects(repo, &revisions)?
+    let delta = repo
+        .new_objects(&[Start::Tree(inputs.projected_tree_oid)], &excluded)?
         .into_iter()
         .filter(|object| !known.contains(&object.oid))
         .collect::<Vec<_>>();
-    let changes = raw_changes(
-        repo,
-        &[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-color",
-            "--no-renames",
-            inputs.base_oid(),
-            inputs.projected_tree_oid,
-        ],
-    )?;
+    let changes = repo.tree_changes(inputs.base_oid(), inputs.projected_tree_oid, Changed::All)?;
     let info = object_info(
         repo,
         published
@@ -954,8 +935,8 @@ fn measure_git(repo: &GitRepo, inputs: &UsageInputs<'_>) -> Result<GitUsage> {
 }
 
 fn tally_git(
-    published: Vec<GitObject>,
-    delta: Vec<GitObject>,
+    published: Vec<ListedObject>,
+    delta: Vec<ListedObject>,
     info: &BTreeMap<String, ObjectInfo>,
     lfs: &BTreeMap<String, LfsObject>,
 ) -> GitUsage {
@@ -1010,36 +991,8 @@ fn saturating_sum(values: impl IntoIterator<Item = u64>) -> u64 {
         .fold(0_u64, |total, value| total.saturating_add(value))
 }
 
-fn is_object_id(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 fn is_absent(oid: &str) -> bool {
     oid.bytes().all(|byte| byte == b'0')
-}
-
-fn list_objects(repo: &GitRepo, revisions: &[&str]) -> Result<Vec<GitObject>> {
-    let mut args = vec!["rev-list", "--objects"];
-    args.extend_from_slice(revisions);
-    let output = repo.run_bytes(args, None)?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut objects = Vec::new();
-    for line in text.split('\n').filter(|line| !line.is_empty()) {
-        let (oid, name) = match line.split_once(' ') {
-            Some((oid, name)) => (oid, Some(name.to_owned())),
-            None => (line, None),
-        };
-        if !is_object_id(oid) {
-            return Err(Error::message(format!(
-                "unexpected Git object listing entry {line:?}"
-            )));
-        }
-        objects.push(GitObject {
-            oid: oid.to_owned(),
-            name,
-        });
-    }
-    Ok(objects)
 }
 
 fn object_info<'a>(
@@ -1116,7 +1069,7 @@ fn lfs_pointer(content: &[u8]) -> Option<LfsObject> {
     })
 }
 
-fn packed_size(repo: &GitRepo, objects: &[GitObject]) -> Result<u64> {
+fn packed_size(repo: &GitRepo, objects: &[ListedObject]) -> Result<u64> {
     if objects.is_empty() {
         return Ok(0);
     }
@@ -1137,17 +1090,7 @@ fn packed_size(repo: &GitRepo, objects: &[GitObject]) -> Result<u64> {
     Ok(bytes)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RawChange {
-    old_mode: String,
-    new_mode: String,
-    old_oid: String,
-    new_oid: String,
-    status: char,
-    path: String,
-}
-
-impl RawChange {
+impl TreeChange {
     fn old_blob(&self) -> Option<&str> {
         regular_blob(&self.old_mode, &self.old_oid)
     }
@@ -1159,60 +1102,6 @@ impl RawChange {
 
 fn regular_blob<'a>(mode: &str, oid: &'a str) -> Option<&'a str> {
     (matches!(mode, "100644" | "100755") && !is_absent(oid)).then_some(oid)
-}
-
-fn raw_changes(repo: &GitRepo, args: &[&str]) -> Result<Vec<RawChange>> {
-    let output = repo.run_bytes(args, None)?;
-    parse_raw_changes(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn raw_commits(repo: &GitRepo, args: &[&str]) -> Result<Vec<Vec<RawChange>>> {
-    let output = repo.run_bytes(args, None)?;
-    parse_raw_commits(&String::from_utf8_lossy(&output.stdout))
-}
-
-/// Parses `-z --raw` output, skipping the commit IDs that `log` interleaves.
-fn parse_raw_changes(output: &str) -> Result<Vec<RawChange>> {
-    Ok(parse_raw_commits(output)?.into_iter().flatten().collect())
-}
-
-/// Parses `-z --raw` output into one group per commit ID that `log`
-/// interleaves. Output without commit IDs, such as `diff-tree`, forms one
-/// group.
-fn parse_raw_commits(output: &str) -> Result<Vec<Vec<RawChange>>> {
-    let mut tokens = output.split('\0');
-    let mut commits: Vec<Vec<RawChange>> = Vec::new();
-    while let Some(token) = tokens.next() {
-        let token = token.trim_start_matches('\n');
-        let Some(meta) = token.strip_prefix(':') else {
-            if !token.is_empty() {
-                commits.push(Vec::new());
-            }
-            continue;
-        };
-        let fields = meta.split(' ').collect::<Vec<_>>();
-        let [old_mode, new_mode, old_oid, new_oid, status] = fields.as_slice() else {
-            return Err(Error::message(format!(
-                "unexpected Git change record {meta:?}"
-            )));
-        };
-        let path = tokens
-            .next()
-            .ok_or_else(|| Error::message("Git change record is missing its path"))?;
-        let change = RawChange {
-            old_mode: (*old_mode).to_owned(),
-            new_mode: (*new_mode).to_owned(),
-            old_oid: (*old_oid).to_owned(),
-            new_oid: (*new_oid).to_owned(),
-            status: status.chars().next().unwrap_or('M'),
-            path: path.to_owned(),
-        };
-        match commits.last_mut() {
-            Some(commit) => commit.push(change),
-            None => commits.push(vec![change]),
-        }
-    }
-    Ok(commits)
 }
 
 fn is_control_file(path: &str) -> bool {
@@ -1234,7 +1123,7 @@ fn is_control_file(path: &str) -> bool {
 /// charged the entry it adds to the Git trees above it, so new directory
 /// names cannot carry content either.
 fn adds_content(
-    changes: &[RawChange],
+    changes: &[TreeChange],
     added: &BTreeSet<&str>,
     info: &BTreeMap<String, ObjectInfo>,
     contents: &BTreeMap<String, Vec<u8>>,
@@ -1270,7 +1159,7 @@ fn tree_entry_bytes(path: &str) -> u64 {
 /// does not share with the replaced version, which is nothing for a listing
 /// that lost entries and everything for padding such as comments.
 fn control_file_charge(
-    change: &RawChange,
+    change: &TreeChange,
     info: &BTreeMap<String, ObjectInfo>,
     contents: &BTreeMap<String, Vec<u8>>,
 ) -> u64 {
@@ -1596,27 +1485,9 @@ fn measure_storage(
     cache: &mut UsageCache,
 ) -> Result<StorageUsage> {
     let base = inputs.base_oid();
+    let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
     let history = match inputs.remote_target_oid {
-        Some(target) => raw_commits(
-            repo,
-            &[
-                "log",
-                "--reverse",
-                "--full-history",
-                "--no-color",
-                "--raw",
-                "-z",
-                "--no-renames",
-                "--no-abbrev",
-                "--format=%H",
-                target,
-                "--not",
-                inputs.remote_base_oid,
-                "--",
-                "*.dvc",
-                "*.wm-storage.json",
-            ],
-        )?,
+        Some(target) => repo.history_changes(target, inputs.remote_base_oid, pointers)?,
         None => Vec::new(),
     };
     let worktree = inputs
@@ -1624,26 +1495,13 @@ fn measure_storage(
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    let projected = raw_changes(
-        repo,
-        &[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-color",
-            "--no-renames",
-            base,
-            inputs.projected_tree_oid,
-            "--",
-            "*.dvc",
-            "*.wm-storage.json",
-        ],
-    )?
-    .into_iter()
-    .filter(|change| {
-        storage_metadata::is_pointer(&change.path) && !worktree.contains(change.path.as_str())
-    })
-    .collect::<Vec<_>>();
+    let projected = repo
+        .tree_changes(base, inputs.projected_tree_oid, pointers)?
+        .into_iter()
+        .filter(|change| {
+            storage_metadata::is_pointer(&change.path) && !worktree.contains(change.path.as_str())
+        })
+        .collect::<Vec<_>>();
     let history = history
         .into_iter()
         .map(|commit| {
@@ -1678,7 +1536,7 @@ fn measure_storage(
                 .map_or_else(Vec::new, |document| document.entries(path)),
         )
     };
-    let rows = |changes: &[RawChange]| -> Vec<EntryRow> {
+    let rows = |changes: &[TreeChange]| -> Vec<EntryRow> {
         changes
             .iter()
             .map(|change| {
@@ -1732,21 +1590,14 @@ fn measure_storage(
             &sources,
         ));
     }
-    let changed = repo.run([
-        "diff-tree",
-        "-r",
-        "-z",
-        "--name-only",
-        base,
-        inputs.projected_tree_oid,
-        "--",
-        ":(glob)**/.workspace-mgr-archive.json",
-    ])?;
-    let selected = changed
-        .stdout
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
+    let selected = repo
+        .tree_changes(
+            base,
+            inputs.projected_tree_oid,
+            Changed::Named(".workspace-mgr-archive.json"),
+        )?
+        .into_iter()
+        .map(|change| change.path)
         .collect::<BTreeSet<_>>();
     let transfers = ArchiveTransfers::read(repo, config, inputs, &sources.worktree, &selected)?;
     let history_commits = history_commits
@@ -2602,8 +2453,8 @@ mod tests {
         }
     }
 
-    fn change(status: char, path: &str) -> RawChange {
-        RawChange {
+    fn change(status: char, path: &str) -> TreeChange {
+        TreeChange {
             old_mode: "100644".to_owned(),
             new_mode: "100644".to_owned(),
             old_oid: "1".repeat(40),
@@ -3571,36 +3422,26 @@ mod tests {
     }
 
     #[test]
-    fn raw_change_records_skip_interleaved_commit_ids() {
+    fn only_a_stored_regular_file_side_of_a_change_is_a_blob() {
         let zero = "0".repeat(40);
-        let one = "1".repeat(40);
         let two = "2".repeat(40);
-        let output = format!(
-            "{one}\0\n:000000 100644 {zero} {two} A\0T/a b.dvc\0:100644 000000 {two} {zero} D\0T/c.dvc\0{two}\0\n:100644 100644 {one} {two} M\0:odd/path.dvc\0"
-        );
-        let changes = parse_raw_changes(&output).unwrap();
-        assert_eq!(changes.len(), 3);
-        assert_eq!(changes[0].path, "T/a b.dvc");
-        assert_eq!(changes[0].old_blob(), None);
-        assert_eq!(changes[0].new_blob(), Some(two.as_str()));
-        assert_eq!(changes[1].status, 'D');
-        assert_eq!(changes[1].new_blob(), None);
-        assert_eq!(changes[2].path, ":odd/path.dvc");
-        let commits = parse_raw_commits(&output).unwrap();
-        assert_eq!(
-            commits
-                .iter()
-                .map(|commit| commit.iter().map(|change| change.path.as_str()).collect())
-                .collect::<Vec<Vec<_>>>(),
-            vec![vec!["T/a b.dvc", "T/c.dvc"], vec![":odd/path.dvc"]]
-        );
-        let diff = format!(
-            ":100644 100644 {one} {two} M\0T/a.dvc\0:100644 000000 {two} {zero} D\0T/b.dvc\0"
-        );
-        assert_eq!(parse_raw_commits(&diff).unwrap().len(), 1);
-        assert!(parse_raw_commits("").unwrap().is_empty());
-        assert!(parse_raw_changes(":100644 100644 x\0path\0").is_err());
-        assert!(parse_raw_changes(&format!(":100644 100644 {one} {two} M")).is_err());
+        let side = |old_mode: &str, old_oid: &str, new_mode: &str, new_oid: &str| TreeChange {
+            old_mode: old_mode.to_owned(),
+            new_mode: new_mode.to_owned(),
+            old_oid: old_oid.to_owned(),
+            new_oid: new_oid.to_owned(),
+            status: 'M',
+            path: "T/a.dvc".to_owned(),
+        };
+        let added = side("000000", &zero, "100644", &two);
+        assert_eq!(added.old_blob(), None);
+        assert_eq!(added.new_blob(), Some(two.as_str()));
+        let deleted = side("100755", &two, "000000", &zero);
+        assert_eq!(deleted.old_blob(), Some(two.as_str()));
+        assert_eq!(deleted.new_blob(), None);
+        let link = side("120000", &two, "160000", &two);
+        assert_eq!(link.old_blob(), None);
+        assert_eq!(link.new_blob(), None);
     }
 
     struct Fixture {

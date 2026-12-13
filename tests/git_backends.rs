@@ -105,10 +105,7 @@ impl Run {
             .args(args)
             .current_dir(cwd)
             .env("WORKSPACE_MGR_FORMAT", "json")
-            .env(
-                "GIT_TRACE2_EVENT",
-                self.base.join(format!("trace-{}", self.backend)),
-            )
+            .env("GIT_TRACE2_EVENT", self.trace(self.said.borrow().len()))
             .envs(more.iter().copied())
             .output()
             .expect("run workspace-mgr")
@@ -153,6 +150,11 @@ impl Run {
 
     fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
+    }
+
+    /// Where Git notes the processes one command of this run starts.
+    fn trace(&self, step: usize) -> PathBuf {
+        self.base.join(format!("trace-{}-{step:02}", self.backend))
     }
 
     fn init(&self, name: &str, bare: bool) -> PathBuf {
@@ -505,6 +507,7 @@ fn compare_under(
     std::fs::create_dir(base.join("home-empty")).unwrap();
     foreign_home(&base.join("home-foreign"));
     let mut states = Vec::new();
+    let mut started = Vec::new();
     for backend in backends.iter().copied() {
         let root = base.join("w");
         std::fs::create_dir(&root).unwrap();
@@ -519,13 +522,12 @@ fn compare_under(
         };
         scenario(&run);
         states.push(run.state());
+        let steps = run.said.borrow().len();
+        let commands = (0..steps).map(|step| started_by(&run.trace(step)));
+        started.push((backend, commands.collect()));
         // The next run works below the same path.
         std::fs::rename(&root, base.join(format!("done-{backend}"))).unwrap();
     }
-    let started = backends
-        .iter()
-        .map(|backend| (*backend, started(&base.join(format!("trace-{backend}")))))
-        .collect();
     let git = states.remove(0);
     for (backend, state) in backends[1..].iter().zip(states) {
         let keys: std::collections::BTreeSet<&String> = git.keys().chain(state.keys()).collect();
@@ -557,28 +559,111 @@ fn compare_under(
     }
 }
 
-/// What the runs agreed on, and the `git` processes the commands of each
+/// The arguments of the `git` processes one command started.
+type Started = Vec<Vec<String>>;
+
+/// What the runs agreed on, and the `git` processes each command of each
 /// run started.
 struct Compared {
     state: BTreeMap<String, String>,
-    started: Vec<(&'static str, Vec<Vec<String>>)>,
+    started: Vec<(&'static str, Vec<Started>)>,
 }
 
 impl Compared {
     /// How many `git` processes of each run had all of `words` among
     /// their arguments, in the order the runs were made.
     fn counts(&self, words: &[&str]) -> Vec<usize> {
+        let each = self.each(words);
+        each.iter().map(|run| run.iter().sum()).collect()
+    }
+
+    /// [`Self::counts`] for every command of each run.
+    fn each(&self, words: &[&str]) -> Vec<Vec<usize>> {
         let asked =
             |argv: &&Vec<String>| words.iter().all(|word| argv.contains(&(*word).to_owned()));
+        let count = |started: &Started| started.iter().filter(asked).count();
         self.started
             .iter()
-            .map(|(_, started)| started.iter().filter(asked).count())
+            .map(|(_, commands)| commands.iter().map(count).collect())
             .collect()
+    }
+
+    /// How many processes of each command of the run `backend` are of
+    /// `kind`.
+    fn walks(&self, backend: &str, kind: Walk) -> Vec<usize> {
+        let (_, commands) = (self.started.iter())
+            .find(|(name, _)| *name == backend)
+            .unwrap();
+        let has = |argv: &[String], word: &str| argv.iter().any(|arg| arg == word);
+        let is = |argv: &&Vec<String>| match kind {
+            Walk::DiffTree => has(argv, "diff-tree"),
+            Walk::Names => has(argv, "diff") && has(argv, "--no-renames") && !has(argv, "--cached"),
+            Walk::Listing => has(argv, "rev-list") && !has(argv, "--stdin"),
+            Walk::Transfer => has(argv, "rev-list") && has(argv, "--stdin"),
+            Walk::History => has(argv, "log") && has(argv, "--raw"),
+        };
+        let count = |started: &Started| started.iter().filter(is).count();
+        commands.iter().map(count).collect()
+    }
+
+    /// Asserts which processes compared trees, listed objects and showed
+    /// histories in every command of every run: under `git` those given,
+    /// with the library asked first one `diff-tree` in a command that
+    /// compares trees and no other but the comparisons of names in
+    /// `left`, and by default what the helpers that moved take away.
+    fn assert_walks(&self, git: [&[usize]; 4], left: &[usize]) {
+        let [diff_tree, names, listing, history] = git;
+        let first = |counts: &[usize]| counts.iter().map(|count| (*count).min(1)).collect();
+        let none = vec![0; diff_tree.len()];
+        let moved = |moved: bool, by_library: &Vec<usize>, by_git: &[usize]| match moved {
+            true => by_library.clone(),
+            false => by_git.to_vec(),
+        };
+        let transfers = self.walks("git", Walk::Transfer);
+        for (backend, _) in &self.started {
+            let expected: [Vec<usize>; 4] = match *backend {
+                "git" => git.map(<[usize]>::to_vec),
+                "library" => [first(diff_tree), left.to_vec(), none.clone(), none.clone()],
+                _ => [
+                    moved(DEFAULT_COMPARES_TREES, &first(diff_tree), diff_tree),
+                    moved(DEFAULT_NAMES_PATHS, &left.to_vec(), names),
+                    listing.to_vec(),
+                    moved(DEFAULT_SHOWS_HISTORIES, &none, history),
+                ],
+            };
+            let found = [Walk::DiffTree, Walk::Names, Walk::Listing, Walk::History]
+                .map(|kind| self.walks(backend, kind));
+            assert_eq!(found, expected, "{backend}");
+            // What `git fetch` and `git push` start themselves.
+            assert_eq!(self.walks(backend, Walk::Transfer), transfers, "{backend}");
+        }
     }
 }
 
+/// The helpers of comparisons and histories the library answers for a
+/// user who chose no backend.
+const DEFAULT_COMPARES_TREES: bool = true;
+const DEFAULT_NAMES_PATHS: bool = true;
+const DEFAULT_SHOWS_HISTORIES: bool = true;
+
+/// The `git` processes behind the comparisons, the listings and the
+/// histories.
+#[derive(Clone, Copy)]
+enum Walk {
+    /// `tree_changes`.
+    DiffTree,
+    /// `changed_paths`.
+    Names,
+    /// `new_objects`.
+    Listing,
+    /// The `rev-list` a fetch or a push starts by itself.
+    Transfer,
+    /// `history_changes`.
+    History,
+}
+
 /// The arguments of every `git` process in the trace Git wrote.
-fn started(trace: &Path) -> Vec<Vec<String>> {
+fn started_by(trace: &Path) -> Started {
     std::fs::read_to_string(trace)
         .unwrap_or_default()
         .lines()
@@ -604,6 +689,179 @@ fn lines<'a>(state: &'a BTreeMap<String, String>, key: &str) -> Vec<&'a str> {
 }
 
 const TASK: &str = "20260829-170100-twin-task";
+
+/// A repository managed with a store, and its shared checkout.
+fn managed_with_a_store(run: &Run) -> PathBuf {
+    let (_, seed) = run.fixture();
+    let store = run.path("native-storage");
+    run.workspace(&seed, &["manage", "--s3-url", store.to_str().unwrap()]);
+    run.commit_seed("Add workspace policy with a store");
+    run.clone_shared()
+}
+
+fn store_file(run: &Run, task: &Path, name: &str, content: &[u8]) {
+    std::fs::write(task.join(name), content).unwrap();
+    let path = format!("{TASK}/{name}");
+    let reason = "Keep this result in the store";
+    run.workspace(
+        task,
+        &["storage", "set", &path, "--to", "s3", "--reason", reason],
+    );
+}
+
+/// How many versions the cloud-usage figures of a command count for each
+/// contributor.
+fn versions(said: &serde_json::Value) -> Vec<u64> {
+    let contributors = said["cloud_usage"]["contributors"].as_array().unwrap();
+    let versions = |contributor: &serde_json::Value| contributor["versions"].as_u64().unwrap();
+    contributors.iter().map(versions).collect()
+}
+
+/// A task with stored files: planned, published, published again with
+/// one pointer changed, one added and one removed, and planned again.
+fn publish_stored_results(run: &Run) {
+    let shared = managed_with_a_store(run);
+    let task = create_task(run, &shared);
+    std::fs::write(task.join("record.md"), "# Record\n\nStored results.\n").unwrap();
+    store_file(run, &task, "model.bin", b"the first model\0\r\n");
+    store_file(run, &task, "table.bin", b"a table\0");
+    let planned = run.workspace(&task, &["plan"]);
+    assert_eq!(
+        planned["cloud_usage"]["status"], "within_limit",
+        "{planned}"
+    );
+    let first = run.workspace(&task, &["publish", "-m", "Publish stored results"]);
+    assert_eq!(first["status"], "pushed");
+    assert!(versions(&first).iter().all(|versions| *versions == 1));
+
+    store_file(
+        run,
+        &task,
+        "model.bin",
+        b"the second model, which is longer\0\r\n",
+    );
+    store_file(run, &task, "more.bin", b"one more\0");
+    std::fs::write(task.join("notes.txt"), "plain\n").unwrap();
+    run.workspace(&task, &["plan"]);
+    let second = run.workspace(&task, &["publish", "-m", "Publish them again"]);
+    assert_eq!(second["status"], "pushed");
+    // The pointer that changed counts with its history.
+    assert!(versions(&second).contains(&2), "{second}");
+    let after = run.workspace(&task, &["plan"]);
+    assert_eq!(after["status"], "no_changes");
+    assert_eq!(after["cloud_usage"]["status"], "within_limit", "{after}");
+}
+
+#[test]
+fn stored_results_are_planned_and_published_twice_alike() {
+    let compared = compare("sha1", Home::Empty, publish_stored_results);
+    // The history of the pointers is shown once the branch is pushed:
+    // once by a plan and twice by a publication.
+    compared.assert_walks(
+        [
+            &[0, 0, 0, 0, 2, 4, 0, 0, 2, 4, 2],
+            &[0; 11],
+            &[0, 0, 0, 0, 1, 2, 0, 0, 2, 4, 2],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1],
+        ],
+        &[0; 11],
+    );
+}
+
+/// A task branch that holds a merge: the base branch merged into it by
+/// somebody else, fetched by a refresh, and published over.
+fn publish_over_a_merge(run: &Run) {
+    let shared = managed_with_a_store(run);
+    let seed = run.path("seed");
+    let task = create_task(run, &shared);
+    std::fs::write(task.join("record.md"), "# Record\n\nBefore the merge.\n").unwrap();
+    store_file(run, &task, "model.bin", b"the first model\0\r\n");
+    let first = run.workspace(&task, &["publish", "-m", "Publish before the merge"]);
+    assert_eq!(first["status"], "pushed");
+
+    std::fs::write(seed.join("plain.txt"), "plain\n").unwrap();
+    run.commit_seed("Add a plain file");
+    run.git(&seed, &["fetch", "-q", "origin"]);
+    run.git(
+        &seed,
+        &["checkout", "-q", "-b", "merging", "origin/codex/twin-task"],
+    );
+    let trailer = format!("Workspace-Task: {TASK}");
+    let merge = ["merge", "-q", "--no-ff", "-m", "Merge main", "-m", &trailer];
+    run.git(&seed, &[&merge[..], &["main"]].concat());
+    run.git(&seed, &["push", "-q", "origin", "merging:codex/twin-task"]);
+    run.git(&seed, &["checkout", "-q", "main"]);
+
+    let refreshed = run.workspace(&shared, &["refresh"]);
+    assert_eq!(refreshed["status"], "updated", "{refreshed}");
+    store_file(run, &task, "model.bin", b"the second model\0\r\n");
+    run.workspace(&task, &["plan"]);
+    let second = run.workspace(&task, &["publish", "-m", "Publish after the merge"]);
+    assert_eq!(second["status"], "pushed");
+    assert!(versions(&second).contains(&2), "{second}");
+}
+
+#[test]
+fn a_task_branch_with_a_merge_is_published_alike() {
+    let compared = compare("sha1", Home::Empty, publish_over_a_merge);
+    // The refresh names the paths the merge of the base branch changed.
+    compared.assert_walks(
+        [
+            &[0, 0, 0, 4, 0, 0, 2, 4],
+            &[0, 0, 0, 0, 1, 0, 0, 0],
+            &[0, 0, 0, 2, 0, 0, 2, 4],
+            &[0, 0, 0, 0, 0, 0, 1, 2],
+        ],
+        &[0; 8],
+    );
+}
+
+/// A base tree with a submodule entry, which a later commit of the base
+/// branch moves: a refresh over that commit and two publications.
+fn publish_beside_a_submodule(run: &Run) {
+    let (_, seed) = run.fixture();
+    run.workspace(&seed, &["manage"]);
+    let base = run.git(&seed, &["rev-parse", "HEAD"]);
+    let entry = format!("160000,{},vendored", base.trim());
+    // With its directory there, `git add -A` keeps the entry.
+    std::fs::create_dir(seed.join("vendored")).unwrap();
+    run.git(&seed, &["update-index", "--add", "--cacheinfo", &entry]);
+    run.commit_seed("Add workspace policy and a submodule");
+    let shared = run.clone_shared();
+
+    std::fs::write(seed.join("plain.txt"), "plain\n").unwrap();
+    let moved = run.git(&seed, &["rev-parse", "HEAD"]);
+    let entry = format!("160000,{},vendored", moved.trim());
+    run.git(&seed, &["update-index", "--cacheinfo", &entry]);
+    run.commit_seed("Move the submodule");
+    let refreshed = run.workspace(&shared, &["refresh"]);
+    assert_eq!(refreshed["status"], "updated", "{refreshed}");
+
+    let task = create_task(run, &shared);
+    std::fs::write(task.join("record.md"), "# Record\n\nBeside a submodule.\n").unwrap();
+    let first = run.workspace(&task, &["publish", "-m", "Publish beside a submodule"]);
+    assert_eq!(first["status"], "pushed");
+    std::fs::write(task.join("result.txt"), "two\n").unwrap();
+    let second = run.workspace(&task, &["publish", "-m", "Publish it again"]);
+    assert_eq!(second["status"], "pushed");
+}
+
+#[test]
+fn a_base_tree_with_a_submodule_is_refreshed_and_published_over_alike() {
+    let compared = compare("sha1", Home::Empty, publish_beside_a_submodule);
+    // The refresh over the submodule that moved names its paths with
+    // `git`, which may hide that entry; the task's own comparisons do
+    // not reach it.
+    compared.assert_walks(
+        [
+            &[0, 0, 0, 4, 4],
+            &[0, 1, 0, 0, 0],
+            &[0, 0, 0, 2, 4],
+            &[0, 0, 0, 0, 2],
+        ],
+        &[0, 1, 0, 0, 0],
+    );
+}
 
 fn create_task(run: &Run, shared: &Path) -> PathBuf {
     run.workspace(
@@ -653,6 +911,15 @@ fn a_task_is_created_and_published_twice_alike() {
     assert!(pushed.iter().all(|line| line.ends_with("\tupdate by push")));
     // One update for the new branch and two for each publication.
     assert_eq!(compared.counts(&["update-ref"]), [5, 0, 0]);
+    compared.assert_walks(
+        [
+            &[0, 0, 4, 4, 2],
+            &[0; 5],
+            &[0, 0, 2, 4, 2],
+            &[0, 0, 0, 2, 1],
+        ],
+        &[0; 5],
+    );
 }
 
 fn publish_infrastructure(run: &Run) {
@@ -877,6 +1144,17 @@ fn a_refresh_moves_the_branch_and_rolls_it_back_alike() {
     assert_eq!(compared.counts(&["update-ref"]), [7, 0, 0]);
     assert_eq!(compared.counts(&STORED), [3, 0, 0]);
     assert_eq!(compared.counts(&["remote", "get-url"]), [2, 0, 0]);
+    // Each refresh names the paths that changed; the one that is rolled
+    // back names them too.
+    compared.assert_walks(
+        [
+            &[0, 0, 0, 0, 0, 4, 0, 0],
+            &[0, 1, 0, 0, 0, 0, 1, 1],
+            &[0, 0, 0, 0, 0, 2, 0, 0],
+            &[0; 8],
+        ],
+        &[0; 8],
+    );
 }
 
 const SOURCE: &str = "20260712-120000-completed";
