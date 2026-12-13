@@ -379,13 +379,14 @@ fn the_rules_of_the_product_are_answered_where_case_is_not_folded() {
     }
 }
 
-/// The library body exists and is compared, and no caller reaches it yet.
+/// The library answers for a user who chose no backend, and `git` for one
+/// who chose `git`.
 #[test]
-fn ignore_rules_stay_with_git_by_default() {
+fn ignore_rules_are_answered_by_the_library_by_default() {
     if !alone!() {
         return;
     }
-    assert!(!super::super::MOVED.contains(&Helper::IgnoreRules));
+    assert!(super::super::MOVED.contains(&Helper::IgnoreRules));
     let ground = Ground::new("sha1");
     let (repo, _) = ground.repo(false, &[(".gitignore", b"x\n")]);
     let ask = |choice| {
@@ -399,8 +400,10 @@ fn ignore_rules_stay_with_git_by_default() {
         assert_eq!(lines, [Some(1), None]);
         taken
     };
-    let unmoved = Route::Subprocess("the query has not moved");
-    assert_eq!(ask(Choice::Default), [(Helper::IgnoreRules, unmoved)]);
+    assert_eq!(
+        ask(Choice::Default),
+        [(Helper::IgnoreRules, Route::Library)]
+    );
     let chosen = Route::Subprocess("the git backend is chosen");
     assert_eq!(ask(Choice::Subprocess), [(Helper::IgnoreRules, chosen)]);
     assert_eq!(

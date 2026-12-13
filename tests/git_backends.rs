@@ -1475,3 +1475,57 @@ fn a_publication_under_a_stale_lock_is_refused_as_git_refuses_it() {
     // Only the refused update is left to `git`.
     assert_eq!(compared.counts(&["update-ref"]), [4, 1, 1]);
 }
+
+fn ignored_content(run: &Run, shared: &Path) {
+    let task = create_task(run, shared);
+    std::fs::write(task.join("record.md"), "# Record\n\nA result.\n").unwrap();
+    std::fs::write(task.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(task.join("debug.log"), "hidden by the task's own rule\n").unwrap();
+    let planned = run.workspace(&task, &["plan"]);
+    assert_eq!(planned["ignored_entries"], 1, "{planned}");
+}
+
+fn plan_with_ignored_content(run: &Run) {
+    let shared = run.managed();
+    // Whatever `git init` found the file system to do.
+    run.git(&shared, &["config", "core.ignoreCase", "false"]);
+    ignored_content(run, &shared);
+}
+
+fn plan_with_ignored_content_as_cloned(run: &Run) {
+    let shared = run.managed();
+    ignored_content(run, &shared);
+}
+
+/// Whether `git init` finds that the file system of the tests folds case.
+fn folds_case() -> bool {
+    let directory = tempfile::tempdir().unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .arg(directory.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let config = std::fs::read_to_string(directory.path().join(".git/config")).unwrap();
+    config.to_lowercase().contains("ignorecase = true")
+}
+
+/// The `git` process that names the deciding rule of each path it reads.
+const RULES: [&str; 2] = ["check-ignore", "--stdin"];
+
+/// The rule that hides a file of a task is named by the library for a
+/// user who chose no backend, and by `git check-ignore` for one who chose
+/// `git`.
+#[test]
+fn a_plan_over_ignored_content_names_the_rule_without_git() {
+    let compared = compare("sha1", Home::Empty, plan_with_ignored_content);
+    // `manage`, the creation of the task, then the plan.
+    assert_eq!(compared.each(&RULES), [[0, 0, 1], [0, 0, 0], [0, 0, 0]]);
+    // The question `manage` asks about its private state stays with `git`.
+    assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1]);
+    // The root ignore file of the product holds a class with a capital
+    // letter, which the library leaves to `git` where case is folded.
+    let compared = compare("sha1", Home::Empty, plan_with_ignored_content_as_cloned);
+    let left = usize::from(folds_case());
+    assert_eq!(compared.counts(&RULES), [1, left, left]);
+}

@@ -230,6 +230,7 @@ const MOVED: &[Helper] = &[
     Helper::TreeChanges,
     Helper::ChangedPaths,
     Helper::HistoryChanges,
+    Helper::IgnoreRules,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
