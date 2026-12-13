@@ -19,6 +19,7 @@ const HIDDEN_SUBMODULE: &str = "a submodule change git may hide";
 const ODD_SELECTION: &str = "a selection git may match in its own way";
 const NAMED_FILE: &str = "a file has the name of a revision";
 const DEEP_TREE: &str = "a tree is too deep";
+const MANY_TREES: &str = "many trees";
 const ODD_TREE: &str = "a tree the library does not vouch for";
 const MISSING: &str = "the library does not find the object";
 const NO_REF: &str = "the library does not find the ref";
@@ -672,6 +673,10 @@ fn a_comparison_deeper_than_the_library_walks_is_left_to_git() {
     }
     let pair = |depth: usize| (chains[0][depth].as_str(), chains[1][depth].as_str());
     let (old, new) = pair(256);
+    // So many loose trees are `git`'s to read, however they are nested.
+    let many = Expect::Git(MANY_TREES);
+    assert_eq!(names(&repo, many, old, new).unwrap().len(), 1);
+    crate::git::COMPARED_TREES.set(Some(usize::MAX));
     for keep in [Changed::All, POINTERS] {
         let found = changes(&repo, Expect::Library, old, new, keep).unwrap();
         assert_eq!(found.len(), 1);
@@ -1167,6 +1172,59 @@ fn settings_a_comparison_reads_send_it_to_git_in_sha1() {
 fn settings_a_comparison_reads_send_it_to_git_in_sha256() {
     if alone!() {
         configured("sha256");
+    }
+}
+
+/// Past a number of trees the library reads no further tree that is a
+/// loose file: `git` reads those quicker. Out of a pack it reads on.
+#[test]
+fn a_comparison_of_many_loose_trees_is_left_to_git() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let (_directory, repo) = fresh(format);
+        primed(&repo);
+        let mut store = Store::new(&repo);
+        let files = |content: usize| -> Vec<(String, &'static str, usize)> {
+            let file = |d: usize| (format!("d{d}/f{d}.dvc"), "100644", content);
+            (0..6).map(file).collect()
+        };
+        let tree = |store: &mut Store, content: usize| {
+            let files = files(content);
+            let files: Vec<_> = files.iter().map(|(p, m, c)| (p.as_str(), *m, *c)).collect();
+            store_tree(store, &files)
+        };
+        let (old, new) = (tree(&mut store, 0), tree(&mut store, 1));
+        // Two roots and six directories on each side.
+        let ask = |most: usize, expect: Expect| {
+            crate::git::COMPARED_TREES.set(Some(most));
+            let all = changes(&repo, expect, &old, &new, Changed::All).unwrap();
+            let kept = changes(&repo, expect, &old, &new, POINTERS).unwrap();
+            let named = names(&repo, expect, &old, &new).unwrap();
+            crate::git::COMPARED_TREES.set(None);
+            assert_eq!(all, kept, "{format}");
+            assert_eq!(paths(&all), named, "{format}");
+            assert_eq!(named.len(), 6, "{format}");
+            named
+        };
+        let many = Expect::Git(MANY_TREES);
+        let found = ask(14, Expect::Library);
+        assert_eq!(ask(13, many), found, "{format}");
+        assert_eq!(ask(0, many), found, "{format}");
+        // The bound of a real comparison is far above this one.
+        assert_eq!(names(&repo, Expect::Library, &old, &new), Ok(found.clone()));
+        // One side packed: its trees are read on, the other side's are not.
+        let commits = store.commits(&[old.clone(), new.clone()]);
+        git(&repo, ["update-ref", "refs/heads/old", &commits[0]]);
+        git(&repo, ["repack", "-a", "-d", "-q"]);
+        git(&repo, ["prune-packed", "-q"]);
+        assert_eq!(ask(0, many), found, "{format}");
+        assert_eq!(ask(7, many), found, "{format}");
+        git(&repo, ["update-ref", "refs/heads/new", &commits[1]]);
+        git(&repo, ["repack", "-a", "-d", "-q"]);
+        git(&repo, ["prune-packed", "-q"]);
+        assert_eq!(ask(0, Expect::Library), found, "{format}");
     }
 }
 

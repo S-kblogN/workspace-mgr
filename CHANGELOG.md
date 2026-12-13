@@ -29,14 +29,16 @@ and require equal answers in equal order.
   and commits the library has read and checked. Where Git's answer is not
   the exact difference (commit dates that run backwards), the port gives
   Git's answer.
-- An answer is whole or it is Git's: a walk reads at most 512 commits and a
-  comparison descends at most 256 levels, and past either, or on a missing,
-  damaged or unusual object, `git` answers. An error is never read as "no
-  change". None of these answers authorizes a deletion.
+- An answer is whole or it is Git's: a walk reads at most 512 commits, a
+  comparison descends at most 256 levels and, past 256 trees, reads on
+  only from packs, and past any of these, or on a missing, damaged or
+  unusual object, `git` answers. An error is never read as "no change".
+  None of these answers authorizes a deletion.
 - `git` answers when: any key is set in the sections `diff` or `color`
   (except `color.ui` and `color.diff` with a plain switch word, `diff.tool`
-  and `diff.guitool`), for the walk also in `log`, `format` or `grep`;
-  `core.maxTreeDepth` or a promisor remote is set; a submodule entry moves,
+  and `diff.guitool`), for the walk also in `log`, `format`, `grep` or
+  `mailmap`, for `git diff-tree` also in `index`; `core.maxTreeDepth` or a
+  promisor remote is set; `core.hooksPath` has no value in any file; a submodule entry moves,
   appears or disappears among the compared paths (settings Git reads from
   `.gitmodules` and the index can hide it); the repository is shallow or
   has grafts or replace refs; a revision is not a full object ID (or, for

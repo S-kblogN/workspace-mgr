@@ -23,10 +23,14 @@ run independent computation or network requests concurrently.
   ask. A local read that the library answers starts no Git process, except
   that Git is asked once per repository and process whether it starts with
   the configuration it finds (one `rev-parse`). A ref update, a loose object
-  write, a config read and a remote URL start none either, except that Git is
-  asked once per repository and process for its configuration (one `config
-  --list`). The process counts of ref deletions, commits, index and work-tree
-  operations and network operations are unchanged.
+  write, a config read, a remote URL, a comparison of two trees
+  (`changed_paths`, `tree_changes`) and the replay of a branch's history
+  (`history_changes`) start none either, except that Git is asked once per
+  repository and process for its configuration (one `config --list`), and
+  that the first `tree_changes` of a process, and the first after the index
+  file changed, is one `git diff-tree`. The process counts of ref deletions,
+  commits, index and work-tree operations and network operations are
+  unchanged.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.
@@ -387,6 +391,29 @@ design and is in the library's average:
 The library reads and checks every tree whose ID differs, so its time
 grows with the number of changed directories; with loose objects and 60
 changed directories it is about a third faster than `git`, not ten times.
+A loose tree costs the library about twice what it costs `git`, and from
+about 300 of them (150 changed directories) the process `git` starts is
+made up for: unbounded, the library took 12 ms against 13 ms at 150
+changed loose directories, 23 ms against 19 ms at 300 and 48 ms against
+32 ms at 600. So a comparison reads 256 trees however they are stored and
+then leaves a loose one to `git`; a level that alone has more differing
+directories than that is handed over before they are read. One file
+changed in each of N directories of four files, 40 calls each, a later
+run on the same machine:
+
+| Comparison, time per call | `git`, loose | Default, loose | `git`, packed | Default, packed |
+| --- | --- | --- | --- | --- |
+| `changed_paths`, 60 directories | 10.0 ms | 5.2 ms | 7.1 ms | 0.65 ms |
+| `changed_paths`, 100 directories | 11.2 ms | 9.2 ms | 7.2 ms | 0.87 ms |
+| `changed_paths`, 150 directories | 13.0 ms | 15.1 ms (`git`) | 7.3 ms | 1.3 ms |
+| `changed_paths`, 300 directories | 20.6 ms | 20.2 ms (`git`) | 8.2 ms | 2.2 ms |
+| `changed_paths`, 600 directories | 32.6 ms | 32.6 ms (`git`) | 8.3 ms | 3.9 ms |
+| `tree_changes`, pointer suffixes, 600 directories | 31.3 ms | 33.8 ms (`git`) | 9.1 ms | 3.7 ms |
+
+Where the row says `git`, the library gave the comparison up and the time
+is Git's plus what the library had read: 1 to 2 ms here, where the root
+shows how wide the change is, and up to 256 loose trees (about 11 ms) when
+the changed directories are nested so that no single level shows it.
 
 `history_changes` over a branch of 5 and of 50 commits, two pointers
 changed in each, on a base of 2,400 pointers, 100 calls each:
@@ -395,6 +422,17 @@ changed in each, on a base of 2,400 pointers, 100 calls each:
 | --- | --- | --- | --- | --- |
 | 5 commits | 8.5 ms | 2.2 ms | 7.5 ms | 0.63 ms |
 | 50 commits | 21.2 ms | 13.7 ms | 8.7 ms | 3.0 ms |
+
+Longer ranges, 20 calls each, a later run on the same machine. With packed
+objects the library draws level with `git` at about 300 commits. A range
+of more than 506 commits is Git's: the library walks 512 commits, compares
+no tree before the walk is over, and then gives up, which costs the
+commits it read on top of Git's time.
+
+| Walk, time per call | `git`, loose | Default, loose | `git`, packed | Default, packed |
+| --- | --- | --- | --- | --- |
+| 300 commits | 89 ms | 68 ms | 14.4 ms | 16.8 ms |
+| 700 commits (answered by `git`) | 200 ms | 220 ms | 24.1 ms | 25.6 ms |
 
 `new_objects` has a library body and is answered by `git`, because of
 these numbers (100 calls each; the two forms are the ones a plan and a

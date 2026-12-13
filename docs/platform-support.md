@@ -80,18 +80,19 @@ prints, with these known differences, each avoided by
 - The commit-graph file is not read. A graph file that disagrees with the
   stored commits (a damaged file, or one left from other objects) changes
   what `git` walks, or makes it fail, and does not change the library's
-  answer, which comes from the commits. In tests of the range walk with a
-  damaged graph file `git` failed or answered differently in about one
-  case in eight.
+  answer, which comes from the commits. This holds for `history_changes`
+  as for the range walk. In tests of both with a damaged graph file `git`
+  failed or answered differently in about one case in eight.
 - A comparison of two trees is the library's only after `git` made one in
   the same process while the index file had its present size, times and
   inode. An index that became unreadable without any of these changing is
   not noticed; `git diff-tree` would fail on it.
 - Which configuration keys send a comparison or a walk to `git` was
-  measured with the keys Git 2.54.0 documents. The rule goes by section
-  (`diff`, `color`, `log`, `format`, `grep`), so a key of a later Git in
-  those sections is covered; a key elsewhere that changes these commands
-  would not be.
+  measured with the keys Git 2.54.0 documents, each with several values
+  and without a value, on a repository with an index file. The rule goes
+  by section (`diff`, `color`, `log`, `format`, `grep`, `mailmap`, and
+  `index` for `git diff-tree`), so a key of a later Git in those sections
+  is covered; a key elsewhere that changes these commands would not be.
 - `core.maxTreeDepth` sends these comparisons and walks to `git` wherever
   it is set. The tree reads of 0.8.17 (a tree entry, a listing, a file at
   a revision) follow it only from the repository's own config file: set in

@@ -457,6 +457,13 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// The most trees a comparison of this thread reads before it asks how
+    /// they are stored, for a test that passes the bound with few trees.
+    static COMPARED_TREES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// How many commits the last range walk of this thread read.
     static COMMITS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

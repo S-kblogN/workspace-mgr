@@ -1903,9 +1903,17 @@ struct Comparison<'a> {
     repo: &'a Repo,
     keep: Changed<'a>,
     trees: HashMap<gix::ObjectId, Rc<Vec<Entry>>>,
+    /// How many trees are read whatever way they are stored.
+    most: Option<usize>,
     zero: String,
     records: Vec<super::TreeChange>,
 }
+
+/// The most trees one comparison reads without asking how they are stored.
+/// Past it a tree that is a loose file is left to `git`, which reads such
+/// files quicker than the library: from about 300 of them the process it
+/// starts is made up for. Out of a pack the library stays ahead.
+const COMPARED_TREES: usize = 256;
 
 impl<'a> Comparison<'a> {
     /// `keep` has to be made of plain words: `git` reads other characters
@@ -1930,6 +1938,7 @@ impl<'a> Comparison<'a> {
             repo,
             keep,
             trees: HashMap::new(),
+            most: None,
             zero: "0".repeat(repo.hex_length()),
             records: Vec::new(),
         })
@@ -1970,9 +1979,48 @@ impl<'a> Comparison<'a> {
         if let Some(entries) = self.trees.get(&tree) {
             return Ok(Rc::clone(entries));
         }
+        if self.most.is_some_and(|most| self.trees.len() >= most) {
+            self.packed(&tree)?;
+        }
         let entries = Rc::new(self.repo.tree(tree)?);
         self.trees.insert(tree, Rc::clone(&entries));
         Ok(entries)
+    }
+
+    fn packed(&self, tree: &gix::oid) -> Answer<()> {
+        let header = gix::prelude::Header::try_header(&self.repo.inner.objects, tree)?;
+        match header {
+            Some(gix::odb::find::Header::Loose { .. }) => doubt(MANY_TREES),
+            _ => Ok(()),
+        }
+    }
+
+    /// Hands a comparison that is sure to pass the bound to `git` before
+    /// the trees below this level are read: every tree only one side has
+    /// here will be read.
+    fn foresee(&self, before: &[Entry], after: &[Entry]) -> Answer<()> {
+        let Some(most) = self.most else {
+            return Ok(());
+        };
+        let trees = |side: &[Entry]| -> HashSet<gix::ObjectId> {
+            let trees = side.iter().filter(|entry| entry.kind == EntryKind::Tree);
+            trees.map(|entry| entry.id).collect()
+        };
+        let (old, new) = (trees(before), trees(after));
+        let unread = |tree: &&gix::ObjectId| !self.trees.contains_key(*tree);
+        let count = old.symmetric_difference(&new).filter(unread).count();
+        if self.trees.len() + count <= most {
+            return Ok(());
+        }
+        // The first of them in the order of the new side, then of the old.
+        let sides = after.iter().map(|entry| (entry, &old));
+        let sides = sides.chain(before.iter().map(|entry| (entry, &new)));
+        for (entry, other) in sides {
+            if entry.kind == EntryKind::Tree && !other.contains(&entry.id) && unread(&&entry.id) {
+                return self.packed(&entry.id);
+            }
+        }
+        Ok(())
     }
 
     fn record(&mut self, old: Option<&Entry>, new: Option<&Entry>, status: char, path: &[u8]) {
@@ -2032,6 +2080,7 @@ impl<'a> Comparison<'a> {
             return doubt(DEEP_TREE);
         }
         let (before, after) = (self.entries(old)?, self.entries(new)?);
+        self.foresee(&before, &after)?;
         let (mut left, mut right) = (before.iter().peekable(), after.iter().peekable());
         loop {
             let order = match (left.peek(), right.peek()) {
@@ -2103,6 +2152,11 @@ impl Repo {
 
     fn compared(&self, old: &str, new: &str, keep: Changed<'_>) -> Answer<Vec<super::TreeChange>> {
         let mut comparison = Comparison::new(self, keep)?;
+        #[cfg(test)]
+        let most = super::COMPARED_TREES.get().unwrap_or(COMPARED_TREES);
+        #[cfg(not(test))]
+        let most = COMPARED_TREES;
+        comparison.most = Some(most);
         let (old, new) = (self.root_tree(old)?, self.root_tree(new)?);
         comparison.compare(Some(old), Some(new), &mut Vec::new(), 0)?;
         Ok(comparison.records)
@@ -2785,47 +2839,55 @@ impl Repo {
         let mut same: HashSet<gix::ObjectId> = HashSet::new();
         let mut merges: HashMap<gix::ObjectId, Vec<bool>> = HashMap::new();
         let mut changes: HashMap<gix::ObjectId, Vec<super::TreeChange>> = HashMap::new();
+        // What the walk decides is noted while it walks, and the trees are
+        // compared when it is over: a range too long for the library is
+        // then left to `git` before any tree is read.
+        type Noted = (
+            gix::ObjectId,
+            gix::ObjectId,
+            Vec<(Option<gix::ObjectId>, bool)>,
+        );
+        let mut noted: Vec<Noted> = Vec::new();
         let mut range = Range::new(self, &[tip], &[base])?;
         let walked = range.limit(|range, commit| {
             if !pruned {
                 return Ok(());
             }
             let tree = range.tree(&commit)?;
-            let parents = range.parents(&commit).to_vec();
-            if parents.len() < 2 {
-                let relevant = parents
-                    .first()
-                    .is_none_or(|parent| range.is_relevant(parent));
-                let old = match parents.first() {
-                    Some(parent) => {
-                        range.parse(parent)?;
-                        Some(range.tree(parent)?)
-                    }
-                    None => None,
-                };
-                let records = compare(old, tree)?;
-                if unchanged(&[relevant], &[records.is_empty()]) {
-                    same.insert(commit);
-                }
-                changes.insert(commit, records);
-                return Ok(());
+            let mut sides = Vec::new();
+            for parent in range.parents(&commit).to_vec() {
+                let relevant = range.is_relevant(&parent);
+                range.parse(&parent)?;
+                sides.push((Some(range.tree(&parent)?), relevant));
             }
-            let mut relevant = Vec::new();
-            let mut equal = Vec::new();
-            for parent in &parents {
-                relevant.push(range.is_relevant(parent));
-                range.parse(parent)?;
-                equal.push(compare(Some(range.tree(parent)?), tree)?.is_empty());
+            if sides.is_empty() {
+                sides.push((None, true));
             }
-            if unchanged(&relevant, &equal) {
-                same.insert(commit);
-            }
-            merges.insert(commit, equal);
+            noted.push((commit, tree, sides));
             Ok(())
         });
         #[cfg(test)]
         super::COMMITS_READ.set(range.history.read.get());
         walked?;
+        for (commit, tree, sides) in noted {
+            let relevant: Vec<bool> = sides.iter().map(|(_, relevant)| *relevant).collect();
+            if let [(old, _)] = sides[..] {
+                let records = compare(old, tree)?;
+                if unchanged(&relevant, &[records.is_empty()]) {
+                    same.insert(commit);
+                }
+                changes.insert(commit, records);
+                continue;
+            }
+            let mut equal = Vec::new();
+            for (old, _) in sides {
+                equal.push(compare(old, tree)?.is_empty());
+            }
+            if unchanged(&relevant, &equal) {
+                same.insert(commit);
+            }
+            merges.insert(commit, equal);
+        }
         // A parent excluded since may have been the one that differed.
         for commit in &range.taken {
             if let Some(equal) = merges.get(commit)

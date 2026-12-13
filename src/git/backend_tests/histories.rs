@@ -656,6 +656,16 @@ fn a_long_history_is_left_to_git() {
     assert_eq!(shown(long, &at(507), POINTERS), 254);
     let below = history(&repo, long, &root, &tip, POINTERS);
     assert_eq!(below, Ok(Vec::new()));
+
+    // The length is told before a tree is compared: a submodule at the
+    // tip, which is `git`'s to show, is not reached in a long range.
+    let entries = format!("160000 commit {tip}\ts.dvc\n");
+    let tree = git_fed(&repo, &["mktree", "--missing"], entries.as_bytes());
+    let top = Store::new(&repo).commit(&tree, &[&tip], FIRST_TIME + 700, "a submodule");
+    let hidden = Expect::Git(HIDDEN_SUBMODULE);
+    let told = |expect, base: &str| history(&repo, expect, &top, base, POINTERS).unwrap().len();
+    assert_eq!(told(hidden, &at(4)), 3);
+    assert_eq!(told(long, &root), 301);
 }
 
 /// The pairs asked of the fixture, with how many commits `git` shows

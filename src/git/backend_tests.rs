@@ -1274,6 +1274,9 @@ fn bench_backends() {
         }
     }
     bench_tree_comparisons();
+    for wide in [60, 150, 600] {
+        bench_wide_comparisons(wide);
+    }
     bench_object_listings();
     bench_ranges();
     bench_histories();
@@ -1349,6 +1352,57 @@ fn bench_tree_comparisons() {
                 );
             }
         }
+    }
+}
+
+/// Per-call times of a comparison in which one file changed in each of
+/// `wide` directories, the objects loose and then packed. Past its bound
+/// of loose trees the library hands the comparison to `git`, so the loose
+/// times show what that costs.
+fn bench_wide_comparisons(wide: usize) {
+    use std::fmt::Write as _;
+
+    use super::Changed;
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = init(directory.path(), "sha1");
+    git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
+    let mut script = String::new();
+    for commit in 0..2 {
+        write!(
+            script,
+            "commit refs/heads/main\ncommitter Lab <lab@example.invalid> {} +0000\n\
+             data 1\nc\n",
+            1_700_000_000 + commit
+        )
+        .unwrap();
+        for file in 0..wide * [4, 1][commit] {
+            let content = format!("content of {file} in commit {commit}\n");
+            let path = format!("d{:04}/f{:02}.dvc", file % wide, file / wide);
+            write!(
+                script,
+                "M 100644 inline {path}\ndata {}\n{content}",
+                content.len()
+            )
+            .unwrap();
+        }
+        script.push('\n');
+    }
+    git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
+    let old = git(&repo, ["rev-parse", "refs/heads/main~1"]);
+    let new = git(&repo, ["rev-parse", "refs/heads/main"]);
+    let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
+    for state in ["loose", "packed"] {
+        if state == "packed" {
+            git(&repo, ["gc", "-q", "--prune=now"]);
+        }
+        println!("-- sha1, {wide} changed directories, objects {state}");
+        race("changed_paths", [40, 40], |_| {
+            repo.changed_paths(&old, &new)
+        });
+        race("tree_changes of pointers", [40, 40], |_| {
+            repo.tree_changes(&old, &new, pointers)
+        });
     }
 }
 
@@ -1489,8 +1543,8 @@ fn bench_ranges() {
 }
 
 /// Per-call times of what the commits of a branch changed among the
-/// pointers: ranges of 5 and of 50 commits, two pointers changed in each,
-/// on a base of 2400 pointers, the objects loose and then packed.
+/// pointers: ranges of 5, 50, 300 and 700 commits, two pointers changed
+/// in each, on a base of 2400 pointers, the objects loose and then packed.
 fn bench_histories() {
     use std::fmt::Write as _;
 
@@ -1501,10 +1555,10 @@ fn bench_histories() {
         let repo = init(directory.path(), format);
         git(&repo, ["config", "fastimport.unpackLimit", "1000000"]);
         let mut script = String::new();
-        for commit in 0..=50usize {
+        for commit in 0..=700usize {
             let changed: Vec<usize> = match commit {
                 0 => (0..2400).collect(),
-                _ => vec![commit * 7, 1200 + commit * 11],
+                _ => vec![commit * 7 % 1200, 1200 + commit * 11 % 1200],
             };
             write!(
                 script,
@@ -1527,17 +1581,24 @@ fn bench_histories() {
         }
         git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
         let at = |back: usize| git(&repo, ["rev-parse", &format!("refs/heads/main~{back}")]);
-        let (base, five, fifty) = (at(50), at(45), at(0));
+        let (base, five, fifty) = (at(700), at(695), at(650));
+        let (many, long) = (at(400), at(0));
         let pointers = Changed::Ending(&[".dvc", ".wm-storage.json"]);
         for state in ["loose", "packed"] {
             if state == "packed" {
                 git(&repo, ["gc", "-q", "--prune=now"]);
             }
             println!("-- {format}, objects {state}");
-            for (label, tip) in [("5 commits", &five), ("50 commits", &fifty)] {
+            for (label, tip, calls) in [
+                ("5 commits", &five, 100),
+                ("50 commits", &fifty, 100),
+                ("300 commits", &many, 20),
+                // Longer than the library walks: `git`'s after the walk.
+                ("700 commits", &long, 20),
+            ] {
                 race(
                     &format!("history_changes, range of {label}"),
-                    [100, 100],
+                    [calls, calls],
                     |_| repo.history_changes(tip, &base, pointers),
                 );
             }

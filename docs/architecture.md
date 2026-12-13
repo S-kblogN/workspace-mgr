@@ -401,9 +401,11 @@ machine and the settings of whoever runs the tests decide nothing.
 
 ### Git's configuration
 
-A config read, a remote URL, and every write need values that may be set in
-any of Git's config files: the committer, `core.hooksPath`,
-`core.logAllRefUpdates`, `core.fsync`, `url.<base>.insteadOf`. The library
+A config read, a remote URL, every write, and every comparison of trees or
+walk of history need values that may be set in any of Git's config files:
+the committer, `core.hooksPath`, `core.logAllRefUpdates`, `core.fsync`,
+`url.<base>.insteadOf`, and for the comparisons and walks the keys listed
+under [Comparisons and walks made in the process](#comparisons-and-walks-made-in-the-process). The library
 does not work out which files Git reads. `git` is asked once, with `git config
 --null --list --show-origin --show-scope`, and every such value is taken from
 what it prints (`src/git/facts.rs`, which does not name `gix`). The answer is
@@ -605,7 +607,13 @@ answer, never a shortened list: 512 commits read by one walk (506 shown at
 most, because the walk reads past the range), 256 levels of trees, and
 4,000 trees read by one listing. A walk has to come down from the base to
 the tip when the tip is behind the base, so the 512 count the commits
-between them as well.
+between them as well. `history_changes` compares no tree before its walk
+is over, so a range that is too long costs the commits read and no more.
+`tree_changes` and `changed_paths` read 256 trees however they are stored;
+past that a tree stored as a loose file sends the comparison to `git`,
+which reads such files faster, and trees in packs are read on. A level
+that alone holds more differing directories than the bound leaves is
+handed over before the directories are read.
 
 An empty answer is positive knowledge: both trees were read wherever their
 IDs differ, and every commit the walk used was read. A missing object, an
@@ -617,12 +625,15 @@ of these four authorizes a deletion, and every caller stops on an error.
 
 - By configuration, read from Git's listing and judged by section, so that
   a key nobody measured goes to `git`. For all four: `core.maxTreeDepth`,
-  and `remote.<name>.promisor` or `partialclonefilter`. For the three that
+  a `core.hooksPath` without a value in any file (Git dies on it), and
+  `remote.<name>.promisor` or `partialclonefilter`. For the three that
   stand for `diff`, `diff-tree` and `log`: any key in the sections `diff`
   and `color`, except `color.ui` and `color.diff` with one of Git's switch
   words and `diff.tool` and `diff.guitool` with a value. For
-  `history_changes` also any key in `log`, `format` and `grep`. A setting
-  in the user's file sends only the helpers of that command to `git`.
+  `tree_changes` also any key in `index`, which `git diff-tree` reads with
+  the index. For `history_changes` also any key in `log`, `format`, `grep`
+  and `mailmap`. A setting in the user's file sends only the helpers of
+  that command to `git`.
 - `tree_changes` when `git` has not made such a comparison in this process
   while the index file was in its present state. `git diff-tree` reads the
   index before it compares and fails on one it cannot read, and the library
