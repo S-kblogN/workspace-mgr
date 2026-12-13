@@ -18,7 +18,7 @@ use crate::config::{
     installed_cli_version, require_supported_cli_at,
 };
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{Expected, GitRepo};
 use crate::hex::encode_lower;
 use crate::lock::RepositoryLock;
 use crate::manifest::{
@@ -38,8 +38,6 @@ use crate::s3_purge;
 use crate::scaffold::{product_ignore_rules, task_readme_directory_map};
 use crate::storage::{self, PLACEMENT_SUFFIX};
 use crate::storage_metadata::{self, DataStatus};
-
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -794,14 +792,14 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
     let local_ref = format!("refs/heads/{}", task.branch);
     let old_local_oid = repo.optional_oid(&local_ref)?;
     crate::archive_cancel::record_publication(&repo, &task, &archive_receipts, &commit_oid, false)?;
-    repo.run([
-        "update-ref",
-        "-m",
-        &format!("workspace-mgr publish for {}", task.task_id),
+    repo.update_ref(
         &local_ref,
         &commit_oid,
-        old_local_oid.as_deref().unwrap_or(ZERO_OID),
-    ])?;
+        old_local_oid
+            .as_deref()
+            .map_or(Expected::Absent, Expected::Value),
+        Some(&format!("workspace-mgr publish for {}", task.task_id)),
+    )?;
     let refspec = format!("{commit_oid}:refs/heads/{}", task.branch);
     repo.run(["push", "--porcelain", &task.remote, &refspec])?;
     let observed = repo
@@ -813,13 +811,12 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         )));
     }
     crate::archive_cancel::record_publication(&repo, &task, &archive_receipts, &commit_oid, true)?;
-    repo.run([
-        "update-ref",
-        "-m",
-        &format!("record push for {}", task.task_id),
+    repo.update_ref(
         &format!("refs/remotes/{}/{}", task.remote, task.branch),
         &commit_oid,
-    ])?;
+        Expected::Any,
+        Some(&format!("record push for {}", task.task_id)),
+    )?;
     let mut purge = s3_purge::purge_pending(&repo, &config, &task.remote)?;
     purge.queued = purge_candidates;
     if let Some((code, message)) = purge.warning() {
@@ -3164,8 +3161,7 @@ fn managed_since_fork_point(
 }
 
 fn stage_config_content(repo: &GitRepo, index: &Path, mode: &str, content: &str) -> Result<()> {
-    let blob = repo.run_bytes(["hash-object", "-w", "--stdin"], Some(content.as_bytes()))?;
-    let blob = String::from_utf8_lossy(&blob.stdout).trim().to_owned();
+    let blob = repo.write_blob(content.as_bytes())?;
     stage_config_entry(repo, index, mode, &blob)
 }
 

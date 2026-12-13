@@ -34,8 +34,8 @@ pub fn binding_ref(receipt: &Value) -> Result<String> {
 
 fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
     repo.validate_remote_name(remote)?;
-    let fetch = repo.run(["remote", "get-url", "--all", remote])?;
-    let push = repo.run(["remote", "get-url", "--push", "--all", remote])?;
+    let fetch = repo.remote_urls(remote, false, true)?;
+    let push = repo.remote_urls(remote, true, true)?;
     let fetch = fetch.stdout.lines().collect::<Vec<_>>();
     let push = push.stdout.lines().collect::<Vec<_>>();
     if fetch.len() != 1 || push != fetch {

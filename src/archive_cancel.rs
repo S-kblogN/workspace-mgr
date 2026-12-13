@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::archive_migration::RECEIPT_NAME;
 use crate::config::Config;
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{Expected, GitRepo};
 use crate::lock::RepositoryLock;
 use crate::manifest::{ResolvedTask, TaskKind};
 use crate::path::{allowed, reject_symlink_traversal, repo_path, resolved_under};
@@ -1087,7 +1087,7 @@ fn restore_branch(repo: &GitRepo, attempt: &mut Attempt) -> Result<()> {
         .all(|p| allowed(p, &[attempt.source.clone(), attempt.destination.clone()]))
     {
         if let Some(previous) = &attempt.previous_local {
-            repo.run(["update-ref", &reference, previous, &current])?;
+            repo.update_ref(&reference, previous, Expected::Value(&current), None)?;
         } else {
             repo.run(["update-ref", "-d", &reference, &current])?;
         }
@@ -1147,7 +1147,7 @@ fn restore_branch(repo: &GitRepo, attempt: &mut Attempt) -> Result<()> {
             attempt,
         )?;
         record_cancel_commit(repo, attempt, &commit)?;
-        repo.run(["update-ref", &reference, &commit, &current])?;
+        repo.update_ref(&reference, &commit, Expected::Value(&current), None)?;
     }
     Ok(())
 }

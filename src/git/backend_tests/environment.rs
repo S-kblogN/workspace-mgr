@@ -5,7 +5,7 @@
 
 use super::objects::{owned, write_blob};
 use super::*;
-use crate::git::{TreeEntry, TreeRecord};
+use crate::git::{Expected, TreeEntry, TreeRecord};
 
 pub(super) const STAGE: &str = "WORKSPACE_MGR_TEST_STAGE";
 const CASE: &str = "WORKSPACE_MGR_TEST_CASE";
@@ -17,8 +17,8 @@ type Found<T> = std::result::Result<T, String>;
 
 /// The repositories and files of one `Lab`, by name below one directory,
 /// so that a child process finds what its parent built.
-struct Stage {
-    base: PathBuf,
+pub(super) struct Stage {
+    pub(super) base: PathBuf,
     ids: BTreeMap<String, String>,
 }
 
@@ -107,26 +107,35 @@ impl Stage {
         }
     }
 
-    fn id(&self, name: &str) -> String {
+    pub(super) fn id(&self, name: &str) -> String {
         self.ids[name].clone()
     }
 
-    fn path(&self, name: &str) -> String {
+    pub(super) fn path(&self, name: &str) -> String {
         text(&self.base.join(name)).to_owned()
     }
 
-    fn repo(&self, name: &str) -> GitRepo {
+    pub(super) fn repo(&self, name: &str) -> GitRepo {
         GitRepo::at(self.base.join(name))
     }
 }
 
-type Variables = fn(&Stage) -> Vec<(&'static str, String)>;
+pub(super) type Variables = fn(&Stage) -> Vec<(&'static str, String)>;
 
 /// In the process the test runs alone in: builds a stage per object format
 /// and runs the test again for each case, with the variables of the case
 /// and nothing else that `git` reads from the environment or from the
 /// user's files. In such a run: the stage and the name of the case.
 fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
+    staged_in(module_path!(), name, cases)
+}
+
+/// [`staged`] for a test of another module.
+pub(super) fn staged_in(
+    module: &str,
+    name: &str,
+    cases: &[(&str, Variables)],
+) -> Option<(Stage, String)> {
     if let Some(base) = std::env::var_os(STAGE) {
         let case = std::env::var(CASE).unwrap();
         return Some((Stage::load(Path::new(&base)), case));
@@ -141,7 +150,12 @@ fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
                 if !environment.iter().any(|(name, _)| *name == "HOME") {
                     environment.push(("HOME", stage.path("home/empty")));
                 }
-                environment.push(("XDG_CONFIG_HOME", stage.path("home/empty/none")));
+                if !environment
+                    .iter()
+                    .any(|(name, _)| *name == "XDG_CONFIG_HOME")
+                {
+                    environment.push(("XDG_CONFIG_HOME", stage.path("home/empty/none")));
+                }
                 environment.push((STAGE, stage.path("")));
                 environment.push((CASE, (*case).to_owned()));
                 environment
@@ -157,7 +171,7 @@ fn staged(name: &str, cases: &[(&str, Variables)]) -> Option<(Stage, String)> {
             })
             .collect();
         let borrowed: Vec<&[(&str, &str)]> = borrowed.iter().map(Vec::as_slice).collect();
-        assert!(!rerun_apart_marked(module_path!(), name, &borrowed, STAGE));
+        assert!(!rerun_apart_marked(module, name, &borrowed, STAGE));
     }
     None
 }
@@ -691,5 +705,73 @@ fn the_library_starts_no_git_process() {
             asked += 1;
         }
         assert_eq!(asked, 4);
+
+        // The same for what the library reads from the listing of the
+        // configuration and for what it writes: `git` lists once, and no
+        // question or write after that starts it again.
+        let repo = lab.copy("written");
+        git(&repo, ["remote", "add", "o", "https://e.invalid/o"]);
+        let unasked = begun(&trace);
+        let filemode = |repo: &GitRepo| {
+            let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
+            Ok(read.stdout)
+        };
+        ask(true, &repo, Expect::Library, filemode).unwrap();
+        let before = (begun(&trace), lines(&starts));
+        assert!(before.0 > unasked, "{format}");
+        let (second, third) = (lab.id("second").to_owned(), lab.id("third").to_owned());
+        let turn = std::cell::Cell::new(false);
+        type Step<'a> = &'a dyn Fn(&GitRepo) -> Result<String>;
+        let steps: [(&str, Step<'_>); 7] = [
+            ("config", &|repo| {
+                let name = repo.config_read(ConfigForm::Text, "user.name")?;
+                Ok(name.stdout)
+            }),
+            ("fetch url", &|repo| {
+                Ok(repo.remote_urls("o", false, true)?.stdout)
+            }),
+            ("push url", &|repo| {
+                Ok(repo.remote_urls("o", true, true)?.stdout)
+            }),
+            ("id", &|repo| {
+                repo.hash_object("blob", b"not stored\n", false)
+            }),
+            ("object", &|repo| {
+                repo.hash_object("blob", b"stored by the one asked\n", true)
+            }),
+            ("blob", &|repo| repo.write_blob(b"stored as a blob\n")),
+            ("ref", &|repo| {
+                let moved = if turn.replace(!turn.get()) {
+                    &third
+                } else {
+                    &second
+                };
+                repo.update_ref("refs/heads/moved", moved, Expected::Any, Some("moved"))?;
+                Ok(moved.clone())
+            }),
+        ];
+        let mut answers = Vec::new();
+        for (step, query) in steps {
+            answers.push(ask(true, &repo, Expect::Library, query).unwrap());
+            let after = (begun(&trace), lines(&starts));
+            assert_eq!(after, before, "{format} {step}");
+        }
+        assert_eq!(answers[1], "https://e.invalid/o\n");
+        assert_eq!(git(&repo, ["rev-parse", "refs/heads/moved"]), answers[6]);
+        // By `git`, each is a process of its own.
+        for (step, query) in steps {
+            let before = begun(&trace);
+            with_backend(Choice::Subprocess, || query(&repo)).unwrap();
+            assert_eq!(begun(&trace) - before, 1, "{format} {step}");
+        }
     }
+}
+
+/// The `git` processes the trace has seen begin.
+fn begun(trace: &Path) -> usize {
+    let events = fs::read_to_string(trace).unwrap_or_default();
+    events
+        .lines()
+        .filter(|line| line.contains("\"event\":\"start\""))
+        .count()
 }

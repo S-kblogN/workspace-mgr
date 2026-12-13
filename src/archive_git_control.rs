@@ -2,12 +2,10 @@
 //!
 //! A bare blob remains readable for older claims. New claims use a parentless
 //! commit with exactly one regular control file, without the task tree/index.
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::git::GitRepo;
-use crate::process::run_bytes;
 
 pub(crate) const FILE_NAME: &str = "workspace-mgr-control.json";
 const IDENTITY: &str = "workspace-mgr <archive-control@workspace-mgr.invalid> 0 +0000";
@@ -24,22 +22,7 @@ fn valid_oid(oid: &str) -> bool {
 }
 
 fn hash(repo_path: &Path, kind: &str, bytes: &[u8], write: bool) -> Result<String> {
-    let mut args = vec![
-        "--no-replace-objects",
-        "hash-object",
-        "--no-filters",
-        "-t",
-        kind,
-    ];
-    if write {
-        args.push("-w");
-    }
-    args.push("--stdin");
-    let output = run_bytes("git", args, repo_path, &BTreeMap::new(), Some(bytes), true)?;
-    let oid = String::from_utf8(output.stdout)
-        .map_err(|_| Error::message("archive Git control hash is not UTF-8"))?
-        .trim()
-        .to_owned();
+    let oid = GitRepo::at(repo_path).hash_object(kind, bytes, write)?;
     if !valid_oid(&oid) {
         return Err(Error::message(
             "invalid archive Git control object identity",
@@ -146,6 +129,7 @@ pub(crate) fn read_body(repo_path: &Path, oid: &str) -> Result<String> {
 pub(crate) mod tests {
     use super::*;
     use crate::process::{run, run_with};
+    use std::collections::BTreeMap;
     use std::fs;
 
     #[cfg(unix)]

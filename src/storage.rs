@@ -8,7 +8,7 @@ use walkdir::WalkDir;
 
 use crate::config::{Config, StorageTarget};
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{ConfigForm, GitRepo};
 use crate::manifest::{ResolvedTask, one_line, published_history_path, published_task_paths};
 use crate::path::{allowed, reject_symlink_traversal, relative_to, repo_path, resolved_under};
 use crate::policy::{AUTO_S3_ABOVE_BYTES, RECOMMENDED_S3_MINIMUM_BYTES, TASK_MANIFEST_NAME};
@@ -1377,11 +1377,8 @@ pub(crate) fn archived_lfs_entries(
                     .unwrap_or("unspecified");
                 let mut configured = false;
                 for kind in ["clean", "process"] {
-                    let output = repo.run_unchecked([
-                        "config",
-                        "--get",
-                        &format!("filter.{filter}.{kind}"),
-                    ])?;
+                    let output =
+                        repo.config_read(ConfigForm::Text, &format!("filter.{filter}.{kind}"))?;
                     configured |= output.success() && !output.stdout.trim().is_empty();
                 }
                 if !configured {
@@ -1397,7 +1394,7 @@ pub(crate) fn archived_lfs_entries(
         {
             use std::os::unix::fs::PermissionsExt;
             if repo
-                .run_unchecked(["config", "--bool", "core.filemode"])?
+                .config_read(ConfigForm::Bool, "core.filemode")?
                 .stdout
                 .trim()
                 != "false"
@@ -1981,7 +1978,7 @@ fn validate_unignored(
         "--work-tree".to_owned(),
         shadow.path().to_string_lossy().into_owned(),
     ];
-    let excludes = repo.run_unchecked(["config", "--path", "--get", "core.excludesFile"])?;
+    let excludes = repo.config_read(ConfigForm::Path, "core.excludesFile")?;
     if excludes.success() && !excludes.stdout.trim().is_empty() {
         let configured = Path::new(excludes.stdout.trim());
         let absolute = if configured.is_absolute() {

@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::process::{
@@ -10,6 +10,7 @@ use crate::process::{
 
 #[cfg(test)]
 mod backend_tests;
+mod facts;
 mod library;
 
 #[derive(Debug, Clone)]
@@ -112,6 +113,11 @@ enum Helper {
     MergeBase,
     Directories,
     Discover,
+    ConfigRead,
+    ObjectId,
+    ObjectWrite,
+    RefUpdate,
+    RemoteUrls,
     #[cfg(test)]
     Probe,
 }
@@ -134,6 +140,11 @@ const MOVED: &[Helper] = &[
     Helper::MergeBase,
     Helper::Directories,
     Helper::Discover,
+    Helper::ConfigRead,
+    Helper::ObjectId,
+    Helper::ObjectWrite,
+    Helper::RemoteUrls,
+    Helper::RefUpdate,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +218,16 @@ impl FileState {
     fn of(file: &Path) -> Option<Option<Self>> {
         let found = match fs::metadata(file) {
             Ok(found) => found,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+            // A file below something that is not a directory does not
+            // exist either, as for `git`.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some(None);
+            }
             Err(_) => return None,
         };
         #[cfg(unix)]
@@ -223,6 +243,24 @@ impl FileState {
             #[cfg(not(unix))]
             path: file.to_path_buf(),
         }))
+    }
+
+    /// Whether the file was last written and last changed at `moment` or
+    /// before.
+    fn unchanged_since(&self, moment: std::time::SystemTime) -> bool {
+        #[cfg(unix)]
+        let changed = {
+            let (_, _, seconds, nanoseconds) = self.identity;
+            match (u64::try_from(seconds), u32::try_from(nanoseconds)) {
+                (Ok(seconds), Ok(nanoseconds)) => std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::new(seconds, nanoseconds)),
+                _ => None,
+            }
+        };
+        #[cfg(not(unix))]
+        let changed = self.modified;
+        matches!((self.modified, changed), (Some(modified), Some(changed))
+            if modified <= moment && changed <= moment)
     }
 }
 
@@ -241,6 +279,28 @@ fn user_config_files() -> Vec<PathBuf> {
     files
 }
 
+/// How `git config` is to read a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigForm {
+    /// `--get`: the value as it stands.
+    Text,
+    /// `--bool`: `true` or `false`.
+    Bool,
+    /// `--path --get`: a path, with `~` expanded.
+    Path,
+}
+
+/// What a ref has to hold for an update to take place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expected<'a> {
+    /// Whatever it holds, or nothing.
+    Any,
+    /// The ref does not exist.
+    Absent,
+    /// This object id.
+    Value(&'a str),
+}
+
 /// Who answered a query; for `git`, the library's reason to stand back.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +314,63 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<Choice>> = const { std::cell::Cell::new(None) };
     static ROUTES: std::cell::RefCell<Option<Vec<(Helper, Route)>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once on the file of an object the library wrote, before the
+    /// reading that confirms it.
+    static AFTER_OBJECT_WRITE: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_object_write(file: &Path) {
+    if let Some(spoil) = AFTER_OBJECT_WRITE.take() {
+        spoil(file);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once with the root while the library holds the locks of a ref
+    /// update, before it looks at the ref again.
+    static AFTER_REF_LOCKS: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_ref_locks(root: &Path) {
+    if let Some(meddle) = AFTER_REF_LOCKS.take() {
+        meddle(root);
+    }
+}
+
+#[cfg(test)]
+type RefUpdateHook = std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Run once with the root when the library has looked at everything
+    /// and is about to take the locks of a ref update.
+    static BEFORE_REF_LOCKS: RefUpdateHook = const { std::cell::RefCell::new(None) };
+    /// Run once with the root while the library holds the locks of a ref
+    /// update and has found nothing against writing it.
+    static BEFORE_REF_COMMIT: RefUpdateHook = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_ref_locks(root: &Path) {
+    if let Some(meddle) = BEFORE_REF_LOCKS.take() {
+        meddle(root);
+    }
+}
+
+#[cfg(test)]
+fn before_ref_commit(root: &Path) {
+    if let Some(pause) = BEFORE_REF_COMMIT.take() {
+        pause(root);
+    }
 }
 
 /// Runs `body` with `choice` in place of the environment's, on this thread.
@@ -569,7 +686,8 @@ impl GitRepo {
     /// Answers `helper` from the library when the backend choice allows it
     /// and the library is sure, and from `git` otherwise. A doubt is not an
     /// answer: every error, and every absent ref or object, is the one `git`
-    /// gives.
+    /// gives. A new helper keeps its `git` body, gets a comparison test on
+    /// equal repositories, and enters `MOVED` last.
     fn decide<T>(
         &self,
         helper: Helper,
@@ -651,6 +769,326 @@ impl GitRepo {
             taken.insert(state);
         }
         Ok(())
+    }
+
+    /// [`Self::route`] for a query that is answered from `git`'s own
+    /// listing of its configuration.
+    fn route_facts<T>(
+        &self,
+        helper: Helper,
+        purpose: library::Purpose,
+        library: impl FnOnce(&library::Repo, &facts::Facts) -> library::Answer<T>,
+        subprocess: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.decide(
+            helper,
+            || {
+                let repo = library::Repo::open(&self.root, purpose)?;
+                let facts = self.facts(&repo)?;
+                let answer = library(&repo, &facts)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                Ok(answer)
+            },
+            subprocess,
+        )
+    }
+
+    /// [`Self::decide`] for a write. The library either does all of it or
+    /// has a doubt before its first byte, and then `git` does all of it;
+    /// so everything that can doubt is asked before `library` runs. What
+    /// the library began and could not finish is an error made by `failed`,
+    /// and `git` is not run after it. A body added here must return a
+    /// doubt only while it has written nothing, and `Outcome::Failed` from
+    /// then on.
+    fn route_write<T>(
+        &self,
+        helper: Helper,
+        purpose: library::Purpose,
+        library: impl FnOnce(&library::Repo, &facts::Facts) -> library::Answer<library::Outcome<T>>,
+        failed: impl FnOnce(String) -> Error,
+        subprocess: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.decide(
+            helper,
+            || {
+                let repo = library::Repo::open(&self.root, purpose)?;
+                self.git_starts(&repo)?;
+                repo.no_replace_refs()?;
+                let facts = self.facts(&repo)?;
+                Ok(match library(&repo, &facts)? {
+                    library::Outcome::Done(value) => Ok(value),
+                    library::Outcome::Failed(text) => Err(failed(text)),
+                })
+            },
+            || Ok(subprocess()),
+        )?
+    }
+
+    /// `git`'s listing of its configuration for the repository the library
+    /// has opened. `git` is asked once for each state of the configuration
+    /// files and again when one of them changes.
+    fn facts(&self, repo: &library::Repo) -> library::Answer<Arc<facts::Facts>> {
+        type Watched = Vec<(PathBuf, Option<FileState>)>;
+        type Kept = HashMap<PathBuf, (Watched, library::Answer<Arc<facts::Facts>>)>;
+        static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
+
+        let mut files = repo.config_files();
+        files.extend(user_config_files());
+        // Taken before `git` reads the files: a change in between leaves
+        // the old state here, and the next call asks again.
+        let fixed: Option<Watched> = files
+            .iter()
+            .map(|file| Some((file.clone(), FileState::of(file)?)))
+            .collect();
+        let kept = KEPT.get_or_init(Mutex::default);
+        if let (Some(fixed), Ok(kept)) = (&fixed, kept.lock())
+            && let Some((watched, facts)) = kept.get(&self.root)
+            && watched.starts_with(fixed)
+            && watched[fixed.len()..]
+                .iter()
+                .all(|(file, state)| FileState::of(file).as_ref() == Some(state))
+        {
+            return facts.clone();
+        }
+        let asked = std::time::SystemTime::now();
+        let facts = match facts::Facts::ask(&self.root) {
+            Ok(facts) => Arc::new(facts),
+            Err(doubt) => {
+                // Kept as well, or every call would ask `git` for the
+                // listing and then for the answer. What made the listing
+                // unusable is in one of the fixed files or reached from
+                // them; a doubt kept for too long only sends calls to
+                // `git`.
+                if let (Some(fixed), Ok(mut kept)) = (fixed, kept.lock()) {
+                    kept.insert(self.root.clone(), (fixed, Err(doubt)));
+                }
+                return Err(doubt);
+            }
+        };
+        // A file `git` found by itself is looked at only now. That it was
+        // in this state when `git` read it is known when it has not been
+        // touched for longer than a file system's clock is coarse.
+        let settled = asked.checked_sub(std::time::Duration::from_secs(2));
+        let real = |file: &Path| file.canonicalize().ok();
+        let known: Vec<PathBuf> = files.iter().filter_map(|file| real(file)).collect();
+        let watched = fixed.zip(settled).and_then(|(mut watched, settled)| {
+            for origin in facts.origins() {
+                if known.contains(&real(&origin)?) {
+                    continue;
+                }
+                let state = FileState::of(&origin)??;
+                if !state.unchanged_since(settled) {
+                    return None;
+                }
+                watched.push((origin, Some(state)));
+            }
+            Some(watched)
+        });
+        if let Ok(mut kept) = kept.lock() {
+            match watched {
+                Some(watched) => kept.insert(self.root.clone(), (watched, Ok(Arc::clone(&facts)))),
+                None => kept.remove(&self.root),
+            };
+        }
+        Ok(facts)
+    }
+
+    /// What `git config` prints for `key` read as `form`, with its exit
+    /// code: 1 for a key that is not set.
+    pub(crate) fn config_read(&self, form: ConfigForm, key: &str) -> Result<CommandOutput> {
+        self.route_facts(
+            Helper::ConfigRead,
+            // No object is read, so replace refs change nothing.
+            library::Purpose::Unreplaced,
+            |_, facts| {
+                let found = match form {
+                    ConfigForm::Text => facts.text(key)?,
+                    ConfigForm::Bool => facts.boolean(key)?.map(|value| value.to_string()),
+                    ConfigForm::Path => facts.path(key)?,
+                };
+                Ok(CommandOutput {
+                    code: i32::from(found.is_none()),
+                    stdout: found.map(|value| value + "\n").unwrap_or_default(),
+                    stderr: String::new(),
+                })
+            },
+            || self.config_read_git(form, key),
+        )
+    }
+
+    /// What `git remote get-url [--push] [--all] <remote>` prints: the
+    /// URLs `git` fetches from or pushes to, a line each, the first only
+    /// without `all`.
+    pub(crate) fn remote_urls(&self, remote: &str, push: bool, all: bool) -> Result<CommandOutput> {
+        self.route_facts(
+            Helper::RemoteUrls,
+            // No object is read, so replace refs change nothing.
+            library::Purpose::Unreplaced,
+            |repo, facts| {
+                Ok(CommandOutput {
+                    code: 0,
+                    stdout: Self::remote_urls_printed(repo, facts, remote, push, all)?,
+                    stderr: String::new(),
+                })
+            },
+            || self.run(Self::remote_urls_args(remote, push, all)),
+        )
+    }
+
+    /// [`Self::remote_urls`] as the bytes `git` writes, run where the
+    /// checkout is.
+    pub(crate) fn remote_urls_bytes(&self, remote: &str, push: bool, all: bool) -> Result<Vec<u8>> {
+        self.route_facts(
+            Helper::RemoteUrls,
+            library::Purpose::Unreplaced,
+            |repo, facts| {
+                Self::remote_urls_printed(repo, facts, remote, push, all).map(String::into_bytes)
+            },
+            || {
+                let args = Self::remote_urls_args(remote, push, all);
+                Ok(run_bytes("git", args, &self.root, &BTreeMap::new(), None, true)?.stdout)
+            },
+        )
+    }
+
+    fn remote_urls_args(remote: &str, push: bool, all: bool) -> Vec<&str> {
+        let mut args = vec!["remote", "get-url"];
+        if push {
+            args.push("--push");
+        }
+        if all {
+            args.push("--all");
+        }
+        args.push(remote);
+        args
+    }
+
+    fn remote_urls_printed(
+        repo: &library::Repo,
+        facts: &facts::Facts,
+        remote: &str,
+        push: bool,
+        all: bool,
+    ) -> library::Answer<String> {
+        let urls = facts.remote_urls(remote, push, repo.common_dir())?;
+        let printed = if all { urls.len() } else { 1 };
+        Ok(urls
+            .iter()
+            .take(printed)
+            .map(|url| format!("{url}\n"))
+            .collect())
+    }
+
+    /// The id of `bytes` as an object of `kind`, which is stored when
+    /// `write` is set: no filter, no index, replace refs ignored.
+    pub(crate) fn hash_object(&self, kind: &str, bytes: &[u8], write: bool) -> Result<String> {
+        if write {
+            self.route_write(
+                Helper::ObjectWrite,
+                library::Purpose::Unreplaced,
+                |repo, facts| repo.write_object(kind, bytes, facts),
+                Error::message,
+                || self.hash_object_git(kind, bytes, true),
+            )
+        } else {
+            self.route(
+                Helper::ObjectId,
+                library::Purpose::Unreplaced,
+                |repo| repo.object_id(kind, bytes),
+                || self.hash_object_git(kind, bytes, false),
+            )
+        }
+    }
+
+    fn hash_object_git(&self, kind: &str, bytes: &[u8], write: bool) -> Result<String> {
+        let mut args = vec![
+            "--no-replace-objects",
+            "hash-object",
+            "--no-filters",
+            "-t",
+            kind,
+        ];
+        if write {
+            args.push("-w");
+        }
+        args.push("--stdin");
+        let output = run_bytes("git", args, &self.root, &BTreeMap::new(), Some(bytes), true)?;
+        Ok(String::from_utf8(output.stdout)
+            .map_err(|_| Error::message("archive Git control hash is not UTF-8"))?
+            .trim()
+            .to_owned())
+    }
+
+    /// Stores `bytes` as a blob and gives its id.
+    pub(crate) fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+        self.route_write(
+            Helper::ObjectWrite,
+            library::Purpose::Unreplaced,
+            |repo, facts| repo.write_object("blob", bytes, facts),
+            Error::message,
+            || self.write_blob_git(bytes),
+        )
+    }
+
+    fn write_blob_git(&self, bytes: &[u8]) -> Result<String> {
+        let output = self.run_bytes(["hash-object", "-w", "--stdin"], Some(bytes))?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Sets the ref `name` to the object `new` when it holds what is
+    /// `expected`, with `message` in its reflog.
+    pub(crate) fn update_ref(
+        &self,
+        name: &str,
+        new: &str,
+        expected: Expected<'_>,
+        message: Option<&str>,
+    ) -> Result<()> {
+        self.route_write(
+            Helper::RefUpdate,
+            library::Purpose::Replaced,
+            |repo, facts| repo.update_ref(name, new, expected, message, facts),
+            // The class and the exit code `git` gives a ref it could not
+            // write, so callers tell it as before.
+            |text| Error::Command {
+                command: "git".to_owned(),
+                code: 128,
+                detail: format!("fatal: update_ref failed for ref '{name}': {text}"),
+            },
+            || self.update_ref_git(name, new, expected, message),
+        )
+    }
+
+    fn update_ref_git(
+        &self,
+        name: &str,
+        new: &str,
+        expected: Expected<'_>,
+        message: Option<&str>,
+    ) -> Result<()> {
+        let mut args = vec!["update-ref"];
+        if let Some(message) = message {
+            args.extend(["-m", message]);
+        }
+        args.extend([name, new]);
+        // Forty digits in every object format: where ids are longer `git`
+        // refuses the value, as it always did for these callers.
+        let absent = "0".repeat(40);
+        match expected {
+            Expected::Any => {}
+            Expected::Absent => args.push(&absent),
+            Expected::Value(old) => args.push(old),
+        }
+        self.run(args).map(drop)
+    }
+
+    fn config_read_git(&self, form: ConfigForm, key: &str) -> Result<CommandOutput> {
+        match form {
+            ConfigForm::Text => self.run_unchecked(["config", "--get", key]),
+            ConfigForm::Bool => self.run_unchecked(["config", "--bool", key]),
+            ConfigForm::Path => self.run_unchecked(["config", "--path", "--get", key]),
+        }
     }
 
     #[cfg(test)]
@@ -2430,6 +2868,13 @@ mod tests {
 
     const MARK: &str = "WORKSPACE_MGR_TEST_RERUN";
 
+    /// The value of a variable that a rerun is to be started without.
+    pub(super) const UNSET: &str = "\0unset";
+
+    /// The file that tells a home made by [`rerun_apart_with`] from the
+    /// home of whoever runs the tests.
+    pub(super) const TEST_HOME: &str = ".workspace-mgr-test-home";
+
     /// [`rerun_with`] in processes that inherit no `GIT_` variable and no
     /// backend choice and find no configuration of a user, so the outcome
     /// does not depend on who runs the tests. The configuration of the
@@ -2479,12 +2924,18 @@ mod tests {
                 }
                 command.env("HOME", home.path());
                 command.env("XDG_CONFIG_HOME", home.path().join("none"));
+                // The zone of the machine may be one the library does not
+                // vouch for, and then `git` would make every ref update.
+                command.env("TZ", "UTC");
+                fs::write(home.path().join(TEST_HOME), "").unwrap();
             }
-            let output = command
-                .env(mark, "1")
-                .envs(environment.iter().copied())
-                .output()
-                .unwrap();
+            command.env(mark, "1").envs(environment.iter().copied());
+            for (variable, value) in environment.iter() {
+                if *value == UNSET {
+                    command.env_remove(variable);
+                }
+            }
+            let output = command.output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success() && stdout.contains("1 passed"),

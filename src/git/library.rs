@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use super::facts::Facts;
+
 /// Why the library does not answer. It is never shown to the user: the answer
 /// and any error then come from `git`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct Doubt(pub(super) &'static str);
 
 impl<E: std::error::Error> From<E> for Doubt {
@@ -244,6 +246,11 @@ impl Repo {
         ]
     }
 
+    /// The directory the repository shares with its linked checkouts.
+    pub(super) fn common_dir(&self) -> &Path {
+        self.inner.common_dir()
+    }
+
     pub(super) fn hex_length(&self) -> usize {
         self.inner.object_hash().len_in_hex()
     }
@@ -375,6 +382,25 @@ impl Repo {
         Ok(Ok(()))
     }
 
+    /// The object directories of the repository, when every pack in them
+    /// passes the checks `git` makes when it opens one.
+    fn sound_packs(&self) -> Answer<Vec<PathBuf>> {
+        let store = self.inner.objects.store_ref();
+        let mut directories = vec![store.path().to_path_buf()];
+        directories.extend(store.alternate_db_paths()?);
+        let hash = self.inner.object_hash();
+        let unsound = self.packs_unsound.get_or_init(|| {
+            directories
+                .iter()
+                .find_map(|directory| packs_are_sound(&directory.join("pack"), hash).err())
+                .map(|doubt| doubt.0)
+        });
+        match unsound {
+            Some(reason) => doubt(reason),
+            None => Ok(directories),
+        }
+    }
+
     fn vouch_content(&self, id: &gix::oid, kind: gix::objs::Kind, data: &[u8]) -> Answer<()> {
         self.vouch(id, kind, data.len() as u64, Some(data))
     }
@@ -394,18 +420,7 @@ impl Repo {
         size: u64,
         data: Option<&[u8]>,
     ) -> Answer<()> {
-        let store = self.inner.objects.store_ref();
-        let mut directories = vec![store.path().to_path_buf()];
-        directories.extend(store.alternate_db_paths()?);
-        let unsound = self.packs_unsound.get_or_init(|| {
-            directories
-                .iter()
-                .find_map(|directory| packs_are_sound(&directory.join("pack"), id.kind()).err())
-                .map(|doubt| doubt.0)
-        });
-        if let Some(reason) = unsound {
-            return doubt(reason);
-        }
+        let directories = self.sound_packs()?;
         let hex = id.to_hex().to_string();
         let header = format!("{} {size}\0", kind_name(kind));
         let Some(length) = usize::try_from(size)
@@ -446,6 +461,204 @@ impl Repo {
             return doubt("the content does not hash to the id");
         }
         Ok(())
+    }
+}
+
+const CHECKED_INPUT: &str = "an object git checks before it takes it";
+const LARGE_WRITE: &str = "a large object to write";
+const STORED_ELSEWHERE: &str = "the object is in a pack or in a borrowed store";
+const UNWRITTEN: &str = "the library cannot write the object";
+const UNFRESHENED: &str = "the library cannot freshen the object";
+
+/// Far below the size from which `git` writes a blob into a pack.
+const LARGEST_WRITE: usize = 32 * 1024 * 1024;
+
+/// What the library did with a write it had begun. A doubt is for before
+/// the first byte only: once the library writes, `git` is not asked to do
+/// the same again.
+pub(super) enum Outcome<T> {
+    Done(T),
+    /// Why what was written cannot be reported as done.
+    Failed(String),
+}
+
+/// `<name> <<email>> <seconds> <zone>` in the one form `git` takes without
+/// a complaint whatever its version.
+fn plain_ident(ident: &[u8]) -> bool {
+    let Some((name, rest)) = split_at_text(ident, b" <") else {
+        return false;
+    };
+    let Some((email, rest)) = split_at_text(rest, b"> ") else {
+        return false;
+    };
+    let Some((seconds, zone)) = split_at_text(rest, b" ") else {
+        return false;
+    };
+    let named = |byte: &u8| byte.is_ascii_alphanumeric() || b"._ -".contains(byte);
+    let mailed = |byte: &u8| byte.is_ascii_alphanumeric() || b"._@-".contains(byte);
+    !name.is_empty()
+        && name.iter().all(named)
+        && name[0] != b' '
+        && name[name.len() - 1] != b' '
+        && !email.is_empty()
+        && email.iter().all(mailed)
+        && !seconds.is_empty()
+        && seconds.len() <= 12
+        && seconds.iter().all(u8::is_ascii_digit)
+        && (seconds[0] != b'0' || seconds.len() == 1)
+        && zone.len() == 5
+        && matches!(zone[0], b'+' | b'-')
+        && zone[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn split_at_text<'a>(bytes: &'a [u8], mark: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let at = bytes.windows(mark.len()).position(|part| part == mark)?;
+    Some((&bytes[..at], &bytes[at + mark.len()..]))
+}
+
+/// The kind of an object `git hash-object` takes as it is. `git` checks a
+/// tree and a commit as `fsck` does, in strict mode, and those checks
+/// differ between its versions; one shape of each is known to pass: a tree
+/// of one regular file with a plain name, and a commit without parents
+/// that has nothing but a tree, an author, a committer and a message.
+fn hashable(kind: &str, bytes: &[u8], hex: usize) -> Answer<gix::objs::Kind> {
+    let raw = hex / 2;
+    match kind {
+        "blob" => Ok(gix::objs::Kind::Blob),
+        "tree" => {
+            let entry = bytes.strip_prefix(b"100644 ").and_then(|rest| {
+                let end = rest.iter().position(|byte| *byte == 0)?;
+                Some((&rest[..end], &rest[end + 1..]))
+            });
+            match entry {
+                Some((name, id))
+                    if name.first().is_some_and(u8::is_ascii_alphanumeric)
+                        && name
+                            .iter()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
+                        && id.len() == raw
+                        && id.iter().any(|byte| *byte != 0) =>
+                {
+                    Ok(gix::objs::Kind::Tree)
+                }
+                _ => doubt(CHECKED_INPUT),
+            }
+        }
+        "commit" => {
+            let mut rest = bytes;
+            let mut line = |start: &[u8]| {
+                let line = rest.strip_prefix(start)?;
+                let end = line.iter().position(|byte| *byte == b'\n')?;
+                rest = &line[end + 1..];
+                Some(&line[..end])
+            };
+            let (tree, author, committer) = (line(b"tree "), line(b"author "), line(b"committer "));
+            let message = rest.strip_prefix(b"\n");
+            match (tree, author, committer, message) {
+                (Some(tree), Some(author), Some(committer), Some(message))
+                    if lower_hex(tree, hex)
+                        && tree.iter().any(|byte| *byte != b'0')
+                        && plain_ident(author)
+                        && plain_ident(committer)
+                        && !message.contains(&0) =>
+                {
+                    Ok(gix::objs::Kind::Commit)
+                }
+                _ => doubt(CHECKED_INPUT),
+            }
+        }
+        _ => doubt(CHECKED_INPUT),
+    }
+}
+
+impl Repo {
+    /// The id `git hash-object -t <kind>` gives the bytes.
+    pub(super) fn object_id(&self, kind: &str, bytes: &[u8]) -> Answer<String> {
+        let kind = hashable(kind, bytes, self.hex_length())?;
+        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes)?;
+        Ok(id.to_hex().to_string())
+    }
+
+    /// Stores the bytes as a loose object, as `git hash-object -w` does
+    /// where it neither syncs nor packs what it writes.
+    pub(super) fn write_object(
+        &self,
+        kind: &str,
+        bytes: &[u8],
+        facts: &Facts,
+    ) -> Answer<Outcome<String>> {
+        let kind = hashable(kind, bytes, self.hex_length())?;
+        if bytes.len() > LARGEST_WRITE {
+            return doubt(LARGE_WRITE);
+        }
+        facts.unsynced()?;
+        facts.own_store_settings(&self.inner.common_dir().join("config"))?;
+        // What would keep the object from being read back is asked first.
+        self.sound_packs()?;
+        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes)?;
+        let hex = id.to_hex().to_string();
+        match gix::prelude::Header::try_header(&self.inner.objects, &id)? {
+            None => {
+                // The library writes a temporary file and renames it, so
+                // after an error the object is not there and `git` may
+                // write it.
+                let written = gix::objs::Write::write_buf(&self.inner.objects, kind, bytes);
+                let Ok(written) = written else {
+                    return doubt(UNWRITTEN);
+                };
+                #[cfg(test)]
+                super::after_object_write(
+                    &self
+                        .inner
+                        .objects
+                        .store_ref()
+                        .path()
+                        .join(&hex[..2])
+                        .join(&hex[2..]),
+                );
+                let unreadable = || {
+                    Outcome::Failed(format!(
+                        "object {hex} written by the Git library cannot be read back"
+                    ))
+                };
+                if written != id {
+                    return Ok(unreadable());
+                }
+                Ok(match self.read(id) {
+                    Ok((found, stored)) if found == kind && stored == bytes => Outcome::Done(hex),
+                    _ => unreadable(),
+                })
+            }
+            // `git` gives an object it is asked to write again the time
+            // of now, which keeps it from a prune that has begun.
+            Some(gix::odb::find::Header::Loose { .. }) => {
+                let own = self.inner.objects.store_ref().path();
+                let file = own.join(&hex[..2]).join(&hex[2..]);
+                match file.symlink_metadata() {
+                    Ok(entry) if entry.is_file() => {}
+                    _ => return doubt(STORED_ELSEWHERE),
+                }
+                // What `git` says of a file that does not hold the object
+                // is for `git` to say.
+                match self.read(id)? {
+                    (found, stored) if found == kind && stored == bytes => {}
+                    _ => return doubt(UNFRESHENED),
+                }
+                // The file is read-only; its owner may still set its times.
+                let Ok(opened) = std::fs::File::open(&file) else {
+                    return doubt(UNFRESHENED);
+                };
+                let now = std::time::SystemTime::now();
+                let times = std::fs::FileTimes::new()
+                    .set_accessed(now)
+                    .set_modified(now);
+                if opened.set_times(times).is_err() {
+                    return doubt(UNFRESHENED);
+                }
+                Ok(Outcome::Done(hex))
+            }
+            Some(_) => doubt(STORED_ELSEWHERE),
+        }
     }
 }
 
@@ -848,6 +1061,413 @@ impl Repo {
             }
         }
         Ok(Some(branch.to_owned()))
+    }
+}
+
+const REF_NAMESPACE: &str = "a ref outside refs/heads and refs/remotes";
+const ODD_ID: &str = "an object id git reads in its own way";
+const SHORT_ZERO: &str = "git takes forty zeros for an absent ref";
+const ODD_MESSAGE: &str = "a reflog message git would rewrite or refuse";
+const HOOK: &str = "a reference-transaction hook";
+const NOT_FOR_A_BRANCH: &str = "a branch holds a commit only";
+const SYMBOLIC: &str = "the ref is symbolic";
+const UNEXPECTED: &str = "the ref does not hold what is expected";
+const HEAD_CHAIN: &str = "HEAD reaches the ref through another symbolic ref";
+const HEAD_STATE: &str = "the state of HEAD cannot be told";
+const IN_THE_WAY: &str = "a file or a directory is in the way of the ref";
+const PACKED_IN_THE_WAY: &str = "a packed ref is in the way of the ref";
+const LOCKED: &str = "a lock file of the ref store exists";
+const UNLOCKED: &str = "the library cannot lock the ref";
+const HEAD_CHANGED: &str = "HEAD changed while the ref was locked";
+const REF_CHANGED: &str = "the ref changed before it was locked";
+const CLOCK: &str = "the clock is before 1970";
+const SAME_THROUGH_HEAD: &str = "HEAD names the ref, which holds the value already";
+const UNREADY_LOG: &str = "a reflog of HEAD or of its branch is not there to append to";
+const EMPTY_TOP: &str = "no loose ref keeps the directory of the refs";
+const MANY_PACKED_REFS: &str = "a large packed-refs file";
+
+/// The library reads the packed refs in full, twice for an update and once
+/// of that under the locks; `git` searches the file in place. Above this
+/// size the library is the slower one and holds the locks for longer.
+pub(super) const LARGEST_PACKED_REFS: u64 = 1024 * 1024;
+
+/// A message `git` writes into a reflog as it is given: `git` turns every
+/// run of white space into one space, cuts the ends and refuses an empty
+/// message.
+fn plain_message(message: &str) -> bool {
+    !message.is_empty()
+        && !message.starts_with(' ')
+        && !message.ends_with(' ')
+        && !message.contains("  ")
+        && message.bytes().all(|byte| byte >= 0x20 && byte != 0x7f)
+}
+
+/// The paths above `path` and below `base`, the nearest first.
+fn parents<'a>(path: &'a Path, base: &'a Path) -> impl Iterator<Item = &'a Path> {
+    path.ancestors()
+        .skip(1)
+        .take_while(move |parent| *parent != base && parent.starts_with(base))
+}
+
+fn lock_of(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+fn missing(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Where an update of one ref writes.
+struct Way {
+    /// The loose file of the ref and the file of its reflog, each with the
+    /// directory `git` keeps such files below.
+    files: [(PathBuf, PathBuf); 2],
+    /// The reflogs that have to be there already.
+    appended: Vec<PathBuf>,
+    locks: Vec<PathBuf>,
+}
+
+impl Way {
+    /// Whether the two files can be written where they belong: neither is
+    /// a directory, also an empty one that `git` would remove, and nothing
+    /// above them is a file. For an update through `HEAD` both reflogs
+    /// are files that can be opened: the library appends to the one of
+    /// `HEAD` first and `git` to the one of the branch, so where the
+    /// second cannot be written they would leave different lines behind.
+    fn is_clear(&self) -> Answer<()> {
+        for log in &self.appended {
+            let is_file = log.symlink_metadata().is_ok_and(|entry| entry.is_file());
+            if !is_file || std::fs::OpenOptions::new().append(true).open(log).is_err() {
+                return doubt(UNREADY_LOG);
+            }
+        }
+        for (file, base) in &self.files {
+            match file.symlink_metadata() {
+                Ok(entry) if entry.is_file() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return doubt(IN_THE_WAY),
+            }
+            for parent in parents(file, base) {
+                match parent.symlink_metadata() {
+                    Ok(entry) if entry.is_dir() => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return doubt(IN_THE_WAY),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a file keeps the directory `top`, which is above the ref
+    /// file, from becoming empty. The library removes the directories that
+    /// are empty once it gives up a lock, up to `refs`; `git` always keeps
+    /// `refs/heads` and `refs/remotes`. So one of the directories from the
+    /// ref file up to `top` has to hold something that is not on the way
+    /// to the ref file, or the ref file itself.
+    fn is_kept(&self, top: &Path) -> Answer<()> {
+        let (ref_file, _) = &self.files[0];
+        // Compared without case: a file system may fold it.
+        let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+        let mut below: Option<String> = None;
+        for directory in ref_file.ancestors().skip(1) {
+            let holds_another = std::fs::read_dir(directory).is_ok_and(|entries| {
+                entries
+                    .into_iter()
+                    .any(|entry| entry.is_ok_and(|entry| Some(folded(&entry.file_name())) != below))
+            });
+            if holds_another {
+                return Ok(());
+            }
+            if directory == top {
+                break;
+            }
+            below = directory.file_name().map(folded);
+        }
+        doubt(EMPTY_TOP)
+    }
+
+    /// Whether no lock is held or left behind. What `git` says of one is
+    /// for `git` to say, and it goes on where the library would wait.
+    fn is_unlocked(&self) -> Answer<()> {
+        match self.locks.iter().all(|lock| missing(lock)) {
+            true => Ok(()),
+            false => doubt(LOCKED),
+        }
+    }
+}
+
+impl Repo {
+    /// Makes the next question about a ref read the files again.
+    fn forget_refs(&self) {
+        self.packed.replace(None);
+        self.missed.borrow_mut().clear();
+    }
+
+    /// The id the ref of exactly this name holds, `None` when there is no
+    /// such ref. A symbolic ref is a doubt.
+    fn direct(&self, name: &str) -> Answer<Option<String>> {
+        match self.loose(name)? {
+            Some(Loose::Id(id)) => {
+                self.packed_refs_are_sound()?;
+                Ok(Some(id))
+            }
+            Some(Loose::Symbolic(_)) => doubt(SYMBOLIC),
+            None => self.packed(name),
+        }
+    }
+
+    /// The library creates `refs/x/y` beside a packed `refs/x` and the
+    /// other way round; `git` refuses both.
+    fn no_packed_ref_in_the_way(&self, name: &str) -> Answer<()> {
+        let packed = self.packed_since(0)?;
+        let hex = self.hex_length();
+        let below = format!("{name}/");
+        let at = packed
+            .records
+            .partition_point(|record| packed.name(*record, hex) < below.as_bytes());
+        let first_below = packed.records.get(at);
+        if first_below.is_some_and(|record| packed.name(*record, hex).starts_with(below.as_bytes()))
+        {
+            return doubt(PACKED_IN_THE_WAY);
+        }
+        let mut above = name;
+        while let Some((parent, _)) = above.rsplit_once('/') {
+            if packed.find(parent.as_bytes(), hex).is_some() {
+                return doubt(PACKED_IN_THE_WAY);
+            }
+            above = parent;
+        }
+        Ok(())
+    }
+
+    /// Sets the ref `name` to `new` when it holds what is `expected`, as
+    /// `git update-ref` does where it runs no hook, syncs nothing and
+    /// writes the reflog by its default rule. Everything `git` would
+    /// refuse, or do in a way of its own, is found before the first byte
+    /// is written and is a doubt, so the refusal is the one of `git`.
+    pub(super) fn update_ref(
+        &self,
+        name: &str,
+        new: &str,
+        expected: super::Expected<'_>,
+        message: Option<&str>,
+        facts: &Facts,
+    ) -> Answer<Outcome<()>> {
+        use super::Expected;
+        use gix::refs::Target;
+        use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+
+        // Elsewhere `git` writes no reflog, or one the library would not.
+        if !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/") {
+            return doubt(REF_NAMESPACE);
+        }
+        ref_name(name)?;
+        let hex = self.hex_length();
+        // `git` also takes short ids and names of revisions, and reads an
+        // id of zeros as "no ref".
+        let full = |id: &str| lower_hex(id.as_bytes(), hex) && id.bytes().any(|byte| byte != b'0');
+        if !full(new) {
+            return doubt(ODD_ID);
+        }
+        match expected {
+            Expected::Value(old) if !full(old) => return doubt(ODD_ID),
+            Expected::Absent if hex != 40 => return doubt(SHORT_ZERO),
+            _ => {}
+        }
+        if message.is_some_and(|message| !plain_message(message)) {
+            return doubt(ODD_MESSAGE);
+        }
+        let common = self.inner.common_dir();
+        facts.plain_ref_log()?;
+        facts.unsynced()?;
+        facts.default_locks()?;
+        facts.own_store_settings(&common.join("config"))?;
+        let (committer, email) = facts.committer()?;
+        facts.zone()?;
+        // `git` runs the hook, or says that it is not executable.
+        facts.no_configured_hooks()?;
+        if !missing(&facts.hooks(common)?.join("reference-transaction")) {
+            return doubt(HOOK);
+        }
+        match std::fs::metadata(self.inner.refs.packed_refs_path()) {
+            Ok(file) if file.len() <= LARGEST_PACKED_REFS => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return doubt(MANY_PACKED_REFS),
+        }
+        let id = self.id(new)?;
+        let (kind, _) = self.read(id)?;
+        if name.starts_with("refs/heads/") && kind != gix::objs::Kind::Commit {
+            return doubt(NOT_FOR_A_BRANCH);
+        }
+        // `git` also writes the reflog of `HEAD` when `HEAD` names the
+        // ref. The library does that for an update addressed to `HEAD`,
+        // and then it is the library that reads which ref `HEAD` names.
+        // The state of the file is taken before it is read here and
+        // compared once `HEAD` is locked: unchanged, both read the same.
+        let own = self.inner.git_dir();
+        let head_file = own.join("HEAD");
+        let Some(head_state) = super::FileState::of(&head_file) else {
+            return doubt(HEAD_STATE);
+        };
+        let through_head = match self.loose("HEAD")? {
+            Some(Loose::Symbolic(target)) if target == name => true,
+            Some(Loose::Symbolic(_)) => match self.chain("HEAD")? {
+                End::Symbolic(last) if last == name => return doubt(HEAD_CHAIN),
+                _ => false,
+            },
+            Some(Loose::Id(_)) => false,
+            None => return doubt(NO_REF),
+        };
+
+        let ref_file = self.loose_path(name);
+        let logs = common.join("logs");
+        let log_file = logs.join(name);
+        let packed_lock = lock_of(&self.inner.refs.packed_refs_path());
+        let mut way = Way {
+            locks: vec![packed_lock, lock_of(&ref_file)],
+            appended: Vec::new(),
+            files: [(ref_file, common.join("refs")), (log_file.clone(), logs)],
+        };
+        if through_head {
+            way.locks.push(lock_of(&head_file));
+            way.appended = vec![own.join("logs/HEAD"), log_file];
+        }
+        way.is_clear()?;
+        way.is_unlocked()?;
+        let heads = name.starts_with("refs/heads/");
+        way.is_kept(&common.join(if heads { "refs/heads" } else { "refs/remotes" }))?;
+
+        // Through `HEAD`, `git` notes in the reflog of `HEAD` also an
+        // update to the value the branch has; the library notes nothing.
+        let holds = |found: Option<String>, otherwise: &'static str| {
+            let expected = match expected {
+                Expected::Any => true,
+                Expected::Absent => found.is_none(),
+                Expected::Value(old) => found.as_deref() == Some(old),
+            };
+            if !expected {
+                return doubt(otherwise);
+            }
+            if through_head && found.as_deref() == Some(new) {
+                return doubt(SAME_THROUGH_HEAD);
+            }
+            Ok(())
+        };
+        holds(self.direct(name)?, UNEXPECTED)?;
+        self.no_packed_ref_in_the_way(name)?;
+
+        let previous = match expected {
+            Expected::Any => PreviousValue::Any,
+            Expected::Absent => PreviousValue::MustNotExist,
+            Expected::Value(old) => PreviousValue::MustExistAndMatch(Target::Object(self.id(old)?)),
+        };
+        let Ok(edited) = gix::refs::FullName::try_from(if through_head { "HEAD" } else { name })
+        else {
+            return doubt(NOT_A_REF);
+        };
+        let edit = RefEdit {
+            change: Change::Update {
+                log: LogChange {
+                    mode: RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: message.unwrap_or_default().into(),
+                },
+                expected: previous,
+                new: Target::Object(id),
+            },
+            name: edited,
+            deref: through_head,
+        };
+        #[cfg(test)]
+        super::before_ref_locks(&self.root);
+        // The library takes the lock of the packed refs first, then the
+        // one of `HEAD`, then the one of the ref; `git` takes them the
+        // other way round. Waiting for one while holding another, the two
+        // could keep each other out until both give up. So a lock that is
+        // not free at once is left to `git`, which waits in its order.
+        let at_once = gix::lock::acquire::Fail::Immediately;
+        let Ok(transaction) = self
+            .inner
+            .refs
+            .transaction()
+            .prepare([edit], at_once, at_once)
+        else {
+            return doubt(UNLOCKED);
+        };
+        #[cfg(test)]
+        super::after_ref_locks(&self.root);
+
+        // The locks are held and nothing is written. The library compared
+        // the ref with what is expected; it is compared once more here, by
+        // the reading `git` and the library share, because the library
+        // takes an existing ref of the new value for an absent one, reads
+        // a broken file as none, and looks for no packed ref in the way.
+        let locked = || -> Answer<String> {
+            if super::FileState::of(&head_file).as_ref() != Some(&head_state) {
+                return doubt(HEAD_CHANGED);
+            }
+            self.forget_refs();
+            holds(self.direct(name)?, REF_CHANGED)?;
+            self.no_packed_ref_in_the_way(name)?;
+            way.is_clear()?;
+            let zone = facts.zone()?;
+            let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+                return doubt(CLOCK);
+            };
+            Ok(format!("{} {zone}", now.as_secs()))
+        };
+        let time = match locked() {
+            Ok(time) => time,
+            Err(reason) => {
+                // Removes the locks and nothing else.
+                drop(transaction);
+                return Err(reason);
+            }
+        };
+
+        #[cfg(test)]
+        super::before_ref_commit(&self.root);
+
+        // From here on `git` is not asked: the library has begun to write.
+        let signature = gix::actor::SignatureRef {
+            name: committer.as_str().into(),
+            email: email.as_str().into(),
+            time: &time,
+        };
+        match transaction.commit(signature) {
+            Ok(edits) => {
+                let written = edits.iter().map(|edit| edit.name.as_bstr().to_string());
+                let meant: &[&str] = if through_head {
+                    &["HEAD", name]
+                } else {
+                    &[name]
+                };
+                if written.clone().eq(meant.iter().copied()) {
+                    Ok(Outcome::Done(()))
+                } else {
+                    let written: Vec<String> = written.collect();
+                    Ok(Outcome::Failed(format!(
+                        "the Git library wrote {}",
+                        written.join(", ")
+                    )))
+                }
+            }
+            // The ref file is renamed last. Whether it was is read, not
+            // concluded from the error.
+            Err(error) => {
+                self.forget_refs();
+                match self.direct(name) {
+                    Ok(Some(found)) if found == new => Ok(Outcome::Done(())),
+                    _ => {
+                        let causes: Vec<String> =
+                            error.iter_errors().map(|cause| cause.to_string()).collect();
+                        Ok(Outcome::Failed(causes.join(": ").replace('\n', " ")))
+                    }
+                }
+            }
+        }
     }
 }
 

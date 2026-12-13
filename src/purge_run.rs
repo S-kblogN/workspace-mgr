@@ -282,8 +282,8 @@ impl PurgeRun {
     /// comes from a remote that pushes would not reach.
     fn ask(&self, repo: &GitRepo) -> Result<RemoteRefs> {
         self.validate_remote(repo)?;
-        let fetch = repo.run(["remote", "get-url", "--all", &self.remote])?;
-        let push = repo.run(["remote", "get-url", "--push", "--all", &self.remote])?;
+        let fetch = repo.remote_urls(&self.remote, false, true)?;
+        let push = repo.remote_urls(&self.remote, true, true)?;
         if fetch.stdout.lines().count() != 1 || fetch.stdout != push.stdout {
             return Err(Error::message(
                 "archive coordination requires one identical verified Git fetch and push destination",
