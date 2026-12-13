@@ -856,8 +856,9 @@ fn a_user_s_settings_for_a_command_send_only_that_command_to_git() {
             assert_eq!(walks.paths.map(|paths| paths.len()), Ok(PATHS), "{at}");
             assert_eq!(walks.projected.map(|objects| objects.len()), Ok(2), "{at}");
         }
-        // `git` refuses the trees below the second level.
-        "tree-depth" => {
+        // `git` refuses the trees below the second level, if it knows
+        // the key.
+        "tree-depth" if git_at_least(2, 43) => {
             let refused = walks.texts.unwrap_err();
             assert!(
                 refused.contains("exceeded maximum allowed tree depth"),

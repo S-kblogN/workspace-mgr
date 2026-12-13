@@ -861,6 +861,16 @@ const KEYS: [(&str, &str, bool); 26] = [
     ("remote.x.promisor", "true", true),
 ];
 
+/// Whether the `git` of this machine reads `key`. The tables were measured
+/// with Git 2.54; a `git` from before a key ignores any value of it.
+pub(super) fn known_to_git(key: &str) -> bool {
+    match key {
+        "core.maxTreeDepth" | "diff.statNameWidth" => git_at_least(2, 43),
+        "diff.trustExitCode" | "diff.x.trustExitCode" => git_at_least(2, 46),
+        _ => true,
+    }
+}
+
 fn configured(format: &'static str) {
     let (directory, repo) = fresh(format);
     primed(&repo);
@@ -918,6 +928,7 @@ fn configured(format: &'static str) {
             _ => "order",
         };
         let by_section = key.starts_with("diff.") || key.starts_with("color.");
+        let known = known_to_git(key);
         for (value, taken_by_git) in [(good, true), (bad, false)] {
             let at = format!("{format} {key}={value}");
             set(&setting(key, value));
@@ -935,7 +946,7 @@ fn configured(format: &'static str) {
             for (keep, expected) in [(Changed::All, &records), (POINTERS, &kept)] {
                 let (found, taken) = same(&repo, &at, |repo| repo.tree_changes(&old, &new, keep));
                 routed(taken);
-                if taken_by_git || !in_diff_tree {
+                if taken_by_git || !in_diff_tree || !known {
                     assert_eq!(found.as_ref(), Ok(expected), "{at}");
                 } else {
                     assert!(found.is_err(), "{at}: {found:?}");
@@ -943,7 +954,7 @@ fn configured(format: &'static str) {
             }
             let (found, taken) = same(&repo, &at, |repo| repo.changed_paths(&old, &new));
             routed(taken);
-            if taken_by_git {
+            if taken_by_git || !known {
                 assert_eq!(found.as_ref(), Ok(&named), "{at}");
             } else {
                 assert!(found.is_err(), "{at}: {found:?}");
@@ -1008,6 +1019,20 @@ fn configured(format: &'static str) {
         changes(&repo, library, &old, &new, Changed::All).as_ref(),
         Ok(&records)
     );
+    assert_eq!(names(&repo, library, &old, &new).as_ref(), Ok(&named));
+
+    // A hooks path without a value, on which `git` dies in every command
+    // that reads the whole configuration, unless a later value stands in
+    // for it. In the repository's file the library finds it when it
+    // opens the repository.
+    let late = Expect::Git("a hooks path git may refuse");
+    set("[core]\n\thooksPath\n");
+    changes(&repo, late, &old, &new, Changed::All).unwrap_err();
+    names(&repo, late, &old, &new).unwrap_err();
+    set("[core]\n\tHOOKSPATH\n\thookspath = hooks\n");
+    let _ = changes(&repo, late, &old, &new, Changed::All);
+    let _ = names(&repo, late, &old, &new);
+    set("[core]\n\thooksPath = hooks\n");
     assert_eq!(names(&repo, library, &old, &new).as_ref(), Ok(&named));
 
     // A changed submodule, which settings hide.
@@ -1107,9 +1132,20 @@ fn configured(format: &'static str) {
             "{settings}"
         );
     }
+    fs::write(home.join(".gitconfig"), "[core]\n\thooksPath\n").unwrap();
+    let refused = changes(&repo, read, &old, &new, Changed::All).unwrap_err();
+    assert!(refused.contains("core.hookspath"), "{refused}");
+    let refused = names(&repo, read, &old, &new).unwrap_err();
+    assert!(refused.contains("core.hookspath"), "{refused}");
+    // A later value stands in for the missing one; who answers is the
+    // same.
+    let twice = "[core]\n\tHOOKSPATH\n\thookspath = hooks\n";
+    fs::write(home.join(".gitconfig"), twice).unwrap();
+    let _ = changes(&repo, read, &old, &new, Changed::All);
+    let _ = names(&repo, read, &old, &new);
     fs::write(
         home.join(".gitconfig"),
-        "[color]\n\tui = always\n[diff]\n\ttool = x\n",
+        "[color]\n\tui = always\n[diff]\n\ttool = x\n[core]\n\thooksPath = hooks\n",
     )
     .unwrap();
     assert_eq!(
@@ -1131,6 +1167,59 @@ fn settings_a_comparison_reads_send_it_to_git_in_sha1() {
 fn settings_a_comparison_reads_send_it_to_git_in_sha256() {
     if alone!() {
         configured("sha256");
+    }
+}
+
+/// `git diff-tree` reads the settings of the index with the index, also
+/// when they appear after it has read that index once.
+#[test]
+fn a_setting_of_the_index_sends_a_comparison_to_git() {
+    if !alone!() {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert!(home.join(TEST_HOME).is_file());
+    for format in FORMATS {
+        let (_directory, repo) = fresh(format);
+        fs::write(repo.root.join("file"), "content\n").unwrap();
+        git(&repo, ["add", "file"]);
+        let mut store = Store::new(&repo);
+        let old = store_tree(&mut store, &[("a.dvc", "100644", 0)]);
+        let new = store_tree(&mut store, &[("a.dvc", "100644", 1), ("b", "100644", 0)]);
+        let ask = |expect: Expect| changes(&repo, expect, &old, &new, Changed::All);
+        let records = ask(Expect::Git(UNREAD_INDEX)).unwrap();
+        assert_eq!(ask(Expect::Library).as_ref(), Ok(&records), "{format}");
+        let named = names(&repo, Expect::Library, &old, &new).unwrap();
+
+        let config = repo.root.join(".git/config");
+        let user = home.join(".gitconfig");
+        let sound = fs::read_to_string(&config).unwrap();
+        let read = Expect::Git(READ_BY_COMMAND);
+        for file in [&config, &user] {
+            let set = |settings: &str| {
+                let before = if *file == config { sound.as_str() } else { "" };
+                fs::write(file, format!("{before}{settings}")).unwrap();
+            };
+            let at = format!("{format} {}", file.display());
+            for value in ["garbage", "always"] {
+                set(&format!("[index]\n\tthreads = {value}\n"));
+                let refused = ask(read).unwrap_err();
+                assert!(refused.contains("index.threads"), "{at}: {refused}");
+                // `git diff` reads no index for two trees.
+                assert_eq!(
+                    names(&repo, Expect::Library, &old, &new).as_ref(),
+                    Ok(&named),
+                    "{at}"
+                );
+            }
+            for settings in ["[index]\n\tthreads = 4\n", "[index]\n\tunknownToAnyone\n"] {
+                set(settings);
+                assert_eq!(ask(read).as_ref(), Ok(&records), "{at} {settings}");
+            }
+            set("");
+            assert_eq!(ask(Expect::Library).as_ref(), Ok(&records), "{at}");
+        }
+        fs::remove_file(&user).unwrap();
     }
 }
 

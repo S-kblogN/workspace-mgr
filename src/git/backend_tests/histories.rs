@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::diffs::fresh;
+use super::diffs::{fresh, known_to_git};
 use super::generated::{Dag, FIRST_TIME, Node, Store, Times, commit_body, seeds};
 use super::objects::{absent, other_format, same, usable};
 use super::trees::Random;
@@ -946,7 +946,7 @@ fn configured(format: &'static str) {
                 (true, false) => assert_eq!(taken, [Route::Subprocess(READ_BY_COMMAND)], "{at}"),
                 (false, false) => assert!(!taken.contains(&Route::Library), "{at}: {taken:?}"),
             }
-            match (accepted, CHANGING.contains(&key)) {
+            match (accepted || !known_to_git(key), CHANGING.contains(&key)) {
                 (false, _) => assert!(found.is_err(), "{at}: {found:?}"),
                 (true, false) => assert_eq!(found.as_ref(), Ok(&plain), "{at}"),
                 (true, true) => {
@@ -1007,8 +1007,22 @@ fn configured(format: &'static str) {
             assert_eq!(found, plain, "{format} {settings}");
         }
     }
+    // A mailmap `git log` reads, and dies on when the key has no value.
+    for settings in ["[mailmap]\n\tfile\n", "[mailmap]\n\tblob\n"] {
+        set(settings);
+        let refused = ask(read).unwrap_err();
+        assert!(refused.contains("mailmap."), "{format}: {refused}");
+    }
+    set(&format!("[mailmap]\n\tfile = {}\n", text(&order)));
+    assert_eq!(ask(read).as_ref(), Ok(&plain), "{format}");
+    // A hooks path without a value: in the repository's file the library
+    // finds it when it opens the repository.
+    set("[core]\n\thooksPath\n");
+    ask(Expect::Git("a hooks path git may refuse")).unwrap_err();
     // Sections this command does not read.
-    set("[status]\n\tshowUntrackedFiles = no\n[rerere]\n\tenabled = true\n");
+    set(
+        "[status]\n\tshowUntrackedFiles = no\n[rerere]\n\tenabled = true\n[index]\n\tthreads = garbage\n",
+    );
     assert_eq!(ask(library).as_ref(), Ok(&plain), "{format}");
     set("");
 
@@ -1031,7 +1045,19 @@ fn configured(format: &'static str) {
         fs::write(home.join(".gitconfig"), settings).unwrap();
         assert_eq!(ask(read).as_ref(), Ok(&plain), "{settings}");
     }
-    let quiet = "[color]\n\tui = always\n[diff]\n\ttool = x\n";
+    for (settings, key) in [
+        ("[mailmap]\n\tfile\n", "mailmap.file"),
+        ("[mailmap]\n\tblob\n", "mailmap.blob"),
+        ("[core]\n\thooksPath\n", "core.hookspath"),
+    ] {
+        fs::write(home.join(".gitconfig"), settings).unwrap();
+        let refused = ask(read).unwrap_err();
+        assert!(refused.contains(key), "{format}: {refused}");
+    }
+    let twice = "[core]\n\tHOOKSPATH\n\thookspath = hooks\n";
+    fs::write(home.join(".gitconfig"), twice).unwrap();
+    let _ = ask(read);
+    let quiet = "[color]\n\tui = always\n[diff]\n\ttool = x\n[core]\n\thooksPath = hooks\n";
     fs::write(home.join(".gitconfig"), quiet).unwrap();
     assert_eq!(ask(library).as_ref(), Ok(&plain), "{format}");
     fs::remove_file(home.join(".gitconfig")).unwrap();

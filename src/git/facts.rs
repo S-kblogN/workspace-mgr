@@ -503,14 +503,20 @@ impl Facts {
             let last = key.iter().rposition(|byte| *byte == b'.').unwrap_or(0);
             let variable = &key[last + 1..];
             let loud = match section {
-                b"core" => key == b"core.maxtreedepth",
+                // `git` dies on a hooks path without a value in any file.
+                b"core" => {
+                    key == b"core.maxtreedepth"
+                        || (key == b"core.hookspath" && entry.value.is_none())
+                }
                 b"remote" => matches!(variable, b"promisor" | b"partialclonefilter"),
                 b"diff" | b"color" if command != Reads::RevList => match key {
                     b"color.ui" | b"color.diff" => !entry.value.as_deref().is_some_and(switch),
                     b"diff.tool" | b"diff.guitool" => entry.value.is_none(),
                     _ => true,
                 },
-                b"log" | b"format" | b"grep" => command == Reads::Log,
+                b"log" | b"format" | b"grep" | b"mailmap" => command == Reads::Log,
+                // `git diff-tree` reads the index, and these with it.
+                b"index" => command == Reads::DiffTree,
                 _ => false,
             };
             if loud {

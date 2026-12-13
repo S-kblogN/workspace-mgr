@@ -717,6 +717,9 @@ fn a_doubt_of_a_listing_is_never_an_answer() {
             ("[diff]\n\trenames = copies\n", library, library),
             ("[log]\n\tshowRoot = false\n", library, library),
             ("[color]\n\tui = always\n", library, library),
+            ("[mailmap]\n\tfile = /nowhere\n", library, library),
+            ("[index]\n\tthreads = 4\n", library, library),
+            ("[core]\n\thooksPath = hooks\n", library, library),
         ] {
             fs::write(&config, format!("{plain}{settings}")).unwrap();
             ask(own, settings);
@@ -726,6 +729,11 @@ fn a_doubt_of_a_listing_is_never_an_answer() {
             fs::remove_file(home.join(".gitconfig")).unwrap();
             ask(library, "plain again");
         }
+        // A hooks path without a value, on which `git` dies.
+        fs::write(home.join(".gitconfig"), "[core]\n\thooksPath\n").unwrap();
+        let refused = listed(&repo, read, &tree, &against(&base)).unwrap_err();
+        assert!(refused.contains("core.hookspath"), "{format}: {refused}");
+        fs::remove_file(home.join(".gitconfig")).unwrap();
         // A small depth, which `git` may refuse the wanted tree for.
         fs::write(&config, format!("{plain}[core]\n\tmaxTreeDepth = 0\n")).unwrap();
         let small = listed(&repo, depth, &tree, &against(&base));

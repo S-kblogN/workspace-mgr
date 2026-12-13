@@ -198,7 +198,19 @@ fn settings_a_command_reads_are_told_by_section() {
         };
         ALL.into_iter().filter(loud).collect()
     };
-    let rows: [(&[u8], &[Reads]); 44] = [
+    let rows: [(&[u8], &[Reads]); 56] = [
+        (b"core.hookspath", &ALL),
+        (b"core.hookspath\n/hooks", &[]),
+        (b"core.hookspath\n", &[]),
+        (b"core.hookspathx", &[]),
+        (b"mailmap.file", &[Reads::Log]),
+        (b"mailmap.blob", &[Reads::Log]),
+        (b"mailmap.file\n/x", &[Reads::Log]),
+        (b"mailmap.blob\nHEAD:.mailmap", &[Reads::Log]),
+        (b"index.threads\ngarbage", &[Reads::DiffTree]),
+        (b"index.threads\n4", &[Reads::DiffTree]),
+        (b"index.version", &[Reads::DiffTree]),
+        (b"indexes.threads\ngarbage", &[]),
         (b"core.maxtreedepth\n4096", &ALL),
         (b"core.maxtreedepth", &ALL),
         (b"remote.origin.promisor\ntrue", &ALL),
