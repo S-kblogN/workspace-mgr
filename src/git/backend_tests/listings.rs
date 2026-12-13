@@ -353,6 +353,15 @@ fn constructed_trees_are_listed_the_same() {
             [(&*links, ""), (&*blobs[3], "f")],
             "{format}"
         );
+        // A known submodule that names the id of a wanted file hides nothing.
+        let body = [&b"160000 s\0"[..], &raw_id(&blobs[5])].concat();
+        let named = store.objects("tree", &[body]).remove(0);
+        let file = store_tree(&mut store, &[("f", "100644", 5)]);
+        assert_eq!(
+            lines(&ask(&file, &[Start::Tree(&named)])),
+            [(&*file, ""), (&*blobs[5], "f")],
+            "{format}"
+        );
 
         // A wide tree, half of it known.
         let contents: Vec<Vec<u8>> = (0..3000)
