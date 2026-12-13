@@ -5164,3 +5164,335 @@ mod curation_tests {
         assert!(large.message.contains("rather than a refusal"));
     }
 }
+
+/// The refusal of content that only a machine-local rule hides has to be
+/// the same whether `git check-ignore` or the Git library names the rules.
+#[cfg(all(test, unix))]
+mod ignore_backend_tests {
+    use super::*;
+    use crate::git::twin;
+
+    const TASK: &str = "20260918-120000-approved";
+    const BLANK_PATTERN: &str = "a pattern that is empty or blank";
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        repo: GitRepo,
+        index: PathBuf,
+        /// The file `core.excludesFile` names in the repository's own
+        /// configuration.
+        user: PathBuf,
+        base: String,
+    }
+
+    impl Fixture {
+        /// A repository whose `main` holds a root ignore file and a task
+        /// with an ignore file of its own.
+        fn new(format: &str, fold: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().canonicalize().unwrap();
+            let root = directory.join("repo");
+            fs::create_dir(&root).unwrap();
+            let repo = GitRepo::at(root);
+            let object_format = format!("--object-format={format}");
+            repo.run(["init", "-q", "-b", "main", &object_format])
+                .unwrap();
+            let user = directory.join("user.ignore");
+            fs::write(&user, "").unwrap();
+            for (key, value) in [
+                ("user.name", "workspace-mgr test"),
+                ("user.email", "test@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("core.ignoreCase", if fold { "true" } else { "false" }),
+                ("core.excludesFile", user.to_str().unwrap()),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            let mut fixture = Self {
+                index: directory.join("index"),
+                _temp: temp,
+                repo,
+                user,
+                base: String::new(),
+            };
+            fixture.write("README.md", "base\n");
+            fixture.write(".gitignore", "# shared\n*.shared\n");
+            fixture.write(&format!("{TASK}/README.md"), "task\n");
+            fixture.write(&format!("{TASK}/.gitignore"), "*.own\n");
+            fixture.repo.run(["add", "-A"]).unwrap();
+            fixture.repo.run(["commit", "-q", "-m", "base"]).unwrap();
+            let head = fixture.repo.run(["rev-parse", "HEAD"]).unwrap();
+            fixture.base = head.stdout.trim().to_owned();
+            fixture
+        }
+
+        fn write(&self, path: &str, content: &str) {
+            let path = self.repo.root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        fn exclude(&self, content: &str) {
+            self.write(".git/info/exclude", content);
+        }
+
+        fn user(&self, content: &str) {
+            fs::write(&self.user, content).unwrap();
+        }
+
+        /// Builds the private index as a publication does and asks under
+        /// both backends. `route` is what the library says to every ignore
+        /// query: `None` when it answers.
+        fn check(&self, route: Option<&'static str>) -> std::result::Result<Vec<String>, String> {
+            let _ = fs::remove_file(&self.index);
+            self.repo
+                .run_with_index(&self.index, ["read-tree", &self.base], None, true)
+                .unwrap();
+            self.repo
+                .run_with_index(&self.index, ["add", "-A", "--", TASK], None, true)
+                .unwrap();
+            self.check_staged(route)
+        }
+
+        fn check_staged(
+            &self,
+            route: Option<&'static str>,
+        ) -> std::result::Result<Vec<String>, String> {
+            let scopes = [TASK.to_owned()];
+            let task = task();
+            let (git, library, asked) = twin::both(|| {
+                check_untracked_ignore_sources(&self.repo, &self.index, &scopes, &task)
+                    .map_err(|error| error.to_string())
+            });
+            let at = self.repo.root.display();
+            assert_eq!(library, git, "the backends disagree at {at}");
+            assert!(
+                !asked.is_empty() && asked.iter().all(|asked| *asked == route),
+                "expected {route:?} at {at}, found {asked:?}"
+            );
+            library
+        }
+    }
+
+    fn task() -> ResolvedTask {
+        ResolvedTask {
+            manifest_path: PathBuf::from(format!("{TASK}/{TASK_MANIFEST_NAME}")),
+            kind: TaskKind::Deliverable,
+            task_id: TASK.to_owned(),
+            slug: "approved".to_owned(),
+            task_path: Some(TASK.to_owned()),
+            branch: "codex/approved".to_owned(),
+            title: "Approved".to_owned(),
+            purpose: "Compare the backends.".to_owned(),
+            remote: "origin".to_owned(),
+            base_branch: "main".to_owned(),
+            shared_head: String::new(),
+            additional_scopes: Vec::new(),
+            cloud_usage_approval: None,
+            archive_completion: None,
+        }
+    }
+
+    fn hidden(path: &str, pattern: &str, source: &str) -> String {
+        format!(
+            "{:?} by rule {pattern:?} in {source:?}",
+            format!("{TASK}/{path}")
+        )
+    }
+
+    /// The part of a refusal that names the rules.
+    fn named(refusal: &str) -> &str {
+        let (_, rest) = refusal.split_once("out of review: ").unwrap();
+        rest.split_once("; put the rule in ").unwrap().0
+    }
+
+    fn each(body: impl Fn(&Fixture, bool)) {
+        for format in ["sha1", "sha256"] {
+            for fold in [false, true] {
+                body(&Fixture::new(format, fold), fold);
+            }
+        }
+    }
+
+    #[test]
+    fn rules_the_publication_carries_hide_content_under_both_backends() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, _| {
+            fixture.write(&format!("{TASK}/a.own"), "by the task\n");
+            fixture.write(&format!("{TASK}/deep/b.shared"), "by the root\n");
+            let ignored = fixture.check(None).unwrap();
+            assert_eq!(ignored, [format!("{TASK}/a.own"), format!("{TASK}/deep/")]);
+            // A rule the task adds travels with the task.
+            fixture.write(&format!("{TASK}/.gitignore"), "*.own\n*.new\n");
+            fixture.write(&format!("{TASK}/c.new"), "by the new rule\n");
+            assert_eq!(fixture.check(None).unwrap().len(), 3);
+        });
+    }
+
+    #[test]
+    fn a_root_rule_that_is_not_published_is_refused_unless_the_product_wrote_it() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, _| {
+            fixture.write(".gitignore", "# shared\n*.shared\n.DS_Store\n*.mine\n");
+            fixture.write(&format!("{TASK}/.DS_Store"), "product rule\n");
+            fixture.write(&format!("{TASK}/a.shared"), "published rule\n");
+            fixture.write(&format!("{TASK}/b.mine"), "unpublished rule\n");
+            let refusal = fixture.check(None).unwrap_err();
+            // The published rule stands in a file that differs from the
+            // publication, so it is not carried either.
+            assert_eq!(
+                named(&refusal),
+                [
+                    hidden("a.shared", "*.shared", ".gitignore"),
+                    hidden("b.mine", "*.mine", ".gitignore"),
+                ]
+                .join(", ")
+            );
+            assert!(
+                refusal.contains(&format!("`{TASK}/.gitignore`")),
+                "{refusal}"
+            );
+        });
+    }
+
+    #[test]
+    fn rules_of_the_machine_are_named_with_their_source_under_both_backends() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, fold| {
+            fixture.exclude("*.local\n");
+            fixture.user("*.user\n*.UPPER\n");
+            fixture.write(&format!("{TASK}/a.local"), "info/exclude\n");
+            fixture.write(&format!("{TASK}/b.user"), "the file of the user\n");
+            fixture.write(&format!("{TASK}/c.upper"), "only when case is folded\n");
+            let refusal = fixture.check(None).unwrap_err();
+            let user = fixture.user.to_str().unwrap();
+            let mut expected = vec![
+                hidden("a.local", "*.local", ".git/info/exclude"),
+                hidden("b.user", "*.user", user),
+            ];
+            if fold {
+                expected.push(hidden("c.upper", "*.UPPER", user));
+            }
+            assert_eq!(named(&refusal), expected.join(", "));
+        });
+    }
+
+    #[test]
+    fn a_negated_rule_and_collapsed_directories_are_resolved_alike() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, _| {
+            fixture.exclude("*.log\n!kept/\n!keep.log\nbuild/\n");
+            fixture.write(&format!("{TASK}/kept/a.log"), "below a negated rule\n");
+            fixture.write(&format!("{TASK}/keep.log"), "included again\n");
+            fixture.write(&format!("{TASK}/build/x"), "below a directory rule\n");
+            fixture.write(&format!("{TASK}/logs/b.log"), "decided by no rule\n");
+            fixture.write(&format!("{TASK}/logs/c.log"), "decided by no rule\n");
+            let refusal = fixture.check(None).unwrap_err();
+            assert_eq!(
+                named(&refusal),
+                [
+                    hidden("build/", "build/", ".git/info/exclude"),
+                    hidden("kept/a.log", "*.log", ".git/info/exclude"),
+                    hidden("logs/b.log", "*.log", ".git/info/exclude"),
+                    hidden("logs/c.log", "*.log", ".git/info/exclude"),
+                ]
+                .join(", ")
+            );
+            // What the refusal is made of: a negated rule is a rule, and
+            // a directory named with its slash that only a negated rule or
+            // no rule matches gives none.
+            let paths = ["keep.log", "kept/", "logs/", "build/", "README.md"]
+                .map(|path| format!("{TASK}/{path}"));
+            let (git, library, asked) = twin::both(|| {
+                resolve_ignore_rules(&fixture.repo, &paths).map_err(|error| error.to_string())
+            });
+            assert_eq!(library, git);
+            assert_eq!(asked, [None]);
+            let rule = |path: &str, pattern: &str| IgnoreRule {
+                source: ".git/info/exclude".to_owned(),
+                pattern: pattern.to_owned(),
+                path: format!("{TASK}/{path}"),
+            };
+            assert_eq!(
+                library.unwrap(),
+                [rule("keep.log", "!keep.log"), rule("build/", "build/"),]
+            );
+        });
+    }
+
+    #[test]
+    fn a_blank_pattern_in_a_task_file_is_left_to_git_with_the_same_outcome() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, _| {
+            fixture.write(&format!("{TASK}/.gitignore"), "*.own\r\n\r\n*.more\r\n");
+            fixture.exclude("*.local\n");
+            fixture.write(&format!("{TASK}/a.own"), "carried\n");
+            fixture.write(&format!("{TASK}/b.more"), "carried\n");
+            assert_eq!(fixture.check(Some(BLANK_PATTERN)).unwrap().len(), 2);
+            fixture.write(&format!("{TASK}/c.local"), "not carried\n");
+            let refusal = fixture.check(Some(BLANK_PATTERN)).unwrap_err();
+            assert_eq!(
+                named(&refusal),
+                hidden("c.local", "*.local", ".git/info/exclude")
+            );
+        });
+    }
+
+    #[test]
+    fn a_task_file_edited_after_staging_is_not_carried_under_either_backend() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, _| {
+            fixture.write(&format!("{TASK}/a.own"), "carried\n");
+            fixture.write(&format!("{TASK}/b.later"), "staged before the rule\n");
+            assert_eq!(fixture.check(None).unwrap(), [format!("{TASK}/a.own")]);
+            fixture.write(&format!("{TASK}/.gitignore"), "*.own\n*.later\n*.late\n");
+            fixture.write(&format!("{TASK}/c.late"), "hidden by the edit\n");
+            let refusal = fixture.check_staged(None).unwrap_err();
+            let source = format!("{TASK}/.gitignore");
+            assert_eq!(
+                named(&refusal),
+                [
+                    hidden("a.own", "*.own", &source),
+                    hidden("c.late", "*.late", &source),
+                ]
+                .join(", ")
+            );
+        });
+    }
+
+    #[test]
+    fn more_rules_than_a_refusal_names_are_counted_alike() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, _| {
+            let rules = REPORTED_UNTRACKED_IGNORE_SOURCES + 2;
+            let patterns: Vec<String> = (0..rules).map(|rule| format!("*.e{rule}")).collect();
+            fixture.user(&format!("{}\n", patterns.join("\n")));
+            for rule in 0..rules {
+                fixture.write(&format!("{TASK}/f.e{rule}"), "hidden\n");
+            }
+            let refusal = fixture.check(None).unwrap_err();
+            let user = fixture.user.to_str().unwrap();
+            let listed: Vec<String> = (0..REPORTED_UNTRACKED_IGNORE_SOURCES)
+                .map(|rule| hidden(&format!("f.e{rule}"), &format!("*.e{rule}"), user))
+                .collect();
+            assert_eq!(
+                named(&refusal),
+                format!("{}, and 2 more", listed.join(", "))
+            );
+        });
+    }
+}

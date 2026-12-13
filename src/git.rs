@@ -563,6 +563,43 @@ fn record(helper: Helper, route: Route) {
     });
 }
 
+/// For the tests of the callers of [`GitRepo::ignore_rules`]: what a caller
+/// gives has to be the same whoever answers.
+#[cfg(test)]
+pub(crate) mod twin {
+    use super::{Choice, Helper, Route, routes, with_backend};
+
+    /// [`super::backend_tests::alone_at`] for a test outside this module.
+    pub(crate) fn alone_at(here: &str) -> bool {
+        super::backend_tests::alone_at(here)
+    }
+
+    macro_rules! alone {
+        () => {{
+            fn here() {}
+            $crate::git::twin::alone_at(std::any::type_name_of_val(&here))
+        }};
+    }
+    pub(crate) use alone;
+
+    /// What `body` gives with every query sent to `git` and what it gives
+    /// with the library asked first, and for each ignore query of the
+    /// second run the reason the library left it to `git`, if it did.
+    pub(crate) fn both<T>(body: impl Fn() -> T) -> (T, T, Vec<Option<&'static str>>) {
+        let git = with_backend(Choice::Subprocess, &body);
+        let (library, taken) = routes(|| with_backend(Choice::Library, &body));
+        let asked = taken
+            .into_iter()
+            .filter(|(helper, _)| *helper == Helper::IgnoreRules)
+            .map(|(_, route)| match route {
+                Route::Library => None,
+                Route::Subprocess(reason) => Some(reason),
+            })
+            .collect();
+        (git, library, asked)
+    }
+}
+
 impl GitRepo {
     /// A handle for the checkout at `root`, which is not inspected.
     pub fn at(root: impl Into<PathBuf>) -> Self {
@@ -3035,13 +3072,17 @@ fn deciding_rules(
         ]
         .map(str::to_owned),
     );
-    let output = run_bytes("git", args, cwd, &BTreeMap::new(), Some(query), false)?;
+    let refused = |detail: &str| Error::message(format!("{failure}: {detail}"));
+    let output = match run_bytes("git", args, cwd, &BTreeMap::new(), Some(query), false) {
+        // `git` refused before it had read the query. Whether the query
+        // was written by then is a matter of timing, so the refusal reads
+        // the same either way.
+        Err(Error::Command { detail, .. }) => return Err(refused(&detail)),
+        output => output?,
+    };
     // 0: some rule matched; 1: none did.
     if !matches!(output.code, 0 | 1) {
-        return Err(Error::message(format!(
-            "{failure}: {}",
-            output.stderr.trim()
-        )));
+        return Err(refused(output.stderr.trim()));
     }
     parse_deciding_rules(&output.stdout, paths)
 }

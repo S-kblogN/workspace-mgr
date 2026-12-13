@@ -303,6 +303,82 @@ fn a_tracked_path_is_decided_by_the_patterns_whatever_the_index_holds() {
     }
 }
 
+/// `git` refuses an exclude file that is a directory before it reads the
+/// query. A query that fills the pipe is then cut off, one that fits may
+/// have been written: the refusal has to read the same.
+#[test]
+fn a_refusal_before_the_query_is_read_reads_the_same_for_any_query() {
+    if !alone!() {
+        return;
+    }
+    let ground = Ground::new("sha1");
+    let (repo, _) = ground.repo(false, &[]);
+    let exclude = repo.root.join(".git/info/exclude");
+    let _ = fs::remove_file(&exclude);
+    fs::create_dir_all(&exclude).unwrap();
+    let many: Vec<Vec<u8>> = (0..20_000)
+        .map(|number| format!("some/directory/of/the/query/{number:0100}").into_bytes())
+        .collect();
+    let many: Vec<&[u8]> = many.iter().map(Vec::as_slice).collect();
+    let one: Vec<&[u8]> = vec![b"a"];
+    for paths in [&one, &many] {
+        let refused = agree(
+            &repo,
+            Expect::Git("an exclude file that is not a file"),
+            |repo| repo.ignore_rules(paths, "cannot ask"),
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            "cannot ask: fatal: cannot use .git/info/exclude as an exclude file"
+        );
+    }
+}
+
+/// The rules the product writes into the root ignore file of every managed
+/// repository. Where case is not folded the library answers under them.
+/// Where it is, as `git init` sets it on a file system that folds case, a
+/// class with a capital letter among them leaves every query to `git`.
+#[test]
+fn the_rules_of_the_product_are_answered_where_case_is_not_folded() {
+    if !alone!() {
+        return;
+    }
+    let rules: Vec<&str> = crate::scaffold::product_ignore_rules().collect();
+    let mut file = String::from("# Generated\n\n");
+    for rule in &rules {
+        file.push_str(rule);
+        file.push('\n');
+    }
+    let line = |rule: &str| 3 + rules.iter().position(|other| *other == rule).unwrap();
+    let rows: Vec<(&[u8], Option<&str>)> = vec![
+        (b".DS_Store", Some(".DS_Store")),
+        (b"task/Desktop.ini", Some("[Dd]esktop.ini")),
+        (b"task/desktop.ini", Some("[Dd]esktop.ini")),
+        (b"task/#draft#", Some("\\#*\\#")),
+        (b"task/.#lock", Some(".\\#*")),
+        (b"task/src/lib.rs.bk", Some("**/*.rs.bk")),
+        (b".idea/a/b/workspace.xml", Some(".idea/**/workspace.xml")),
+        (b"task/a.pyc", Some("*.py[codz]")),
+        (b"task/record.md", None),
+    ];
+    let paths: Vec<&[u8]> = rows.iter().map(|(path, _)| *path).collect();
+    for format in FORMATS {
+        let ground = Ground::new(format);
+        for (fold, route) in [(false, Expect::Library), (true, Expect::Git(FOLDED_CLASS))] {
+            let (repo, _) = ground.repo(fold, &[(".gitignore", file.as_bytes())]);
+            let found = agree(&repo, route, |repo| repo.ignore_rules(&paths, "cannot ask"));
+            for ((path, rule), found) in rows.iter().zip(found.unwrap()) {
+                let wanted = rule.map(|rule| DecidingRule {
+                    source: b".gitignore".to_vec(),
+                    line: line(rule),
+                    pattern: rule.as_bytes().to_vec(),
+                });
+                assert_eq!(found, wanted, "{}", String::from_utf8_lossy(path));
+            }
+        }
+    }
+}
+
 /// The library body exists and is compared, and no caller reaches it yet.
 #[test]
 fn ignore_rules_stay_with_git_by_default() {
