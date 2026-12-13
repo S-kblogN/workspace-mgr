@@ -20,6 +20,7 @@ mod facts;
 mod fallbacks;
 mod generated;
 mod histories;
+mod ignores;
 mod listings;
 mod objects;
 mod objects_written;

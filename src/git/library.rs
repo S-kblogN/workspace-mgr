@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use super::facts::{Facts, Reads};
+use super::facts::{Facts, IgnoreSettings, Reads};
 
 /// Why the library does not answer. It is never shown to the user: the answer
 /// and any error then come from `git`.
@@ -3236,9 +3236,769 @@ pub(super) fn valid_ref_name(name: &str) -> bool {
     gix::validate::reference::name(name.into()).is_ok()
 }
 
+const ODD_QUERY: &str = "a path git reads in its own way";
+const BEYOND_LINK: &str = "a path beyond a symbolic link";
+const UNEXAMINED: &str = "a path the library cannot examine";
+const LINKED_IGNORE: &str = "an ignore file that is a symbolic link";
+const ODD_IGNORE: &str = "an ignore file that is not a file";
+const ODD_EXCLUDE: &str = "an exclude file that is not a file";
+const LARGE_IGNORE: &str = "a large ignore file";
+const UNREAD_IGNORE: &str = "an ignore file the library cannot read";
+const NUL_IN_IGNORE: &str = "a NUL byte in an ignore file";
+const MARKED: &str = "an ignore file that may start with a byte order mark";
+const ENDS_IN_CR: &str = "a carriage return at the end of an ignore file";
+const BLANK_PATTERN: &str = "a pattern that is empty or blank";
+const ESCAPED_DOLLAR: &str = "a pattern that starts with an escaped dollar";
+const ASTERISKS: &str = "two asterisks beside other text";
+const FOLDED_ESCAPE: &str = "an escape while case is folded";
+const FOLDED_CLASS: &str = "a class while case is folded";
+const EXCLUDE_NAME: &str = "info/exclude under a name of git's";
+
+/// `git` reads an ignore file of up to 100 MiB since 2.45.3 and of any
+/// size before; larger ones than this are left to it.
+pub(super) const LARGEST_IGNORE: u64 = 1024 * 1024;
+
+/// From this length on `git` handles the path of a query in ways of its
+/// own.
+const LONGEST_QUERY: usize = 1000;
+
+const UTF8_MARK: &[u8] = b"\xef\xbb\xbf";
+
+#[cfg(unix)]
+fn byte_path(bytes: &[u8]) -> Answer<&Path> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn byte_path(_: &[u8]) -> Answer<&Path> {
+    doubt(UNEXAMINED)
+}
+
+#[cfg(unix)]
+fn same_file(one: &std::fs::Metadata, other: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (one.dev(), one.ino()) == (other.dev(), other.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// `line` without the spaces `git` drops from its end: those after the
+/// last byte that is neither a space nor escaped.
+fn trim_trailing_spaces(line: &[u8]) -> &[u8] {
+    let mut run = None;
+    let mut at = 0;
+    while at < line.len() {
+        match line[at] {
+            b' ' => {
+                run.get_or_insert(at);
+            }
+            b'\\' => {
+                at += 1;
+                if at >= line.len() {
+                    return line;
+                }
+                run = None;
+            }
+            _ => run = None,
+        }
+        at += 1;
+    }
+    &line[..run.unwrap_or(line.len())]
+}
+
+/// The lines of an ignore file as `git` counts them, each without its line
+/// feed and without the carriage return before that, and whether there was
+/// one.
+fn ignore_lines(bytes: &[u8]) -> impl Iterator<Item = (&[u8], bool)> {
+    let text = bytes.strip_prefix(UTF8_MARK).unwrap_or(bytes);
+    let mut pieces = text.split(|byte| *byte == b'\n').peekable();
+    std::iter::from_fn(move || {
+        let piece = pieces.next()?;
+        if pieces.peek().is_none() {
+            return (!piece.is_empty()).then_some((piece, false));
+        }
+        Some(match piece.strip_suffix(b"\r") {
+            Some(line) => (line, true),
+            None => (piece, false),
+        })
+    })
+}
+
+/// Why `git` and the library may read `line` differently; it is not empty
+/// and not a comment.
+fn ignore_line_doubt(line: &[u8], fold: bool) -> Option<&'static str> {
+    let trimmed = trim_trailing_spaces(line);
+    let core = trimmed.strip_prefix(b"!").unwrap_or(trimmed);
+    let blank = |byte: &u8| b" \t\n\x0b\x0c\r".contains(byte);
+    let start = core.iter().position(|byte| !blank(byte));
+    let end = core.iter().rposition(|byte| !blank(byte));
+    match start.zip(end) {
+        None => return Some(BLANK_PATTERN),
+        Some((start, end)) if &core[start..=end] == b"/" => return Some(BLANK_PATTERN),
+        Some(_) => {}
+    }
+    if core.starts_with(b"\\$") {
+        return Some(ESCAPED_DOLLAR);
+    }
+    // `git` before 2.52 reads two asterisks beside other text in another
+    // way than later versions and the library do.
+    let mut at = 0;
+    while at < core.len() {
+        if !core[at..].starts_with(b"**") {
+            at += 1;
+            continue;
+        }
+        let run = core[at..].iter().take_while(|byte| **byte == b'*').count();
+        let before = at == 0 || core[at - 1] == b'/';
+        let after = core.get(at + run).is_none_or(|byte| *byte == b'/');
+        if run != 2 || !before || !after {
+            return Some(ASTERISKS);
+        }
+        at += run;
+    }
+    if !fold {
+        return None;
+    }
+    // The library lowers pattern and text. `git` lowers the text and the
+    // literal bytes of the pattern, compares the members of a class as
+    // they are, and tries a range again with the upper-case byte.
+    if line.contains(&b'\\') {
+        return Some(FOLDED_ESCAPE);
+    }
+    if line.contains(&b'[') {
+        if line.iter().any(u8::is_ascii_uppercase) || line.windows(2).any(|pair| pair == b"[:") {
+            return Some(FOLDED_CLASS);
+        }
+        for (at, _) in line.iter().enumerate().filter(|(_, byte)| **byte == b'-') {
+            let left = at.checked_sub(1).map_or(0, |left| line[left]);
+            let right = line.get(at + 1).copied().unwrap_or(0);
+            let alike = (left.is_ascii_lowercase() && right.is_ascii_lowercase())
+                || (left.is_ascii_digit() && right.is_ascii_digit());
+            if left > right || !alike {
+                return Some(FOLDED_CLASS);
+            }
+        }
+    }
+    None
+}
+
+/// Why the library does not vouch for an ignore file with this content,
+/// `fold` being `core.ignoreCase`. With `None`, the patterns the library
+/// parses from it match as `git`'s do and stand on the lines `git` counts.
+fn ignore_file_doubt(bytes: &[u8], fold: bool) -> Option<&'static str> {
+    if bytes.len() as u64 > LARGEST_IGNORE {
+        return Some(LARGE_IGNORE);
+    }
+    if bytes.contains(&0) {
+        return Some(NUL_IN_IGNORE);
+    }
+    // The library skips the mark of any encoding, `git` that of UTF-8.
+    let marked = |first: &u8| *first >= 0x80 || *first == 0x0e;
+    if !bytes.starts_with(UTF8_MARK)
+        && (bytes.first().is_some_and(marked) || bytes.starts_with(b"+/v"))
+    {
+        return Some(MARKED);
+    }
+    let last = bytes.rsplit(|byte| *byte == b'\n').next();
+    if last.is_some_and(|last| last.ends_with(b"\r")) {
+        return Some(ENDS_IN_CR);
+    }
+    for (line, cut) in ignore_lines(bytes) {
+        if line.is_empty() && cut {
+            return Some(BLANK_PATTERN);
+        }
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if let Some(reason) = ignore_line_doubt(line, fold) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+type IgnoreList = gix::glob::search::pattern::List<gix_ignore::search::Ignore>;
+
+/// One ignore file that was read in full and passed [`ignore_file_doubt`].
+struct IgnoreFile {
+    list: IgnoreList,
+    /// The name `git` prints for the file.
+    source: Vec<u8>,
+    bytes: Vec<u8>,
+    /// Where each line starts and ends in `bytes`, once one was asked for.
+    lines: OnceCell<Vec<(usize, usize)>>,
+}
+
+impl IgnoreFile {
+    /// The content of `file`, or `None` where `git` finds no file. A
+    /// shared file is followed through symbolic links, one of a directory
+    /// is not.
+    fn read(file: &Path, shared: bool) -> Answer<Option<Vec<u8>>> {
+        use std::io::Read;
+        let found = match shared {
+            true => file.metadata(),
+            false => file.symlink_metadata(),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return doubt(UNREAD_IGNORE),
+        };
+        if !found.is_file() {
+            return doubt(match (shared, found.file_type().is_symlink()) {
+                (true, _) => ODD_EXCLUDE,
+                (false, true) => LINKED_IGNORE,
+                (false, false) => ODD_IGNORE,
+            });
+        }
+        if found.len() > LARGEST_IGNORE {
+            return doubt(LARGE_IGNORE);
+        }
+        let Ok(opened) = std::fs::File::open(file) else {
+            return doubt(UNREAD_IGNORE);
+        };
+        // A link may have taken the place of the file since it was looked
+        // at.
+        if !shared
+            && !opened
+                .metadata()
+                .is_ok_and(|opened| same_file(&opened, &found))
+        {
+            return doubt(UNREAD_IGNORE);
+        }
+        let mut bytes = Vec::new();
+        match opened.take(LARGEST_IGNORE + 1).read_to_end(&mut bytes) {
+            Ok(_) if bytes.len() as u64 <= LARGEST_IGNORE => Ok(Some(bytes)),
+            Ok(_) => doubt(LARGE_IGNORE),
+            Err(_) => doubt(UNREAD_IGNORE),
+        }
+    }
+
+    /// The patterns of `file`, which `git` prints as `source`. A file of a
+    /// directory has the name `<directory>/.gitignore` below the root and
+    /// its patterns count from that directory.
+    fn load(file: &Path, source: &[u8], shared: bool, fold: bool) -> Answer<Option<Rc<Self>>> {
+        let Some(bytes) = Self::read(file, shared)? else {
+            return Ok(None);
+        };
+        if let Some(reason) = ignore_file_doubt(&bytes, fold) {
+            return doubt(reason);
+        }
+        let parse = gix_ignore::search::Ignore {
+            support_precious: false,
+        };
+        let name = byte_path(source)?.to_path_buf();
+        let base = (!shared).then_some(Path::new(""));
+        let list = IgnoreList::from_bytes(&bytes, name, base, parse)?;
+        Ok(Some(Rc::new(Self {
+            list,
+            source: source.to_vec(),
+            bytes,
+            lines: OnceCell::new(),
+        })))
+    }
+
+    /// The pattern on line `number` as `git` prints it: the line itself,
+    /// not what the library made of it.
+    fn pattern(&self, number: usize) -> Answer<Vec<u8>> {
+        let lines = self.lines.get_or_init(|| {
+            let start = self.bytes.as_ptr() as usize;
+            ignore_lines(&self.bytes)
+                .map(|(line, _)| (line.as_ptr() as usize - start, line.len()))
+                .collect()
+        });
+        match number.checked_sub(1).and_then(|index| lines.get(index)) {
+            Some((start, length)) => {
+                Ok(trim_trailing_spaces(&self.bytes[*start..start + length]).to_vec())
+            }
+            None => doubt(UNREAD_IGNORE),
+        }
+    }
+}
+
+/// The rule that decides a path: source, line and pattern.
+pub(super) type IgnoreRule = (Vec<u8>, usize, Vec<u8>);
+
+/// A rule and whether it is negated.
+type Decided = (IgnoreRule, bool);
+
+/// The files in the order `git` asks them: those of the directories of a
+/// path, the deepest first, then `info/exclude`, then the file of the user.
+fn in_order<'a>(
+    own: &'a [Rc<IgnoreFile>],
+    shared: [&'a Option<Rc<IgnoreFile>>; 2],
+) -> Vec<&'a IgnoreFile> {
+    let shared = shared.into_iter().flatten();
+    own.iter().rev().chain(shared).map(Rc::as_ref).collect()
+}
+
+/// The last rule that matches `path` in the first of `files` that has one.
+fn deciding_rule(
+    files: &[&IgnoreFile],
+    path: &[u8],
+    is_dir: bool,
+    case: gix::glob::pattern::Case,
+) -> Answer<Option<Decided>> {
+    let name = path.iter().rposition(|byte| *byte == b'/').map(|at| at + 1);
+    for file in files {
+        let matched = gix_ignore::search::pattern_matching_relative_path(
+            &file.list,
+            path.into(),
+            name,
+            Some(is_dir),
+            case,
+        );
+        if let Some(matched) = matched {
+            let pattern = file.pattern(matched.sequence_number)?;
+            let rule = (file.source.clone(), matched.sequence_number, pattern);
+            return Ok(Some((rule, matched.pattern.is_negative())));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `git` reads `path` as it stands and reaches it through no
+/// symbolic link. `directories` keeps what was found for a leading name:
+/// true for a directory.
+fn plain_query(root: &Path, path: &[u8], directories: &mut HashMap<Vec<u8>, bool>) -> Answer<()> {
+    if path.is_empty() || path.contains(&0) || path.starts_with(b"/") || path.starts_with(b":") {
+        return doubt(ODD_QUERY);
+    }
+    let names: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    for (at, name) in names.iter().enumerate() {
+        let closes = name.is_empty() && at > 0 && at + 1 == names.len();
+        if (name.is_empty() && !closes) || *name == b"." || *name == b".." {
+            return doubt(ODD_QUERY);
+        }
+    }
+    if root.as_os_str().len() + 1 + path.len() >= LONGEST_QUERY {
+        return doubt(ODD_QUERY);
+    }
+    let slashes = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
+    for (end, _) in slashes {
+        let leading = &path[..end];
+        let is_directory = match directories.get(leading) {
+            Some(known) => *known,
+            None => {
+                let found = match root.join(byte_path(leading)?).symlink_metadata() {
+                    Ok(found) if found.file_type().is_symlink() => return doubt(BEYOND_LINK),
+                    Ok(found) => found.is_dir(),
+                    // `git` takes a name that is not there for a
+                    // directory.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        false
+                    }
+                    Err(_) => return doubt(UNEXAMINED),
+                };
+                directories.insert(leading.to_vec(), found);
+                found
+            }
+        };
+        if !is_directory {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl Repo {
+    /// For each path the rule that decides it, as `git check-ignore -v
+    /// --non-matching --no-index` names it: source, line and pattern. This
+    /// is `git`'s own walk: the files are read in its order, a leading
+    /// directory that a rule excludes decides for everything below it, and
+    /// no file below such a directory is opened. Every file is read anew
+    /// in each call, so nothing is stale. Either every path is answered or
+    /// the call is a doubt.
+    pub(super) fn ignore_rules(
+        &self,
+        settings: &IgnoreSettings,
+        paths: &[&[u8]],
+    ) -> Answer<Vec<Option<IgnoreRule>>> {
+        let root = self.root.as_path();
+        let mut directories = HashMap::new();
+        for path in paths {
+            plain_query(root, path, &mut directories)?;
+        }
+        let fold = settings.fold;
+        let case = match fold {
+            true => gix::glob::pattern::Case::Fold,
+            false => gix::glob::pattern::Case::Sensitive,
+        };
+        const EXCLUDE: &[u8] = b".git/info/exclude";
+        let exclude =
+            IgnoreFile::load(&self.common_dir().join("info/exclude"), EXCLUDE, true, fold)?;
+        let global = match &settings.global {
+            Some(global) => IgnoreFile::load(&root.join(global), global.as_bytes(), true, fold)?,
+            None => None,
+        };
+        // `git` prints this name for the file of a repository whose `.git`
+        // is a directory, and another one otherwise.
+        let mut exclude_named = None;
+        let mut named = |rule: &IgnoreRule| -> Answer<()> {
+            match rule.0 != EXCLUDE
+                || *exclude_named.get_or_insert_with(|| root.join(".git").is_dir())
+            {
+                true => Ok(()),
+                false => doubt(EXCLUDE_NAME),
+            }
+        };
+
+        let mut loaded: HashMap<Vec<u8>, Option<Rc<IgnoreFile>>> = HashMap::new();
+        let mut rules = Vec::with_capacity(paths.len());
+        for path in paths {
+            // The file of the root first and the deepest one last.
+            let mut own: Vec<Rc<IgnoreFile>> = Vec::new();
+            let mut decided = None;
+            let mut reached = 0;
+            for name in path.split(|byte| *byte == b'/') {
+                let directory = &path[..reached.max(1) - 1];
+                if reached > 0
+                    && let Some((rule, negated)) =
+                        deciding_rule(&in_order(&own, [&exclude, &global]), directory, true, case)?
+                    && !negated
+                {
+                    decided = Some(rule);
+                    break;
+                }
+                let file = match loaded.get(directory) {
+                    Some(file) => file.clone(),
+                    None => {
+                        let mut source = directory.to_vec();
+                        if !source.is_empty() {
+                            source.push(b'/');
+                        }
+                        source.extend_from_slice(b".gitignore");
+                        let file = root.join(byte_path(&source)?);
+                        let file = IgnoreFile::load(&file, &source, false, fold)?;
+                        loaded.insert(directory.to_vec(), file.clone());
+                        file
+                    }
+                };
+                own.extend(file);
+                reached += name.len() + 1;
+            }
+            if decided.is_none() {
+                let is_dir = root
+                    .join(byte_path(path)?)
+                    .symlink_metadata()
+                    .is_ok_and(|found| found.is_dir());
+                let files = in_order(&own, [&exclude, &global]);
+                decided = deciding_rule(&files, path, is_dir, case)?.map(|(rule, _)| rule);
+            }
+            if let Some(rule) = &decided {
+                named(rule)?;
+            }
+            rules.push(decided);
+        }
+        Ok(rules)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lists of the library are built by `gix-ignore` and matched
+    /// through the `gix-glob` of `gix`: they have to be one crate.
+    #[test]
+    fn the_ignore_lists_share_the_glob_crate_of_the_library() {
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        let lock = std::fs::read_to_string(lock).unwrap();
+        let versions = |name: &str| -> Vec<&str> {
+            let named = format!("name = \"{name}\"");
+            lock.split("[[package]]")
+                .filter(|package| package.lines().any(|line| line == named))
+                .map(|package| {
+                    let version = package
+                        .lines()
+                        .find_map(|line| line.strip_prefix("version = "));
+                    version.unwrap().trim_matches('"')
+                })
+                .collect()
+        };
+        assert_eq!(versions("gix-glob"), ["0.30.0"]);
+        assert_eq!(versions("gix-ignore"), ["0.25.0"]);
+        assert_eq!(versions("gix"), ["0.91.0"]);
+    }
+
+    #[test]
+    fn trailing_spaces_are_dropped_as_git_drops_them() {
+        let rows: [(&[u8], &[u8]); 12] = [
+            (b"", b""),
+            (b"a", b"a"),
+            (b"a  ", b"a"),
+            (b"  ", b""),
+            (b" a", b" a"),
+            (b"a b  ", b"a b"),
+            (b"a\t ", b"a\t"),
+            (b"a \t", b"a \t"),
+            (b"a\\ ", b"a\\ "),
+            (b"a\\  ", b"a\\ "),
+            (b"a \\ ", b"a \\ "),
+            // A backslash as the last byte: nothing is dropped.
+            (b"a  b  \\", b"a  b  \\"),
+        ];
+        for (line, trimmed) in rows {
+            assert_eq!(trim_trailing_spaces(line), trimmed, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn lines_are_cut_and_counted_as_git_does() {
+        let lines = |bytes: &'static [u8]| ignore_lines(bytes).collect::<Vec<_>>();
+        let plain = |line: &'static [u8]| (line, false);
+        assert_eq!(lines(b""), []);
+        assert_eq!(lines(b"\n"), [plain(b"")]);
+        assert_eq!(lines(b"a"), [plain(b"a")]);
+        assert_eq!(lines(b"a\n"), [plain(b"a")]);
+        assert_eq!(lines(b"a\n\nb"), [plain(b"a"), plain(b""), plain(b"b")]);
+        let cut: (&[u8], bool) = (b"a", true);
+        assert_eq!(lines(b"a\r\nb\n"), [cut, plain(b"b")]);
+        assert_eq!(lines(b"a\r\r\n"), [(&b"a\r"[..], true)]);
+        assert_eq!(lines(b"\r\n"), [(&b""[..], true)]);
+        assert_eq!(lines(b"\xef\xbb\xbfa\n"), [plain(b"a")]);
+        assert_eq!(lines(b"\xef\xbb\xbf"), []);
+        assert_eq!(
+            lines(b"a\n\xef\xbb\xbfb\n"),
+            [plain(b"a"), plain(b"\xef\xbb\xbfb")]
+        );
+    }
+
+    /// For each rule of the scanner the smallest files that need it and the
+    /// nearest ones that do not.
+    #[test]
+    fn the_scanner_doubts_a_shape_and_not_its_neighbour() {
+        let either: &[(&[u8], Option<&str>)] = &[
+            (b"", None),
+            (b"a", None),
+            (b"a\n", None),
+            (b"# c\n\na\n!b/\n", None),
+            (b"\0", Some(NUL_IN_IGNORE)),
+            (b"a\nb\0\n", Some(NUL_IN_IGNORE)),
+            (b"# \0\n", Some(NUL_IN_IGNORE)),
+            (b"\x80", Some(MARKED)),
+            (b"\x7f", None),
+            (b"\xff\xfe", Some(MARKED)),
+            (b"\x0e", Some(MARKED)),
+            (b"\x0f", None),
+            (b"\x0d\n", Some(BLANK_PATTERN)),
+            (b"+/v", Some(MARKED)),
+            (b"+/v8-", Some(MARKED)),
+            (b"+/w", None),
+            (b"a+/v", None),
+            (b"a\x80\n", None),
+            (b"\xef\xbb\xbf", None),
+            (b"\xef\xbb\xbf\x80\n", None),
+            (b"\xef\xbb\xbf+/v\n", None),
+            (b"\xef\xbb", Some(MARKED)),
+            (b"a\r", Some(ENDS_IN_CR)),
+            (b"\r", Some(ENDS_IN_CR)),
+            (b"a\n\r", Some(ENDS_IN_CR)),
+            (b"\xef\xbb\xbf\r", Some(ENDS_IN_CR)),
+            (b"a\r\n", None),
+            (b"a\rb", None),
+            (b"a\r\r\n", None),
+            (b"\r\n", Some(BLANK_PATTERN)),
+            (b"a\r\n\r\nb\r\n", Some(BLANK_PATTERN)),
+            (b"\r\r\n", Some(BLANK_PATTERN)),
+            (b"\n", None),
+            (b"a\n\nb\n", None),
+            (b" ", Some(BLANK_PATTERN)),
+            (b"   \n", Some(BLANK_PATTERN)),
+            (b"\t", Some(BLANK_PATTERN)),
+            (b"\x0b\x0c", Some(BLANK_PATTERN)),
+            (b"/", Some(BLANK_PATTERN)),
+            (b"/  ", Some(BLANK_PATTERN)),
+            (b" /", Some(BLANK_PATTERN)),
+            (b"\t/\t", Some(BLANK_PATTERN)),
+            (b"!", Some(BLANK_PATTERN)),
+            (b"!/", Some(BLANK_PATTERN)),
+            (b"! ", Some(BLANK_PATTERN)),
+            (b"a\n!\n", Some(BLANK_PATTERN)),
+            (b"!a", None),
+            (b"/a", None),
+            (b"a/", None),
+            (b"//", None),
+            (b"!!", None),
+            (b"\ta", None),
+            (b"# \n#\n", None),
+            (b"\\$", Some(ESCAPED_DOLLAR)),
+            (b"\\$a", Some(ESCAPED_DOLLAR)),
+            (b"!\\$a", Some(ESCAPED_DOLLAR)),
+            (b"$", None),
+            (b"$a", None),
+            (b"a**", Some(ASTERISKS)),
+            (b"**a", Some(ASTERISKS)),
+            (b"***", Some(ASTERISKS)),
+            (b"a/***/b", Some(ASTERISKS)),
+            (b"a/**b", Some(ASTERISKS)),
+            (b"a**/b", Some(ASTERISKS)),
+            (b"** x", Some(ASTERISKS)),
+            (b"**/a/**b", Some(ASTERISKS)),
+            (b"!a**", Some(ASTERISKS)),
+            (b"**", None),
+            (b"**  ", None),
+            (b"!**", None),
+            (b"**/a", None),
+            (b"!**/a", None),
+            (b"a/**", None),
+            (b"a/**/b", None),
+            (b"**/a/**/b/**", None),
+            (b"a*", None),
+            (b"*/*", None),
+            (b"*a*", None),
+            (b"# a**\n", None),
+        ];
+        for (bytes, doubt) in either {
+            for fold in [false, true] {
+                assert_eq!(ignore_file_doubt(bytes, fold), *doubt, "{bytes:?} {fold}");
+            }
+        }
+        let folded: &[(&[u8], Option<&str>)] = &[
+            (b"\\", Some(FOLDED_ESCAPE)),
+            (b"a\\$", Some(FOLDED_ESCAPE)),
+            (b"/\\$", Some(FOLDED_ESCAPE)),
+            (b"a\\ ", Some(FOLDED_ESCAPE)),
+            (b"\\#a", Some(FOLDED_ESCAPE)),
+            (b"[A]", Some(FOLDED_CLASS)),
+            (b"[a]B", Some(FOLDED_CLASS)),
+            (b"B[a]", Some(FOLDED_CLASS)),
+            (b"[", None),
+            (b"[a]", None),
+            (b"aB", None),
+            (b"A-b", None),
+            (b"*.py[cod]", None),
+            (b"[!a]", None),
+            (b"[[:alpha:]]", Some(FOLDED_CLASS)),
+            (b"[:", Some(FOLDED_CLASS)),
+            (b"[a:]", None),
+            (b"[a-c]", None),
+            (b"[a-a]", None),
+            (b"[0-9]", None),
+            (b"[a-cx-z0-3]", None),
+            (b"[c-a]", Some(FOLDED_CLASS)),
+            (b"[9-0]", Some(FOLDED_CLASS)),
+            (b"[a-9]", Some(FOLDED_CLASS)),
+            (b"[0-z]", Some(FOLDED_CLASS)),
+            (b"[%-a]", Some(FOLDED_CLASS)),
+            (b"[a-]", Some(FOLDED_CLASS)),
+            (b"[-a]", Some(FOLDED_CLASS)),
+            (b"[a]-", Some(FOLDED_CLASS)),
+            (b"-[a]", Some(FOLDED_CLASS)),
+            (b"a-b[c]", None),
+            (b"x\n[a-c]\n[c-a]\n", Some(FOLDED_CLASS)),
+            (b"# [A]\\\n", None),
+        ];
+        for (bytes, doubt) in folded {
+            assert_eq!(ignore_file_doubt(bytes, true), *doubt, "{bytes:?}");
+            assert_eq!(ignore_file_doubt(bytes, false), None, "{bytes:?}");
+        }
+        let largest = vec![b'a'; LARGEST_IGNORE as usize];
+        assert_eq!(ignore_file_doubt(&largest, false), None);
+        let larger = vec![b'a'; LARGEST_IGNORE as usize + 1];
+        assert_eq!(ignore_file_doubt(&larger, false), Some(LARGE_IGNORE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_query_is_taken_as_it_stands_or_left_to_git() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+        std::fs::write(root.join("file"), b"").unwrap();
+        std::os::unix::fs::symlink("dir", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("sub", root.join("dir/inner")).unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
+        let verdict = |path: &[u8]| plain_query(root, path, &mut HashMap::new()).err();
+        let reason = |path: &[u8]| verdict(path).map(|doubt| doubt.0);
+        for path in [
+            &b"a"[..],
+            b"a/",
+            b"a/b/",
+            b"dir/sub/x",
+            b"dir/sub/",
+            b"missing/x/y",
+            b"file/x",
+            b"file/",
+            b"link",
+            b"dangling",
+            b"dir/inner",
+            b"...",
+            b".a/b.",
+            b"a:b",
+            b"\xff/\xfe",
+            b".git/config",
+        ] {
+            assert_eq!(reason(path), None, "{path:?}");
+        }
+        for path in [
+            &b""[..],
+            b"/",
+            b"/a",
+            b":a",
+            b":/",
+            b"a\0",
+            b"a//b",
+            b"a//",
+            b".",
+            b"./a",
+            b"a/.",
+            b"a/./b",
+            b"..",
+            b"../a",
+            b"a/..",
+            b"a/../b",
+        ] {
+            assert_eq!(reason(path), Some(ODD_QUERY), "{path:?}");
+        }
+        for path in [
+            &b"link/x"[..],
+            b"link/",
+            b"link/sub/x",
+            b"dir/inner/x",
+            b"dir/inner/",
+            b"dangling/x",
+            b"dangling/",
+        ] {
+            assert_eq!(reason(path), Some(BEYOND_LINK), "{path:?}");
+        }
+        let room = LONGEST_QUERY - root.as_os_str().len() - 1;
+        assert_eq!(reason(&vec![b'a'; room - 1]), None);
+        assert_eq!(reason(&vec![b'a'; room]), Some(ODD_QUERY));
+        // What was found for a leading name is kept for the call.
+        let mut kept = HashMap::new();
+        plain_query(root, b"dir/sub/x", &mut kept).unwrap();
+        plain_query(root, b"file/x/y", &mut kept).unwrap();
+        plain_query(root, b"missing/x/y", &mut kept).unwrap();
+        let mut found: Vec<(&[u8], bool)> = kept
+            .iter()
+            .map(|(name, is)| (name.as_slice(), *is))
+            .collect();
+        found.sort();
+        let wanted: [(&[u8], bool); 4] = [
+            (b"dir", true),
+            (b"dir/sub", true),
+            (b"file", false),
+            (b"missing", false),
+        ];
+        assert_eq!(found, wanted);
+    }
 
     #[test]
     fn only_listed_git_variables_keep_the_library() {

@@ -1156,3 +1156,174 @@ fn readers_see_a_value_the_writer_has_set() {
         });
     }
 }
+
+/// The settings of an ignore query from listings `git` could print, for
+/// the values of `HOME` and `XDG_CONFIG_HOME` it was probed with. Reads no
+/// repository and no environment.
+#[test]
+fn the_settings_of_an_ignore_query_are_read_as_git_reads_them() {
+    use crate::git::facts::IgnoreSettings;
+    use std::ffi::OsStr;
+    const EXCLUDES_FILE: &str = "core.excludesFile is not a plain path";
+    const HOME_NOT_TEXT: &str = "the home of the user is not text";
+
+    /// One entry for each value; `None` is a key without a value.
+    fn listing(key: &str, values: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut listing = Vec::new();
+        for (index, value) in values.iter().enumerate() {
+            // The file of the user first, as `git` lists it.
+            let origin: &[u8] = match index + 1 < values.len() {
+                true => b"global\0file:/home/u/.gitconfig\0",
+                false => b"local\0file:.git/config\0",
+            };
+            listing.extend_from_slice(origin);
+            listing.extend_from_slice(key.as_bytes());
+            if let Some(value) = value {
+                listing.push(b'\n');
+                listing.extend_from_slice(value);
+            }
+            listing.push(0);
+        }
+        listing
+    }
+    let settings = |listing: &[u8], home: Option<&OsStr>, xdg: Option<&OsStr>| {
+        let facts = Facts::parse(listing, Path::new("/root")).ok().unwrap();
+        facts.ignore_settings(home, xdg).map_err(|doubt| doubt.0)
+    };
+    let os = |text: &'static str| Some(OsStr::new(text));
+    let global = |values: &[Option<&[u8]>], home: Option<&OsStr>, xdg: Option<&OsStr>| {
+        settings(&listing("core.excludesfile", values), home, xdg).map(|settings| {
+            assert!(!settings.fold);
+            settings.global
+        })
+    };
+    let found = |path: &str| Ok(Some(path.to_owned()));
+
+    // Nothing configured: the default below XDG_CONFIG_HOME, else below
+    // HOME, joined as text.
+    assert_eq!(global(&[], os("/h"), None), found("/h/.config/git/ignore"));
+    assert_eq!(
+        global(&[], os("/h/"), None),
+        found("/h//.config/git/ignore")
+    );
+    assert_eq!(global(&[], os("/h"), os("/xdg")), found("/xdg/git/ignore"));
+    assert_eq!(
+        global(&[], os("/h"), os("/xdg/")),
+        found("/xdg//git/ignore")
+    );
+    assert_eq!(global(&[], None, os("../xdg")), found("../xdg/git/ignore"));
+    assert_eq!(
+        global(&[], os("/h"), os("")),
+        found("/h/.config/git/ignore")
+    );
+    assert_eq!(global(&[], None, None), Ok(None));
+    assert_eq!(global(&[], os(""), None), Ok(None));
+    assert_eq!(global(&[], os(""), os("")), Ok(None));
+    assert_eq!(global(&[], None, os("")), Ok(None));
+
+    // A configured path is printed as it stands; `~/` is HOME.
+    for plain in [
+        "/h/gl",
+        "/h/../h/gl",
+        "/h//gl",
+        "./rel",
+        "rel",
+        "a ~/b",
+        "a:b",
+        "caf\u{e9}",
+    ] {
+        let value = [Some(plain.as_bytes())];
+        for home in [None, os(""), os("/h")] {
+            assert_eq!(global(&value, home, os("/xdg")), found(plain), "{plain}");
+        }
+    }
+    let tilde = [Some(&b"~/gl"[..])];
+    assert_eq!(global(&tilde, os("/h"), os("/xdg")), found("/h/gl"));
+    assert_eq!(global(&tilde, os("/h/"), None), found("/h//gl"));
+    assert_eq!(global(&tilde, os("/t//home"), None), found("/t//home/gl"));
+    assert_eq!(global(&tilde, os("../home"), None), found("../home/gl"));
+    assert_eq!(global(&[Some(b"~//gl")], os("/h"), None), found("/h//gl"));
+    assert_eq!(global(&tilde, None, os("/xdg")), Err(EXCLUDES_FILE));
+    assert_eq!(global(&tilde, os(""), os("/xdg")), Err(EXCLUDES_FILE));
+    for odd in [
+        Some(&b""[..]),
+        None,
+        Some(b"~"),
+        Some(b"~user/gl"),
+        Some(b":(optional)/h/gl"),
+        Some(b":"),
+        Some(b"%(prefix)/gl"),
+        Some(b"/h/\xff"),
+    ] {
+        assert_eq!(
+            global(&[odd], os("/h"), os("/xdg")),
+            Err(EXCLUDES_FILE),
+            "{odd:?}"
+        );
+        // `git` converts every value, so one it refuses spoils the last.
+        let before = [odd, Some(b"/h/gl")];
+        assert_eq!(
+            global(&before, os("/h"), None),
+            Err(EXCLUDES_FILE),
+            "{odd:?}"
+        );
+    }
+    let two = [Some(&b"/first"[..]), Some(b"~/last")];
+    assert_eq!(global(&two, os("/h"), None), found("/h/last"));
+    let two = [Some(&b"~/first"[..]), Some(b"last")];
+    assert_eq!(global(&two, None, None), found("last"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = Some(OsStr::from_bytes(b"/h\xff"));
+        assert_eq!(global(&[], raw, None), Err(HOME_NOT_TEXT));
+        assert_eq!(global(&[], os("/h"), raw), Err(HOME_NOT_TEXT));
+        assert_eq!(global(&[], raw, os("/xdg")), found("/xdg/git/ignore"));
+        assert_eq!(global(&[], raw, os("")), Err(HOME_NOT_TEXT));
+        assert_eq!(global(&tilde, raw, os("/xdg")), Err(EXCLUDES_FILE));
+        assert_eq!(global(&[Some(b"/h/gl")], raw, raw), found("/h/gl"));
+    }
+
+    let fold = |values: &[Option<&[u8]>]| {
+        settings(&listing("core.ignorecase", values), None, None).map(|settings| {
+            assert_eq!(settings.global, None);
+            settings.fold
+        })
+    };
+    assert_eq!(fold(&[]), Ok(false));
+    for yes in [
+        Some(&b"true"[..]),
+        Some(b"yes"),
+        Some(b"on"),
+        Some(b"1"),
+        Some(b"TRUE"),
+        None,
+    ] {
+        assert_eq!(fold(&[yes]), Ok(true), "{yes:?}");
+        assert_eq!(fold(&[yes, Some(b"false")]), Ok(false), "{yes:?}");
+    }
+    for no in [&b"false"[..], b"no", b"off", b"0", b""] {
+        assert_eq!(fold(&[Some(no)]), Ok(false), "{no:?}");
+        assert_eq!(fold(&[Some(no), Some(b"true")]), Ok(true), "{no:?}");
+    }
+    // `git` folds for 2 and -1 and dies on a word it does not know.
+    for odd in [&b"2"[..], b"-1", b"maybe"] {
+        assert_eq!(fold(&[Some(odd)]), Err(NOT_BOOLEAN), "{odd:?}");
+        assert_eq!(
+            fold(&[Some(odd), Some(b"true")]),
+            Err(NOT_BOOLEAN),
+            "{odd:?}"
+        );
+    }
+
+    let both = b"local\0file:.git/config\0core.ignorecase\ntrue\0\
+                 local\0file:.git/config\0core.excludesfile\n~/gl\0";
+    assert_eq!(
+        settings(both, os("/h"), os("/xdg")),
+        Ok(IgnoreSettings {
+            fold: true,
+            global: Some("/h/gl".to_owned()),
+        })
+    );
+}

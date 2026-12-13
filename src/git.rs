@@ -199,6 +199,7 @@ enum Helper {
     TreeChanges,
     NewObjects,
     HistoryChanges,
+    IgnoreRules,
     #[cfg(test)]
     Probe,
 }
@@ -2629,7 +2630,30 @@ impl GitRepo {
         paths: &[&[u8]],
         failure: &str,
     ) -> Result<Vec<Option<DecidingRule>>> {
-        self.ignore_rules_git(paths, failure)
+        if ignore_query(paths, failure)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.route_facts(
+            Helper::IgnoreRules,
+            // No object is read; a repository with replace refs stays
+            // with `git` all the same.
+            library::Purpose::Replaced,
+            |repo, facts| {
+                let (home, xdg) = (
+                    std::env::var_os("HOME"),
+                    std::env::var_os("XDG_CONFIG_HOME"),
+                );
+                let settings = facts.ignore_settings(home.as_deref(), xdg.as_deref())?;
+                let rules = repo.ignore_rules(&settings, paths)?;
+                let named = |(source, line, pattern)| DecidingRule {
+                    source,
+                    line,
+                    pattern,
+                };
+                Ok(rules.into_iter().map(|rule| rule.map(named)).collect())
+            },
+            || self.ignore_rules_git(paths, failure),
+        )
     }
 
     fn ignore_rules_git(

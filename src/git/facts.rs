@@ -5,6 +5,7 @@
 //! derived here is the one `git` would act on, or a doubt.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::library::{Answer, Doubt};
@@ -33,6 +34,8 @@ const NO_URL: &str = "the remote has no URL in the configuration";
 const AMBIGUOUS_RULE: &str = "one URL prefix is rewritten to two bases";
 const NOT_OWN_REMOTE: &str = "the remote is not set in the repository's own configuration";
 const READ_BY_COMMAND: &str = "configuration the command reads";
+const EXCLUDES_FILE: &str = "core.excludesFile is not a plain path";
+const HOME_NOT_TEXT: &str = "the home of the user is not text";
 
 fn doubt<T>(reason: &'static str) -> Answer<T> {
     Err(Doubt(reason))
@@ -471,6 +474,69 @@ impl Facts {
             return doubt(STORE);
         }
         self.unset(&["core.bigfilethreshold", "core.prefersymlinkrefs"], STORE)
+    }
+}
+
+/// What `git` reads beside the ignore files themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct IgnoreSettings {
+    /// `core.ignoreCase`.
+    pub fold: bool,
+    /// The exclude file of the user as `git` prints it; read below the
+    /// root when it is relative.
+    pub global: Option<String>,
+}
+
+impl Facts {
+    /// The settings of an ignore query, with `HOME` and `XDG_CONFIG_HOME`
+    /// as the caller found them. `git` joins them to the rest as text.
+    pub(super) fn ignore_settings(
+        &self,
+        home: Option<&OsStr>,
+        xdg: Option<&OsStr>,
+    ) -> Answer<IgnoreSettings> {
+        let fold = self.boolean("core.ignorecase")?.unwrap_or(false);
+        let mut configured = None;
+        for value in self.all("core.excludesfile") {
+            match value.map(std::str::from_utf8) {
+                // An empty value disables the file, `:(optional)` depends
+                // on the version, and `git` dies on a key without a value
+                // and on a user it does not know.
+                Some(Ok(path))
+                    if !path.is_empty()
+                        && !path.starts_with(':')
+                        && !path.starts_with("%(")
+                        && (!path.starts_with('~') || path.starts_with("~/")) =>
+                {
+                    configured = Some(path);
+                }
+                _ => return doubt(EXCLUDES_FILE),
+            }
+        }
+        let (home, xdg) = (
+            home.filter(|value| !value.is_empty()),
+            xdg.filter(|value| !value.is_empty()),
+        );
+        let global = match configured {
+            Some(path) => match path.strip_prefix('~') {
+                Some(rest) => match home.and_then(OsStr::to_str) {
+                    Some(home) => Some(format!("{home}{rest}")),
+                    None => return doubt(EXCLUDES_FILE),
+                },
+                None => Some(path.to_owned()),
+            },
+            None => match (xdg, home) {
+                (Some(base), _) => Some((base, "/git/ignore")),
+                (None, Some(base)) => Some((base, "/.config/git/ignore")),
+                (None, None) => None,
+            }
+            .map(|(base, rest)| match base.to_str() {
+                Some(base) => Ok(format!("{base}{rest}")),
+                None => doubt(HOME_NOT_TEXT),
+            })
+            .transpose()?,
+        };
+        Ok(IgnoreSettings { fold, global })
     }
 }
 
