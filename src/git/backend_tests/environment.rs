@@ -100,6 +100,8 @@ impl Stage {
         write("home/order-file/.gitconfig", &order);
         write("home/tree-depth/.gitconfig", "[core]\n\tmaxTreeDepth = 2\n");
         write("damaged-index", "no index\n");
+        #[cfg(unix)]
+        super::ignore_sources::furnish(lab, &base);
 
         let listed: String = ids
             .iter()

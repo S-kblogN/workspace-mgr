@@ -1166,6 +1166,7 @@ fn the_settings_of_an_ignore_query_are_read_as_git_reads_them() {
     use std::ffi::OsStr;
     const EXCLUDES_FILE: &str = "core.excludesFile is not a plain path";
     const HOME_NOT_TEXT: &str = "the home of the user is not text";
+    const EMPTY_HOME: &str = "the home of the user is empty";
 
     /// One entry for each value; `None` is a key without a value.
     fn listing(key: &str, values: &[Option<&[u8]>]) -> Vec<u8> {
@@ -1217,9 +1218,11 @@ fn the_settings_of_an_ignore_query_are_read_as_git_reads_them() {
         found("/h/.config/git/ignore")
     );
     assert_eq!(global(&[], None, None), Ok(None));
-    assert_eq!(global(&[], os(""), None), Ok(None));
-    assert_eq!(global(&[], os(""), os("")), Ok(None));
     assert_eq!(global(&[], None, os("")), Ok(None));
+    // An empty HOME is joined like any other: `/.config/git/ignore`.
+    assert_eq!(global(&[], os(""), None), Err(EMPTY_HOME));
+    assert_eq!(global(&[], os(""), os("")), Err(EMPTY_HOME));
+    assert_eq!(global(&[], os(""), os("/xdg")), found("/xdg/git/ignore"));
 
     // A configured path is printed as it stands; `~/` is HOME.
     for plain in [

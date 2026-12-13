@@ -36,6 +36,7 @@ const NOT_OWN_REMOTE: &str = "the remote is not set in the repository's own conf
 const READ_BY_COMMAND: &str = "configuration the command reads";
 const EXCLUDES_FILE: &str = "core.excludesFile is not a plain path";
 const HOME_NOT_TEXT: &str = "the home of the user is not text";
+const EMPTY_HOME: &str = "the home of the user is empty";
 
 fn doubt<T>(reason: &'static str) -> Answer<T> {
     Err(Doubt(reason))
@@ -513,20 +514,20 @@ impl Facts {
                 _ => return doubt(EXCLUDES_FILE),
             }
         }
-        let (home, xdg) = (
-            home.filter(|value| !value.is_empty()),
-            xdg.filter(|value| !value.is_empty()),
-        );
+        let xdg = xdg.filter(|value| !value.is_empty());
         let global = match configured {
             Some(path) => match path.strip_prefix('~') {
                 Some(rest) => match home.and_then(OsStr::to_str) {
-                    Some(home) => Some(format!("{home}{rest}")),
-                    None => return doubt(EXCLUDES_FILE),
+                    Some(home) if !home.is_empty() => Some(format!("{home}{rest}")),
+                    _ => return doubt(EXCLUDES_FILE),
                 },
                 None => Some(path.to_owned()),
             },
             None => match (xdg, home) {
                 (Some(base), _) => Some((base, "/git/ignore")),
+                // `git` joins an empty home to the name like any other
+                // and reads a file at the top of the file system.
+                (None, Some(base)) if base.is_empty() => return doubt(EMPTY_HOME),
                 (None, Some(base)) => Some((base, "/.config/git/ignore")),
                 (None, None) => None,
             }

@@ -20,6 +20,8 @@ mod facts;
 mod fallbacks;
 mod generated;
 mod histories;
+#[cfg(unix)]
+mod ignore_sources;
 mod ignores;
 mod listings;
 mod objects;
