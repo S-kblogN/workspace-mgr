@@ -69,6 +69,28 @@ A helper that compares trees or walks history follows four rules as well:
   command reaches: `new_objects` has a body and stays on `git` for that
   reason.
 
+A helper that reads rule files of the work tree (`ignore_rules` is the
+one) follows the rules of a read helper, and these:
+
+- Its body is Git's own walk over the files, read in Git's order within
+  the call and kept nowhere. It does not use the library's ignore stack,
+  directory walk or status, and it never reads an index.
+- It scans the bytes of every file it reads for the shapes the library
+  matches differently from `git`, and each such shape is a doubt before
+  any answer. A new difference becomes a scan rule with the smallest file
+  that needs it as a row of `ignores.rs`; no rule is loosened without the
+  generated comparison of `ignores_generated.rs` over the widened shape.
+- What it reports is taken from the file's own line, not from the
+  library's parsed pattern.
+- The comparison tests set `core.ignoreCase` and `core.excludesFile` in the
+  repository of each case, so that neither the file system nor the user
+  of the machine decides, and they run the walk once without the scan to
+  show that the generated patterns still reach every scan rule.
+- It enters `MOVED` only when the commands gain on every release platform
+  under the rules `workspace-mgr manage` itself writes. `ignore_rules` has
+  a body and stays on `git`: where case is folded, two of those rules send
+  every query back to `git`.
+
 A value from Git's configuration comes from `Facts` (`src/git/facts.rs`),
 which is Git's own listing; do not read a config file of the user or the
 system in the library.

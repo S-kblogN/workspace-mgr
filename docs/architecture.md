@@ -217,8 +217,11 @@ need no index and no work tree, are done inside the process by the `gix`
 library when it is sure of the result, and everything else runs the `git`
 executable. The rules for the first are under
 [Queries answered in the process](#queries-answered-in-the-process),
-[Writes made in the process](#writes-made-in-the-process) and
+[Writes made in the process](#writes-made-in-the-process),
 [Comparisons and walks made in the process](#comparisons-and-walks-made-in-the-process).
+The one question about ignore rules that has a library body, and why `git`
+still answers it, is under
+[Ignore rules resolved in the process](#ignore-rules-resolved-in-the-process).
 
 - Git 2.36.0 or newer is required. The version is asked once per process,
   before the first Git command, and an older Git is refused with one error.
@@ -241,10 +244,13 @@ executable. The rules for the first are under
   argument lists and no raw output, so their bodies can be replaced without
   touching callers. Tree comparisons and history walks are functions of
   `GitRepo` too (`changed_paths`, `tree_changes`, `new_objects`,
-  `history_changes`, and the five that always run `git`). A test scans the
-  other source files for raw query commands, `diff-tree`, `rev-list`, `log`
-  and `show` among them, and fails when one appears; the one exception (a
-  read of a private index) is pinned to its call.
+  `history_changes`, and the five that always run `git`), and so are the
+  questions about ignore rules and attributes (`ignore_rules`,
+  `shadow_ignore_rules`, `shadow_ignored`, `ignores_unindexed`,
+  `ignores_untracked`, `filter_attribute`). A test scans the other source
+  files for raw query commands, `diff-tree`, `rev-list`, `log`, `show`,
+  `check-ignore` and `check-attr` among them, and fails when one appears;
+  the one exception (a read of a private index) is pinned to its call.
 - Each query has three outcomes: a value, absent (or "no"), and an error. A
   Git failure, a ref Git cannot read, or a revision that is not a tree is an
   error and is never read as absent, because several of these answers decide
@@ -674,8 +680,8 @@ These stay on `git` by design:
   rules, one process.
 - Every command that runs on a private index (`GIT_INDEX_FILE`):
   `read-tree`, `add -A`, `update-index`, `ls-files`, `diff --cached`,
-  `status`, `check-ignore`, `write-tree`, `restore --staged`,
-  `checkout-index`. The publication index is filled from the work tree by
+  `status`, `write-tree`, `restore --staged`, `checkout-index`. The
+  publication index is filled from the work tree by
   `git add -A` and then read by these commands, so it is not a function of
   tree objects, and the library's index writing is incomplete. The one
   flow that only combines trees (an archive cancellation) runs four
@@ -702,6 +708,153 @@ publications and refreshes under each backend and counts the `diff-tree`,
 
 The differences that are known and left are listed under
 [Platform support](platform-support.md).
+
+## Ignore rules resolved in the process
+
+One question about ignore rules has a library body: `ignore_rules`, the rule
+that decides each of some paths in the checkout itself, with the file that
+holds it, its line and its text, the index left aside (`git check-ignore -v
+-z --non-matching --no-index --stdin`). A plan and a publication ask it for
+the content their scopes hide, to refuse content that only a rule outside
+the publication hides. The check of nested repositories asks it for the
+directories an ignore rule makes opaque and for the rule that hides each
+nested repository. No answer authorizes a deletion, and every caller stops
+on an error.
+
+In a release `git` answers it, as it answers every other question about
+ignore rules and attributes. The library body passes the tests below and
+runs only in them and under the test-only backend value `library`. The
+reason follows the list of doubts below, and the numbers are under
+[Performance](performance.md#measurements).
+
+The body does not use the library's own ignore stack, directory walk or
+status. The stack differed from `git` in a fifth of the rows of 800 random
+repositories, for reasons no check of the input can see: it matches the
+root against the user's patterns, reports the deepest excluded parent where
+`git` reports the outermost, and lets a negated rule of a parent decide for
+its children. The body is instead Git's own walk, written over the
+library's pattern lists and its `wildmatch`:
+
+- The sources are read in the call, in Git's order, and dropped at its
+  end, so a file edited between two calls is seen: the `.gitignore` of the
+  root, then for each leading directory of a path its own `.gitignore`,
+  `info/exclude` of the common directory, and the file `core.excludesFile`
+  names, or `$XDG_CONFIG_HOME/git/ignore`, or `$HOME/.config/git/ignore`.
+  `core.ignoreCase` and `core.excludesFile` come from Git's configuration
+  listing, `HOME` and `XDG_CONFIG_HOME` from the environment at each call.
+- Each leading directory of a path is asked first, as a directory, from
+  the outside in. One that a rule excludes decides for everything below
+  it, and no file below it is read; one that a negated rule matches does
+  not. Then the path itself is asked, as a directory when it is one in the
+  work tree and not a link.
+- For one name the lists are asked deepest directory first, then
+  `info/exclude`, then the user's file, and in a list the last matching
+  line wins.
+- The answer names the source as `git` spells it, the line counted over
+  every line of the file, and the pattern as the line stands in the file
+  after Git's trim of trailing spaces, not as the library normalises it.
+  `None` for a path means that every source on its way was read in full or
+  is absent and no line matched.
+
+Every difference found between this walk and `git` is a shape of a pattern
+file, of a query or of the repository, and each is a doubt before any
+answer; a doubt at one path sends the whole call to `git`. The bytes of
+every file read are scanned for: a NUL byte; a first byte that may belong
+to a byte order mark other than UTF-8's; a carriage return at the end of
+the file; a pattern that is empty or blank after Git's trim; a pattern
+that starts with `\$`; asterisks in a run other than `**` between slashes
+or the ends of the pattern, which Git reads differently from version 2.52
+on; and, where `core.ignoreCase` is true, any backslash and any class with
+an upper-case letter in its line, a named class, or a range that is not
+between two lower-case letters or two digits in order (Git folds the path
+and the literal text of a pattern and compares the members of a class as
+they are, the library folds both sides). A path is `git`'s when it is
+empty, starts with `/` or `:`, has an empty, `.` or `..` component, lies
+beyond a symbolic link, cannot be examined, or makes 1,000 bytes with the
+root. A source is `git`'s when a `.gitignore` is a symbolic link, not a
+file, or replaced between the look and the read; when an exclude file is
+not a file (Git dies); when a file is larger than 1 MiB or cannot be
+read; when `core.excludesFile` is empty, has no value, or starts with `:`,
+`%(` or `~` other than `~/`; when `HOME` is needed and unset, empty or not
+text; and when a rule of `info/exclude` decides in a checkout whose `.git`
+is a file, where Git prints that source under a name of its own. On a
+platform other than Unix every call is `git`'s. The cases of
+[Queries answered in the process](#queries-answered-in-the-process) apply
+as well, among them a `GIT_` variable off the short list, an include in
+the configuration, a bare repository and replace refs.
+
+The root ignore file `workspace-mgr manage` writes holds `[Dd]esktop.ini`
+and `\#*\#`. Where `core.ignoreCase` is true, as `git init` and `git
+clone` set it on a file system that folds case (macOS by default), the
+scan doubts both, and that file is read for every path. With the library
+asked first, every such query of a managed repository there came back to
+`git`, about half a millisecond later than a query sent to `git` at once,
+and a rename or an archive over ignored directories started one `git
+config --list` it does not start now. Where case is not folded the
+library answers under these rules, in 0.2 to 0.5 ms instead of 6 to 7 ms,
+and a plan or a publication over ignored content starts three processes
+fewer; that was measured with `core.ignoreCase = false` on macOS and not
+on Linux. A gain on one platform and a small loss on the other is not
+what a query moves for, so `ignore_rules` is not among the queries the
+library answers by default. The scan would have to tell `[Dd]` (which
+both read alike) from `[D]`, and an escaped character that is not a
+letter from an escaped letter, and the generated comparison would have to
+hold over the widened shapes, before that changes.
+
+Known and recorded for that day: the library reads each ignore file once
+per question, where `git` reads the `.gitignore` of a directory again
+whenever the paths of one question leave it and come back, so with a file
+replaced in between Git's own answer can mix two contents and the
+library's is that of one; the answers were compared with Git 2.54.0, and
+a shape another version reads differently that nobody measured would
+differ; `HOME` and `XDG_CONFIG_HOME` are read at each question, and
+`core.ignoreCase` and `core.excludesFile` are as fresh as the watched
+config files.
+
+These have no library body and stay on `git` by design:
+
+- The two questions about a directory that stands in for the work tree
+  (`shadow_ignore_rules` before an archive or a rename moves nested
+  repositories, `shadow_ignored` before files are untracked or tracked
+  again): the stand-in has no `.git`, Git prints `info/exclude` there
+  under an absolute name of its own, a relative `core.excludesFile` is
+  resolved differently at the two sites, and each runs once per command.
+- `git check-ignore --no-index <path>` of `manage` and of the storage
+  import, the guard that the private state is ignored: one process, and
+  the path goes through the argument list, which Git may rewrite.
+- `git check-ignore --quiet -- <path>` of `doctor`: the only form that
+  reads the real index (a tracked path is not reported, a path below a
+  submodule entry is fatal, a `.gitignore` marked skip-worktree is read
+  from the index). The library reads no index.
+- `git check-attr -z filter -- <path>` and with it every question about
+  attributes: Git reads the real index, falls back to the `.gitattributes`
+  stored in it, and reads the attributes file of its installation; the
+  library's attribute stack differed in 16 of 478 measured cases, would
+  add about 0.5 MB and eight crates, and the call runs in no ordinary
+  flow.
+- Every command that applies ignore rules while it walks the work tree or
+  fills an index: `status --ignored`, `status --ignored=matching`,
+  `ls-files --others --ignored --exclude-standard --directory`, the
+  listings of visible paths, `add -A`. Most of the processes that depend
+  on ignore rules are these.
+
+Tests in `src/git/backend_tests/` ask both bodies and require the same
+`(source, line, pattern)` for every path and the expected route, in SHA-1
+and SHA-256, each repository with `core.ignoreCase` and `core.excludesFile`
+set in its own configuration: `ignores.rs` on constructed cases, one row
+per doubt with the smallest file that needs it; `ignore_sources.rs` on
+sources that are links, directories, unreadable, missing or too large, on
+odd paths, on every shape of repository and, in child processes, under
+`HOME` and `XDG_CONFIG_HOME` in each state; `ignores_generated.rs` on
+12,000 generated patterns with 98,000 pattern and path pairs a run, on 200
+random repositories, with every source edited between two calls, and from
+eight threads beside a writer. The same file asks the walk with the scan
+switched off and requires that it then differs from `git`, so that the
+generator cannot drift away from the shapes the scan exists for. The
+callers are run under both backends in `src/transaction.rs` and
+`src/nested_git.rs`, and `tests/git_backends.rs` counts the `git`
+processes of a task's commands over hidden content by subcommand, with
+`git`, with the library asked first and by default.
 
 ## Update observation boundary
 

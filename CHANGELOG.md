@@ -5,6 +5,80 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.20] - 2026-12-13
+
+Questions about ignore rules and attributes now go through typed functions,
+and the rule that decides a path has a second body that finds it inside
+the process by Git's own walk over the ignore files. That body is tested
+against `git` and is not used: the `git` executable answers every such
+question as before, and no command behaves differently or starts fewer
+processes than in 0.8.19.
+
+### Changed
+
+- Every `git check-ignore` and `git check-attr` call is a function of
+  `GitRepo` with the argument list it had (`ignore_rules`,
+  `shadow_ignore_rules`, `shadow_ignored`, `ignores_unindexed`,
+  `ignores_untracked`, `filter_attribute`), and the test that scans the
+  other source files for raw query commands covers both commands.
+- `ignore_rules` (`git check-ignore -v -z --non-matching --no-index
+  --stdin` on the checkout itself: the rule, its file and its line for
+  each path, asked by `plan` and `publish` for the content their scopes
+  hide and by the check of nested repositories) has a library body. It
+  does not use the library's ignore stack, which differed from `git` in a
+  fifth of the rows of 800 random repositories. It reads the root
+  `.gitignore`, the `.gitignore` of each leading directory,
+  `info/exclude` and the file of `core.excludesFile` (or the XDG default)
+  in Git's order at each call, asks each leading directory before the
+  path, and reports the line as it stands in the file.
+- That body answers only where it is known to match `git`. It scans the
+  bytes of each ignore file and leaves the question to `git` on a NUL
+  byte, a possible byte order mark other than UTF-8's, a carriage return
+  at the end of the file, a blank pattern, a pattern that starts with
+  `\$`, asterisks other than `**` between slashes, and, where
+  `core.ignoreCase` is true, any backslash escape and any class with an
+  upper-case letter, a named class or an unusual range. It also leaves to
+  `git`: a path that is empty, has `.` or `..` in it, lies beyond a
+  symbolic link or is very long; an ignore file that is a symbolic link,
+  not a file, unreadable or larger than 1 MiB; a `core.excludesFile` that
+  is not a plain path; and the cases of 0.8.17 to 0.8.19.
+- `git` still answers this question by default. The root ignore file
+  `workspace-mgr manage` writes holds `[Dd]esktop.ini` and `\#*\#`, and on
+  a file system that folds case (macOS by default) `git init` sets
+  `core.ignoreCase` to true. There the body left every question of a
+  managed repository to `git`, 0.3 to 0.5 ms later than a question sent
+  to `git` at once, and a rename or an archive over ignored directories
+  started one `git config --list` more. With `core.ignoreCase = false` it
+  answered in 0.2 to 0.3 ms instead of 7 ms for up to 50 paths and 1.1 ms
+  instead of 20 ms for 1,000 paths, and a plan or a publication over
+  ignored content started three Git processes fewer (66 instead of 69
+  with the library asked first for a plan; Apple M4, Git 2.54.0). Linux
+  was not measured. The body becomes the default once the scan tells the
+  two shapes of the product's rules apart from the ones that do differ.
+- Still always `git`, with no library body: the ignore questions about a
+  directory that stands in for the work tree (before a rename or an
+  archive moves nested repositories, and before files are untracked or
+  tracked again); `git check-ignore --no-index <path>` about the private
+  state in `manage` and the storage import; `git check-ignore --quiet` in
+  `doctor`, the one form that reads the real index; `git check-attr` and
+  every other use of attributes (Git reads the index and the attributes
+  file of its installation; the library's attribute stack differed in 16
+  of 478 measured cases); and every command that applies ignore rules
+  while it walks the work tree (`status --ignored`, `ls-files --others
+  --ignored`, `add -A`). The library reads no index.
+- The refusal of an ignore question that `git` rejects before it reads
+  the paths (an `info/exclude` that is a directory, for one) now always
+  carries the text of the command that asked. It could carry `git failed
+  with exit code 128: ...` instead when Git ended before the paths were
+  written to it.
+- `WORKSPACE_MGR_GIT_BACKEND` works as in 0.8.19. Ignore questions go to
+  the `git` executable under `git` and under the default alike.
+- One dependency was added: `gix-ignore` 0.25.0 (MIT OR Apache-2.0),
+  the version the pinned `gix` 0.91.0 pairs with, without default
+  features, no C code and no network code. Its own dependencies were in
+  `Cargo.lock` already, which gains this one package; `deny.toml` is
+  unchanged. The release binary grows from 12.96 MB to 13.01 MB.
+
 ## [0.8.19] - 2026-12-12
 
 Comparisons of two trees and the walk that replays what a task branch

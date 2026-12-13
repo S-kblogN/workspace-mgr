@@ -507,6 +507,67 @@ new dependency. A clean release build took 44 s and 64 s before and 47 s
 and 54 s after, in two runs each with other work on the machine: no
 difference that can be told from the load.
 
+The rule that decides whether a path is ignored (`ignore_rules`, `git
+check-ignore -v --no-index --stdin`) got a library body in 0.8.20 and was
+measured the same way (`bench_backends`, same machine, release build, the
+second of two runs, SHA-1; SHA-256 within 10%; 200 calls each, medians): a
+repository with five `.gitignore` files, `info/exclude` and an exclude
+file of the user, `core.ignoreCase` false.
+
+| Question, time per call | `git` | Library |
+| --- | --- | --- |
+| 1 path | 6.6 ms | 0.19 ms |
+| 50 paths | 7.4 ms | 0.27 ms |
+| 1,000 paths in one call | 20.2 ms | 1.07 ms |
+| 1,000 paths, one call each, in total | 8.1 s | 0.19 s |
+| First call of a process, 50 paths | 14.2 ms | 20.6 ms |
+| The root rules `manage` writes, 50 paths, case not folded | 7.8 ms | 0.24 ms |
+| The same, case folded (left to `git`) | 7.9 ms | 8.2 ms |
+
+The last row is why `git` still answers this question in 0.8.20. On a
+file system that folds case (macOS by default) the library leaves two of
+the product's own root rules to `git`, so in a managed repository there
+every question comes back to `git` after the library has read and scanned
+the files: 0.3 to 0.5 ms later in the two runs. The commands of a task
+were counted with Git's trace over content that ignore rules hide (a file
+under the task's own rule, one under a root rule, a directory of
+by-products, and for the rename and the archive a nested repository under
+a rule of the task; `tests/git_backends.rs`, run with `--nocapture`):
+
+| Command, Git processes | With `git` | Default | Library asked first, case folded | Library asked first, case not folded |
+| --- | --- | --- | --- | --- |
+| `plan` of a new task | 129 | 70 | 69 | 66 |
+| First `publish` | 216 | 114 | 112 | 109 |
+| Second `publish` | 251 | 120 | 116 | 113 |
+| `refresh` beside the task | 82 | 29 | 29 | 29 |
+| `task rename` | 55 | 26 | 27 | 25 |
+| `archive` | 91 | 33 | 34 | 32 |
+| `publish` of the archive | 358 | 154 | 152 | 148 |
+
+Without hidden content the same commands start 123, 210, 245, 82, 50, 86
+and 350 processes with `git` and 64, 108, 114, 29, 22, 29 and 146 by
+default, as in 0.8.19; a plan or a publication over hidden content starts
+three `git check-ignore`, two `status` and one `ls-files` more than one
+without. The columns with the library asked first differ from the
+default by the one or two `rev-list --objects`, which the library has a
+body for as well (see above), and by the ignore questions: where case is
+folded none is saved, and a rename or an archive starts one `git config
+--list` more; where it is not, a plan and a publication start three
+`check-ignore` fewer, a rename and an archive two fewer and that one
+`config --list` more. The second setting was made with `core.ignoreCase =
+false` on macOS; no Linux machine was measured. A refresh asks for no
+ignore rule (the refresh of 1,205 paths starts 32 processes by default
+and 87 with `git`, as before). The discard preview with its purge plan
+starts 79 processes by default and 196 with `git`, and the refreshes of
+`tests/refresh_cleanup.rs` 279 and 840, in 0.8.19 and in 0.8.20: no
+ignore helper is on a purge path, and the `check-ignore` in those traces
+are the ones of `manage` about its private state.
+
+The release binary grew from 12,959,856 to 13,009,264 bytes (0.4%) with one new
+crate, `gix-ignore`, whose own dependencies were in the build already. A
+clean release build took 50 s and 60 s before and 50 s and 53 s after, in
+two runs each with other work on the machine.
+
 Refresh regressions cover 1,205 paths, including long names, tabs, newlines,
 glob characters, executable files, symlinks and Git filters. The Git trace
 requires bounded hash batches and one checkout request rather than a subprocess
