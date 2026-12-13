@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-mgr"
-version = "0.8.18"
+version = "0.8.19"
 dependencies = [
  "assert_cmd",
  "base64",

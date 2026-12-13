@@ -46,6 +46,29 @@ A local Git write made by the library follows four rules:
   check of its guards, repeated runs of its concurrency tests, and the suite
   in the three modes above.
 
+A helper that compares trees or walks history follows four rules as well:
+
+- Its library body is a port of the rules in Git's source that decide the
+  output (entry order, the range walk, history simplification), over
+  objects read by the checked readers of `src/git/library.rs`. The
+  library's own diff, walk and index code are not used, and the `git` body
+  stays with the argument list the call site had.
+- It is bounded: commits read, trees read, tree depth. A bound that is
+  passed is a doubt.
+- Every doubt comes before any answer. The body returns the whole of what
+  `git` would print or a doubt, never a shortened list, an error or
+  "unknown". What a command reads from the configuration is asked of
+  `Facts::quiet_for`, by section, and an exception to a section needs a row
+  in a comparison test.
+- The comparison tests ask both bodies on random trees and histories from
+  `src/git/backend_tests/generated.rs` (fixed seeds, objects loose, with a
+  commit-graph and packed) and on the constructed cases of the neighbouring
+  tests, with exact equality, order included. The helper enters `MOVED`
+  last, in a commit of its own, under the conditions of a write helper, and
+  only when `bench_backends` shows it faster than `git` in the cases a
+  command reaches: `new_objects` has a body and stays on `git` for that
+  reason.
+
 A value from Git's configuration comes from `Facts` (`src/git/facts.rs`),
 which is Git's own listing; do not read a config file of the user or the
 system in the library.

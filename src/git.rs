@@ -824,7 +824,11 @@ impl GitRepo {
     /// and the library is sure, and from `git` otherwise. A doubt is not an
     /// answer: every error, and every absent ref or object, is the one `git`
     /// gives. A new helper keeps its `git` body, gets a comparison test on
-    /// equal repositories, and enters `MOVED` last.
+    /// equal repositories, and enters `MOVED` last. One that compares trees
+    /// or walks history is a port of Git's own rules with a bound on what
+    /// it reads, doubts before it answers anything, is compared with `git`
+    /// on random trees and histories, and enters `MOVED` only when it is
+    /// measured to be faster.
     fn decide<T>(
         &self,
         helper: Helper,

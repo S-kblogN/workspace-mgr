@@ -216,8 +216,9 @@ Git is reached in two ways: local read-only queries, and local writes that
 need no index and no work tree, are done inside the process by the `gix`
 library when it is sure of the result, and everything else runs the `git`
 executable. The rules for the first are under
-[Queries answered in the process](#queries-answered-in-the-process) and
-[Writes made in the process](#writes-made-in-the-process).
+[Queries answered in the process](#queries-answered-in-the-process),
+[Writes made in the process](#writes-made-in-the-process) and
+[Comparisons and walks made in the process](#comparisons-and-walks-made-in-the-process).
 
 - Git 2.36.0 or newer is required. The version is asked once per process,
   before the first Git command, and an older Git is refused with one error.
@@ -238,9 +239,12 @@ executable. The rules for the first are under
   (`has_commit`, `object_types`, `object_sizes`, `peel`, `read_blobs`), and
   repository discovery and the worktree listing. Their signatures carry no Git
   argument lists and no raw output, so their bodies can be replaced without
-  touching callers. A test scans the other source files for raw query commands
-  and fails when one appears; the two exceptions (a read of a private index
-  and a commit-message read) are pinned to their call.
+  touching callers. Tree comparisons and history walks are functions of
+  `GitRepo` too (`changed_paths`, `tree_changes`, `new_objects`,
+  `history_changes`, and the five that always run `git`). A test scans the
+  other source files for raw query commands, `diff-tree`, `rev-list`, `log`
+  and `show` among them, and fails when one appears; the one exception (a
+  read of a private index) is pinned to its call.
 - Each query has three outcomes: a value, absent (or "no"), and an error. A
   Git failure, a ref Git cannot read, or a revision that is not a tree is an
   error and is never read as absent, because several of these answers decide
@@ -536,6 +540,154 @@ equal repositories afterwards: refs, reflogs, `packed-refs`, `HEAD`, the
 object set, file modes, and no lock or temporary file. Writers of both kinds
 are also run against each other on one ref, and `tests/git_backends.rs` runs
 whole commands under each backend.
+
+The differences that are known and left are listed under
+[Platform support](platform-support.md).
+
+### Comparisons and walks made in the process
+
+Four questions about trees and history have a library body:
+
+- `changed_paths`: the paths that differ between two commits, sorted (`git
+  diff --name-only --no-renames -z <old> <new> --`). A refresh asks it to
+  decide what to materialize.
+- `tree_changes`: the entries that differ between two trees, with modes, IDs
+  and status letters in Git's order: all of them, those whose name ends in
+  one of some suffixes, or those with one file name (`git diff-tree -r -z
+  --no-renames <old> <new> [-- <pathspecs>]`). The cloud-usage measurement
+  asks it three times.
+- `history_changes`: what each commit of a branch beyond its base changed
+  among the pointer files, oldest first (`git log --reverse --full-history
+  --raw -z --no-renames --format=%H <tip> --not <base> -- <pathspecs>`). The
+  cloud-usage measurement replays it.
+- `new_objects`: the commits, trees and blobs reachable from some commits
+  or trees and not from others, under the names Git lists them with (`git
+  rev-list --objects <wanted> --not <known>`). The cloud-usage measurement
+  asks it twice.
+
+The first three are answered by the library in a release. `new_objects` is
+answered by `git`: its library body passes the same tests and is not faster
+where it counts (see [Performance](performance.md#measurements)), so it
+runs only in tests and under the test-only backend value `library`.
+
+The bodies do not use the library's own tree diff, revision walk, tree
+editor or index code. Each of those differs from `git` in a way that shows
+here: the diff visits entries in another order and with other modes, the
+walk ignores an excluded commit that is missing, orders equal commit times
+differently, and has no object listing and no path limiting. Each body is
+instead a port of the rules in Git's own source that decide the output,
+over trees and commits read by the readers of
+[Queries answered in the process](#queries-answered-in-the-process), which
+check every object before they use it:
+
+- The comparison walks two trees in Git's entry order, in which a name
+  sorts differently as a file and as a directory, and reads a subtree only
+  where the IDs differ. A file that becomes a directory is a deletion and
+  additions, a file that becomes a link or a submodule is a type change.
+- The range walk is Git's `limit_list`: commits come off a queue ordered
+  by commit date, and the walk goes on for a few commits after everything
+  left is excluded. Git's answer is therefore not always the true
+  difference: with commit dates that run backwards, `git rev-list <a> --not
+  <b>` can list a commit that `<b>` reaches. The port lists the same
+  commit, and tests hold a constructed case and the random ones where this
+  happens.
+- `history_changes` judges each commit against the parents that count, as
+  Git's `--full-history` does with paths, and looks at merges a second time
+  after the walk. A commit that changed none of the paths is left out, and
+  a merge that stays is shown without records, as `git log --raw` shows it.
+  Without paths every commit of the range is shown.
+- `new_objects` lists commits, then the wanted trees, then the trees of
+  the commits, each tree and blob once under the name it is first met
+  with, and leaves out what the trees of the excluded side hold.
+
+Each call is bounded, and a bound that is passed is a doubt before any
+answer, never a shortened list: 512 commits read by one walk (506 shown at
+most, because the walk reads past the range), 256 levels of trees, and
+4,000 trees read by one listing. A walk has to come down from the base to
+the tip when the tip is behind the base, so the 512 count the commits
+between them as well.
+
+An empty answer is positive knowledge: both trees were read wherever their
+IDs differ, and every commit the walk used was read. A missing object, an
+unknown revision and every other failure are `git`'s to report. No answer
+of these four authorizes a deletion, and every caller stops on an error.
+
+`git` answers, besides the cases of
+[Queries answered in the process](#queries-answered-in-the-process):
+
+- By configuration, read from Git's listing and judged by section, so that
+  a key nobody measured goes to `git`. For all four: `core.maxTreeDepth`,
+  and `remote.<name>.promisor` or `partialclonefilter`. For the three that
+  stand for `diff`, `diff-tree` and `log`: any key in the sections `diff`
+  and `color`, except `color.ui` and `color.diff` with one of Git's switch
+  words and `diff.tool` and `diff.guitool` with a value. For
+  `history_changes` also any key in `log`, `format` and `grep`. A setting
+  in the user's file sends only the helpers of that command to `git`.
+- `tree_changes` when `git` has not made such a comparison in this process
+  while the index file was in its present state. `git diff-tree` reads the
+  index before it compares and fails on one it cannot read, and the library
+  does not judge an index. So the first comparison of a process, and the
+  first after the index changed, is `git`'s, and its success is the proof
+  for the next ones; no extra process is started. A split index
+  (`sharedindex.*`) and an index whose state cannot be told are never
+  remembered.
+- A submodule entry that moves, appears or disappears among the paths
+  kept, in any comparison a body makes, shown or not: `submodule.<name>.ignore`
+  in a configuration file or in `.gitmodules`, and `diff.ignoreSubmodules`,
+  can hide it, and Git reads the index to find `.gitmodules`. A submodule
+  that becomes a file, or the reverse, is shown by Git whatever is set and
+  is answered.
+- A revision that is not a full lower-case object ID (for the two
+  comparisons, also a full ref name); a tag, tree or blob where a commit is
+  meant; and, for the commands that run without `--`, a file or directory
+  below the root of the checkout that has the name of a revision argument,
+  where Git refuses the argument as ambiguous.
+- A suffix or file name outside `[A-Za-z0-9._-]`, and the names `.` and
+  `..`: Git's pathspec matching would decide.
+- A `shallow` file, grafts and replace refs, for a walk.
+- For a listing: an object named both as a directory and as a file, a
+  listed file that is not stored as a blob, and nothing wanted.
+- A tree or commit that is missing, damaged or not in the form Git writes.
+
+These stay on `git` by design:
+
+- The two `git diff --name-only` of an archive cancellation. Git detects
+  renames there by default and does not print the source of one, the
+  library's rename detection needs further crates and differed from Git's
+  in measured cases, and the answer decides whether a branch ref is moved
+  back or deleted. They run once per cancellation.
+- `git log --all` in `doctor` and in the storage migration: the history of
+  every ref, with Git's default simplification deciding the set, and in
+  the migration an empty answer is the permissive one.
+- `git show -s --format=%B` of a re-publication: Git's output encoding
+  rules, one process.
+- Every command that runs on a private index (`GIT_INDEX_FILE`):
+  `read-tree`, `add -A`, `update-index`, `ls-files`, `diff --cached`,
+  `status`, `check-ignore`, `write-tree`, `restore --staged`,
+  `checkout-index`. The publication index is filled from the work tree by
+  `git add -A` and then read by these commands, so it is not a function of
+  tree objects, and the library's index writing is incomplete. The one
+  flow that only combines trees (an archive cancellation) runs four
+  processes once per cancellation and needs Git's pathspec matching and
+  its "matched nothing" refusal. Nothing is written into an index by the
+  library, and no index is read by it.
+- Everything that touches the real index or the work tree, and every
+  network operation, as before.
+
+Tests in `src/git/backend_tests/` (`diffs.rs`, `listings.rs`, `ranges.rs`,
+`histories.rs`, on the generator in `generated.rs`) ask each helper of both
+bodies and require equal answers, order included, and the expected route,
+in SHA-1 and SHA-256: on random trees and random histories with merges,
+several roots and tied or random commit dates, loose, with a commit-graph
+and after `git gc`; on constructed cases (criss-cross and octopus merges, a
+parent named twice, clock skew, files and directories whose names are
+prefixes of each other, mode and type changes, links, submodules, names
+that are not UTF-8, missing and damaged objects, shallow and grafted
+histories, replace refs, linked work trees); under every key of the
+sections above; after `git` changed the repository in between; and from
+eight threads beside a writer. `tests/git_backends.rs` runs plans,
+publications and refreshes under each backend and counts the `diff-tree`,
+`diff`, `rev-list` and `log` processes each starts.
 
 The differences that are known and left are listed under
 [Platform support](platform-support.md).

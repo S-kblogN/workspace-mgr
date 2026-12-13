@@ -366,6 +366,109 @@ new dependency. The 11.7 MB given above for 0.8.17 was measured before
 41 s after, in two runs each on the busy machine: no difference that can be
 told from the load.
 
+Tree comparisons and history walks through the library were measured the
+same way for 0.8.19 (`bench_backends`, same machine, release build, the
+second of two runs; single rows of the first differed by up to a quarter,
+SHA-256 by up to 15% from SHA-1). The comparisons run on 2,400 files in 80
+trees, 300 calls each; the first `tree_changes` of the 300 is `git`'s by
+design and is in the library's average:
+
+| Comparison, time per call | `git`, loose | Library, loose | `git`, packed | Library, packed |
+| --- | --- | --- | --- | --- |
+| `changed_paths`, 1 file changed | 8.6 ms | 0.74 ms | 7.7 ms | 0.40 ms |
+| `tree_changes`, all entries, 1 changed | 7.9 ms | 0.67 ms | 7.5 ms | 0.43 ms |
+| `tree_changes`, pointer suffixes, 1 changed | 7.7 ms | 0.72 ms | 7.3 ms | 0.45 ms |
+| `tree_changes`, one file name, 1 changed | 7.6 ms | 0.66 ms | 7.2 ms | 0.41 ms |
+| `changed_paths`, 60 files changed in 60 trees | 11.0 ms | 7.2 ms | 8.0 ms | 1.6 ms |
+| `tree_changes`, all entries, 60 changed | 11.8 ms | 8.5 ms | 7.8 ms | 1.6 ms |
+| `tree_changes`, pointer suffixes, 60 changed | 11.1 ms | 7.0 ms | 8.9 ms | 1.7 ms |
+| `tree_changes`, one file name, 60 changed | 11.2 ms | 6.9 ms | 8.1 ms | 1.5 ms |
+
+The library reads and checks every tree whose ID differs, so its time
+grows with the number of changed directories; with loose objects and 60
+changed directories it is about a third faster than `git`, not ten times.
+
+`history_changes` over a branch of 5 and of 50 commits, two pointers
+changed in each, on a base of 2,400 pointers, 100 calls each:
+
+| Walk, time per call | `git`, loose | Library, loose | `git`, packed | Library, packed |
+| --- | --- | --- | --- | --- |
+| 5 commits | 8.5 ms | 2.2 ms | 7.5 ms | 0.63 ms |
+| 50 commits | 21.2 ms | 13.7 ms | 8.7 ms | 3.0 ms |
+
+`new_objects` has a library body and is answered by `git`, because of
+these numbers (100 calls each; the two forms are the ones a plan and a
+publication ask for):
+
+| Listing, time per call | `git`, loose | Library, loose | `git`, packed | Library, packed |
+| --- | --- | --- | --- | --- |
+| Target beyond base, 2,400 files in 80 trees | 9.3 ms | 4.5 ms | 7.4 ms | 1.1 ms |
+| Projected tree beside target and base, the same | 9.6 ms | 4.6 ms | 8.2 ms | 1.2 ms |
+| Target beyond base, 20,000 files in 2,041 trees | 52.5 ms | 89.9 ms | 12.0 ms | 8.4 ms |
+| Projected tree beside target and base, the same | 57.4 ms | 88.6 ms | 12.5 ms | 8.5 ms |
+| Range of 5 commits, 2,400 files | 9.7 ms | 5.3 ms | 7.9 ms | 1.4 ms |
+| Range of 50 commits, 2,400 files | 15.6 ms | 15.9 ms | 8.1 ms | 3.2 ms |
+
+A listing reads the whole tree of the excluded side, as `git` does, and
+the library checks each object it reads. With about 2,000 trees stored as
+loose files it takes 1.7 times as long as `git`, and over 50 commits of
+loose objects it gains nothing. A repository is in that state between two
+`git gc` runs, so the listing stays on `git` until it can be made faster
+there.
+
+As the first thing a process asks of a repository, one such call is slower
+through the library, as for the writes above: it pays for the question
+whether Git starts and for the configuration listing, and the first
+`tree_changes` runs `git diff-tree` as well (one call per process, median
+of five, SHA-1, first run):
+
+| First call in a process | `git` | Library |
+| --- | --- | --- |
+| `changed_paths` | 14.5 ms | 22.7 ms |
+| `tree_changes` (the comparison itself is `git`'s) | 15.5 ms | 22.4 ms |
+| `history_changes` over 19 commits | 18.6 ms | 28.2 ms |
+| `new_objects`, 1,000 new loose files (not used by default) | 20.3 ms | 48.7 ms |
+
+No command makes such a call first: refresh, plan and publish have asked
+the library before, and refresh and publish have the configuration listing
+already. Counted with Git's trace on the test fixtures, by default against
+0.8.18 and against `WORKSPACE_MGR_GIT_BACKEND=git` (which starts the same
+processes in both releases):
+
+| Command | 0.8.18 | 0.8.19 | With `git` |
+| --- | --- | --- | --- |
+| `refresh` of 1,205 changed paths | 33 | 32 | 87 |
+| `task create` | 11 | 11 | 26 |
+| `publish` of a new task | 111 | 108 | 210 |
+| Second `publish` of the task | 119 | 114 | 245 |
+| `plan` of the published task | 64 | 63 | 138 |
+
+Refresh no longer starts its `git diff` between the old and the new
+commit. A publication starts one `git diff-tree` instead of four (the
+first comparison of each process stays Git's), and a second publication
+no `git log --raw` instead of two. A plan starts one `diff-tree` instead
+of two and no `log`, and one `git config --list` it did not need before,
+so a plan of a task that is not pushed yet, which has no history to
+replay, starts as many processes as before. The `git rev-list --objects`
+of the listings (two in a first publication, four in a second one) are
+unchanged. The times did not change measurably: refresh 0.47 s before and
+after (three runs each, 0.83 s with `git`), a first publication 0.82 to
+0.86 s before and 0.80 to 0.99 s after, a second one 0.89 to 0.97 s and
+0.85 to 0.91 s, the plan 0.48 to 0.53 s and 0.48 to 0.55 s (four runs
+each). Three to five processes of 7 ms are below what these runs can show.
+
+No helper of 0.8.19 is on a purge path. The refreshes of
+`tests/refresh_cleanup.rs`, which carry a purge queue and an archive
+receipt, start 279 Git processes together instead of 280 (the one `git
+diff` of the refresh that moves the branch) and 840 with `git` in both
+releases; the discard preview with its purge plan starts 79 in both and
+196 with `git`.
+
+The release binary grew from 12,877,504 to 12,976,288 bytes (0.8%) with no
+new dependency. A clean release build took 44 s and 64 s before and 47 s
+and 54 s after, in two runs each with other work on the machine: no
+difference that can be told from the load.
+
 Refresh regressions cover 1,205 paths, including long names, tabs, newlines,
 glob characters, executable files, symlinks and Git filters. The Git trace
 requires bounded hash batches and one checkout request rather than a subprocess

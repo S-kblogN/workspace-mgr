@@ -5,6 +5,82 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.19] - 2026-12-12
+
+Comparisons of two trees and the walk that replays what a task branch
+changed are now made inside the process where the result is the one `git`
+gives. The `git` executable still does everything else, is still required,
+and remains the reference: every operation keeps its `git` body, and tests
+ask both on equal repositories, on random trees and histories among them,
+and require equal answers in equal order.
+
+### Changed
+
+- The paths that differ between two commits (`git diff --name-only
+  --no-renames`, asked by `refresh`), the entries that differ between two
+  trees (`git diff-tree -r --no-renames`, with and without a selection of
+  names, asked by the cloud-usage measurement of `plan` and `publish`), and
+  what each commit of a task branch changed among the pointer files (`git
+  log --reverse --full-history --raw <target> --not <base> -- <pointers>`)
+  are answered in the process.
+- These answers do not come from the library's own diff or revision walk,
+  which differ from `git` in order, modes and missing-object handling. They
+  are ports of the rules in Git's source that decide the output, over trees
+  and commits the library has read and checked. Where Git's answer is not
+  the exact difference (commit dates that run backwards), the port gives
+  Git's answer.
+- An answer is whole or it is Git's: a walk reads at most 512 commits and a
+  comparison descends at most 256 levels, and past either, or on a missing,
+  damaged or unusual object, `git` answers. An error is never read as "no
+  change". None of these answers authorizes a deletion.
+- `git` answers when: any key is set in the sections `diff` or `color`
+  (except `color.ui` and `color.diff` with a plain switch word, `diff.tool`
+  and `diff.guitool`), for the walk also in `log`, `format` or `grep`;
+  `core.maxTreeDepth` or a promisor remote is set; a submodule entry moves,
+  appears or disappears among the compared paths (settings Git reads from
+  `.gitmodules` and the index can hide it); the repository is shallow or
+  has grafts or replace refs; a revision is not a full object ID (or, for
+  a comparison, a full ref name); a file in the checkout has the name of a
+  revision argument. The cases of 0.8.17 and 0.8.18 apply as before.
+- The first comparison of two trees in a process, and the first after the
+  index file changed, is made by `git diff-tree`: Git reads the index
+  before it compares and fails on one it cannot read, and the library does
+  not judge an index. Later comparisons in the same process are the
+  library's.
+- Still always `git`: the object listing of the cloud-usage measurement
+  (`git rev-list --objects`; a library body exists and is tested, and is
+  not used because it is slower than `git` on large trees stored as loose
+  objects); the two `git diff --name-only` of an archive cancellation
+  (rename detection, and the answer decides whether a branch is moved back
+  or deleted); `git log --all` in `doctor` and in the storage migration;
+  `git show` of a commit message; and every command on a private index
+  (`read-tree`, `add`, `update-index`, `ls-files`, `diff --cached`,
+  `status`, `write-tree`): that index is filled from the work tree, and
+  the library writes no index.
+- `WORKSPACE_MGR_GIT_BACKEND=git` sends these comparisons and the walk to
+  the `git` executable as well, as in 0.8.15.
+- Known differences from `git`, each avoided by
+  `WORKSPACE_MGR_GIT_BACKEND=git`: the commit-graph file is not read, so a
+  graph file that disagrees with the stored commits changes Git's walk and
+  not the library's; an index file that became unreadable while its size,
+  times and inode stayed the same is not noticed by a comparison; the
+  configuration rule was measured with the keys of Git 2.54.0 and goes by
+  section. `core.maxTreeDepth` set outside the repository's own config file
+  is still not followed by the tree reads of 0.8.17.
+- A repeated comparison takes 0.4 to 0.7 ms instead of 7 to 9 ms when one
+  directory changed, and 1.6 ms (packed) or 7 to 8 ms (loose) instead of 8
+  or 11 ms when 60 did; the walk over 5 commits 0.6 to 2.2 ms instead of 8 ms,
+  over 50 commits 3 ms (packed) or 14 ms (loose) instead of 9 or 21 ms
+  (Apple M4, Git 2.54.0). `refresh` over 1,200 changed paths starts 32 Git
+  processes instead of 33, a first `publish` 108 instead of 111, a second
+  one 114 instead of 119, a `plan` of a published task 63 instead of 64,
+  `task create` 11 as before. A plan of a task that is not pushed yet
+  gains nothing: one `git config --list` stands in for the one `git
+  diff-tree` saved. The times of the commands did not change measurably.
+- No dependency was added or changed: `Cargo.lock` and `deny.toml` are those
+  of 0.8.18 but for the version. The release binary grows from 12.88 MB to
+  12.98 MB.
+
 ## [0.8.18] - 2026-12-11
 
 Local Git writes that need no index and no work tree, config reads and
