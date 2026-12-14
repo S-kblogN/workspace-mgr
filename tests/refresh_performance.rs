@@ -35,22 +35,16 @@ fn count(commands: &[Vec<String>], name: &str) -> usize {
         .count()
 }
 
-/// Refreshes the checkout with the given backend choice and gives what the
-/// command printed and the `git` processes it started. No `GIT_` variable
-/// and no configuration of whoever runs the tests reaches the command: with
-/// some of them every read or every write goes to `git`, and the two runs
-/// could not differ.
-fn refresh_traced(
-    checkout: &std::path::Path,
-    backend: &str,
-) -> (serde_json::Value, Vec<Vec<String>>) {
-    refresh_traced_as(checkout, backend, "")
+/// Refreshes the checkout and gives what the command printed and the `git`
+/// processes it started. No `GIT_` variable and no configuration of
+/// whoever runs the tests reaches the command.
+fn refresh_traced(checkout: &std::path::Path) -> (serde_json::Value, Vec<Vec<String>>) {
+    refresh_traced_as(checkout, "")
 }
 
 /// [`refresh_traced`] for a user whose `.gitconfig` holds `settings`.
 fn refresh_traced_as(
     checkout: &std::path::Path,
-    backend: &str,
     settings: &str,
 ) -> (serde_json::Value, Vec<Vec<String>>) {
     let trace = checkout.with_extension("trace.jsonl");
@@ -73,7 +67,6 @@ fn refresh_traced_as(
         .env("HOME", home)
         .env("TZ", "UTC")
         .env("WORKSPACE_MGR_FORMAT", "json")
-        .env("WORKSPACE_MGR_GIT_BACKEND", backend)
         .env("GIT_TRACE2_EVENT", &trace)
         .output()
         .unwrap();
@@ -106,115 +99,61 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
     }
     fixture.commit_seed("Add many literal paths");
     fixture.clone_shared();
-    // A second checkout of the same commit, refreshed with every read
-    // answered by `git`.
-    let forced = fixture.root.join("forced");
-    let clone = [
-        "clone",
-        fixture.remote.to_str().unwrap(),
-        forced.to_str().unwrap(),
-    ];
-    command(&fixture.root, "git", clone);
-    configure_git(&forced);
     for path in &paths {
         std::fs::write(fixture.seed.join(path), "after\n").unwrap();
     }
     fixture.commit_seed("Change many literal paths");
-    for checkout in [&fixture.shared, &forced] {
-        std::fs::write(checkout.join(&paths[0]), "local overlay\n").unwrap();
-    }
-    let (mut refreshed, commands) = refresh_traced(&fixture.shared, "auto");
-    let (mut by_git, commands_of_git) = refresh_traced(&forced, "git");
+    let checkout = &fixture.shared;
+    std::fs::write(checkout.join(&paths[0]), "local overlay\n").unwrap();
+    let (refreshed, commands) = refresh_traced(checkout);
     assert_eq!(refreshed["status"], "updated");
-    // Each output names its own checkout.
-    for (output, checkout) in [(&mut refreshed, &fixture.shared), (&mut by_git, &forced)] {
-        let named = output.as_object_mut().unwrap().remove("repo").unwrap();
-        let named = std::path::PathBuf::from(named.as_str().unwrap());
-        assert_eq!(named, checkout.canonicalize().unwrap());
-    }
-    assert_eq!(refreshed, by_git);
-    for checkout in [&fixture.shared, &forced] {
+    assert_eq!(
+        std::fs::read_to_string(checkout.join(&paths[0])).unwrap(),
+        "local overlay\n"
+    );
+    for path in &paths[1..] {
         assert_eq!(
-            std::fs::read_to_string(checkout.join(&paths[0])).unwrap(),
-            "local overlay\n"
-        );
-        for path in &paths[1..] {
-            assert_eq!(
-                std::fs::read_to_string(checkout.join(path)).unwrap(),
-                "after\n",
-                "{path:?}"
-            );
-        }
-        assert!(
-            git(checkout, ["diff", "--cached", "--name-only"])
-                .stdout
-                .is_empty()
+            std::fs::read_to_string(checkout.join(path)).unwrap(),
+            "after\n",
+            "{path:?}"
         );
     }
-    for commands in [&commands, &commands_of_git] {
-        assert!(
-            (2..=3).contains(&count(commands, "hash-object")),
-            "hashes must use bounded batches: {commands:?}"
-        );
-        assert_eq!(
-            count(commands, "checkout-index"),
-            1,
-            "materialization must use NUL stdin"
-        );
-        assert!(
-            count(commands, "ls-tree") < 20,
-            "tree lookups must not spawn once per file"
-        );
-    }
-    // The reads the library answers start no `git` process.
-    let reads = |commands: &[Vec<String>]| {
-        ["ls-tree", "cat-file", "rev-parse"].map(|name| count(commands, name))
-    };
-    let (library, subprocess) = (reads(&commands), reads(&commands_of_git));
     assert!(
-        library
-            .iter()
-            .zip(subprocess)
-            .all(|(library, git)| *library <= git)
-            && library.iter().sum::<usize>() < subprocess.iter().sum(),
-        "the library answered no read: {library:?} against {subprocess:?}\n{commands:?}"
+        git(checkout, ["diff", "--cached", "--name-only"])
+            .stdout
+            .is_empty()
     );
-    // The configuration is listed once and no value is asked for after
-    // that; `git` is asked for the one value the refresh reads.
-    let asked = |commands: &[Vec<String>], form: &str| {
-        let form = |argv: &&Vec<String>| argv.iter().any(|arg| arg == form);
-        let config = |argv: &&Vec<String>| argv.iter().any(|arg| arg == "config");
-        commands.iter().filter(config).filter(form).count()
-    };
-    assert_eq!(count(&commands, "config"), 1, "{commands:?}");
-    assert_eq!(asked(&commands, "--list"), 1, "{commands:?}");
-    assert_eq!(count(&commands_of_git, "config"), 1, "{commands_of_git:?}");
-    assert_eq!(asked(&commands_of_git, "--bool"), 1, "{commands_of_git:?}");
-    // The branch is moved once, by `git` only when it is asked to.
-    let moves = [&commands, &commands_of_git].map(|commands| count(commands, "update-ref"));
-    assert_eq!(moves, [0, 1]);
-    // The paths that changed are named by one `git diff` only when `git`
-    // is asked to; the two others compare the index.
-    let diffs = [&commands, &commands_of_git].map(|commands| count(commands, "diff"));
-    assert_eq!(diffs, [2, 3]);
-    let named = |commands: &[Vec<String>]| {
-        let names = |argv: &&Vec<String>| {
-            count(std::slice::from_ref(*argv), "diff") == 1
-                && count(std::slice::from_ref(*argv), "--cached") == 0
-        };
-        commands.iter().filter(names).count()
-    };
-    assert_eq!([named(&commands), named(&commands_of_git)], [0, 1]);
-    // A refresh asks for no ignore rule, whoever answers.
-    let rules = [&commands, &commands_of_git].map(|commands| count(commands, "check-ignore"));
-    assert_eq!(rules, [0, 0]);
+    assert!(
+        (2..=3).contains(&count(&commands, "hash-object")),
+        "hashes must use bounded batches: {commands:?}"
+    );
+    assert_eq!(
+        count(&commands, "checkout-index"),
+        1,
+        "materialization must use NUL stdin"
+    );
+    // What is read from trees, objects, refs and the configuration, the
+    // move of the branch and the names of the changed paths start no
+    // `git` process: they are answered in-process.
+    for name in [
+        "ls-tree",
+        "cat-file",
+        "rev-parse",
+        "config",
+        "update-ref",
+        "diff-tree",
+        "merge-base",
+        "check-ignore",
+    ] {
+        assert_eq!(count(&commands, name), 0, "{name}: {commands:?}");
+    }
+    // The two comparisons of the index are `git`'s.
+    assert_eq!(count(&commands, "diff"), 2, "{commands:?}");
     println!(
-        "refresh of {} paths: {} git processes by default, {} with git",
+        "refresh of {} paths: {} git processes",
         paths.len(),
-        commands.len(),
-        commands_of_git.len()
+        commands.len()
     );
-    assert!(commands.len() < commands_of_git.len());
 }
 
 #[cfg(unix)]
@@ -363,11 +302,10 @@ fn refresh_obeys_the_repositories_disabled_filemode_check() {
     );
 }
 
-/// With an include in the user's configuration the library takes no
-/// listing, and `git` answers what would be read from it. The listing is
-/// still asked for once and not before every such answer.
+/// An include in the user's configuration is followed in-process: no
+/// `git config` is started for it.
 #[test]
-fn refresh_asks_once_for_a_configuration_listing_it_cannot_use() {
+fn refresh_reads_a_configuration_with_includes_in_process() {
     let including = [
         "[include]\n\tpath = extra.cfg\n",
         "[includeIf \"gitdir:~/work/\"]\n\tpath = extra.cfg\n",
@@ -377,35 +315,12 @@ fn refresh_asks_once_for_a_configuration_listing_it_cannot_use() {
         std::fs::write(fixture.seed.join("file.txt"), "before\n").unwrap();
         fixture.commit_seed("Add a file");
         fixture.clone_shared();
-        let forced = fixture.root.join("forced");
-        let clone = [
-            "clone",
-            fixture.remote.to_str().unwrap(),
-            forced.to_str().unwrap(),
-        ];
-        command(&fixture.root, "git", clone);
-        configure_git(&forced);
         std::fs::write(fixture.seed.join("file.txt"), "after\n").unwrap();
         fixture.commit_seed("Change the file");
 
-        let (refreshed, commands) = refresh_traced_as(&fixture.shared, "auto", settings);
-        let (_, commands_of_git) = refresh_traced_as(&forced, "git", settings);
+        let (refreshed, commands) = refresh_traced_as(&fixture.shared, settings);
         assert_eq!(refreshed["status"], "updated");
-        let listings = |commands: &[Vec<String>]| {
-            let listing = |argv: &&Vec<String>| argv.iter().any(|arg| arg == "--list");
-            commands.iter().filter(listing).count()
-        };
-        assert_eq!(listings(&commands), 1, "{settings}: {commands:?}");
-        assert_eq!(listings(&commands_of_git), 0, "{settings}");
-        // Reads that need no configuration are still made in the process.
-        assert!(
-            commands.len() <= commands_of_git.len() + 1,
-            "{settings}: {} against {}: {commands:?}",
-            commands.len(),
-            commands_of_git.len()
-        );
-        // More than one answer came from `git` for want of the listing.
-        let answered = ["config", "remote"].map(|name| count(&commands, name));
-        assert!(answered[0] >= 2 && answered[1] >= 1, "{commands:?}");
+        assert_eq!(count(&commands, "config"), 0, "{settings}: {commands:?}");
+        assert_eq!(count(&commands, "remote"), 0, "{settings}: {commands:?}");
     }
 }

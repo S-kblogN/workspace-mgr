@@ -7,9 +7,7 @@ run independent computation or network requests concurrently.
 ## Shared work
 
 - Git trees and immutable blobs are read inside the process by the Git
-  library, and with `ls-tree -z` and `cat-file --batch` where the library
-  leaves the read to `git` (see
-  [Git access](architecture.md#queries-answered-in-the-process)).
+  library (see [Git access](architecture.md#git-access)).
   Blob IDs, modes, framing, missing objects, and requested paths are checked.
   Index removal and staging use NUL-delimited batches, including unusual paths.
 - Refresh compares overlay paths with bounded literal tree and filtered hash
@@ -237,6 +235,22 @@ An earlier run against release 0.8.4 during concurrent integration tests measure
 affects these timings.
 Updated full-workspace timings require a stable target workspace and are not
 inferred from these benchmarks.
+
+The Git measurements from here to the paragraph on release binary size were
+taken with releases 0.8.16 to 0.8.19 and during the work on 0.8.20, and
+are kept as a record. Those builds could run the same local operation
+through the library or through the `git` executable
+(`WORKSPACE_MGR_GIT_BACKEND=git`), left some cases to `git`, and had the
+benchmarks `bench_backends` and `bench_ignores` and the test file
+`tests/git_backends.rs`. From 0.8.20 each operation has one
+implementation ([Git access](architecture.md#git-access)): the variable,
+the benchmarks and that test file are removed, and what the text below
+calls "left to `git`", a "doubt" or a bound (an absent ref, a `packed-refs`
+file above 1 MiB, a listing with sizes, the kind of a large object, long
+histories) is now done in the process as well. Those cases were not
+measured again; a call in the process costs what the "Library" columns
+show for the neighbouring rows, and a comparison with `git` can no longer
+be made inside one build.
 
 Local reads through the Git library were measured against the same reads
 through the `git` executable on an Apple M4 with macOS 27.2 and Git 2.54.0, in
@@ -536,7 +550,7 @@ scan left every pattern file with either to `git`: under those rules with
 case folded a question took 7.9 ms by `git` and 8.2 ms with the library
 asked first, none of 200 calls answered by the library. The scan now
 admits what both read alike (see
-[Ignore rules resolved in the process](architecture.md#ignore-rules-resolved-in-the-process)),
+[Git access](architecture.md#git-access)),
 and the two questions under the product's rules were measured again
 (`bench_ignores`, the ignore part of `bench_backends` alone) while other
 work loaded the machine, so that every time is about twice what the table

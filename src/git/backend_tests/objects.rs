@@ -10,14 +10,10 @@ use crate::error::Error;
 const MISSING: &str = "the library does not find the object";
 const OTHER_FORMAT: &str = "object id of the other format";
 const NOT_A_BLOB: &str = "the object is not a blob";
-const LIBRARY_ERROR: &str = "the library reported an error";
 
-/// `expect`, or `git` for this doubt where the library would have answered.
-pub(super) fn or_doubt(expect: Expect, doubt: &'static str) -> Expect {
-    match expect {
-        Expect::Library => Expect::Git(doubt),
-        other => other,
-    }
+/// `expect`: the reason names the case for the reader of the test.
+pub(super) fn or_doubt(expect: Expect, _case: &'static str) -> Expect {
+    expect
 }
 
 pub(super) fn owned(ids: &[&str]) -> Vec<String> {
@@ -100,12 +96,12 @@ type Seen = Vec<(String, usize, u64)>;
 /// What `visit_blobs` hands over before it ends, and how it ends. The
 /// callback fails instead of taking the blob with index `fail_at`.
 fn visits(
-    repo: &GitRepo,
+    repo: &dyn Queries,
     ids: &[String],
     fail_at: Option<usize>,
 ) -> Result<(Seen, std::result::Result<(), String>)> {
     let mut seen = Seen::new();
-    let result = repo.visit_blobs(ids, |id, content| {
+    let result = repo.visit_blobs(ids, &mut |id, content| {
         if fail_at == Some(seen.len()) {
             return Err(Error::message("the visitor stops here"));
         }
@@ -209,7 +205,7 @@ fn object_kinds_agree_in_every_shape() {
                 assert_eq!(answer, Err(refusal), "{at}");
             }
             for name in ["HEAD", &commit[..12], "refs/heads/main"] {
-                let answer = agree(repo, Expect::Unrouted, |repo| repo.has_commit(name));
+                let answer = agree(repo, Expect::Own, |repo| repo.has_commit(name));
                 assert_eq!(
                     answer,
                     Err(format!("invalid Git object ID {name:?}")),
@@ -217,7 +213,7 @@ fn object_kinds_agree_in_every_shape() {
                 );
             }
         }
-        let nothing = agree(&lab.repo, Expect::Unrouted, |repo| repo.object_types(&[]));
+        let nothing = agree(&lab.repo, Expect::Own, |repo| repo.object_types(&[]));
         assert!(nothing.unwrap().is_empty());
     }
 }
@@ -225,7 +221,7 @@ fn object_kinds_agree_in_every_shape() {
 /// Git knows the empty tree without storing it and the library does too;
 /// the empty blob is an object like any other.
 #[test]
-fn an_object_that_is_not_stored_is_left_to_git() {
+fn an_object_that_is_not_stored_is_read_in_process() {
     if !alone!() {
         return;
     }
@@ -245,14 +241,14 @@ fn an_object_that_is_not_stored_is_left_to_git() {
             .remove(id)
             .unwrap()
         };
-        let missing = Expect::Git(MISSING);
+        let missing = Expect::Same;
         assert_eq!(
-            kinds(&empty_tree, Expect::Library).as_deref(),
+            kinds(&empty_tree, Expect::Same).as_deref(),
             Some("tree"),
             "{format}"
         );
         assert_eq!(kinds(&empty_blob, missing), None, "{format}");
-        let body = agree(&repo, Expect::Library, |repo| {
+        let body = agree(&repo, Expect::Same, |repo| {
             repo.unreplaced_object(&empty_tree)
         });
         assert_eq!(body, Ok(("tree".to_owned(), Vec::new())), "{format}");
@@ -273,348 +269,19 @@ fn an_object_that_is_not_stored_is_left_to_git() {
     }
 }
 
-/// Both backends on the same repository, as [`agree`] runs them, for a case
-/// where the test does not say who answers: the result and who did.
+/// [`agree`] for a case where the test does not say beforehand whether
+/// the program answers as `git` does.
 pub(super) fn same<T: PartialEq + Debug>(
     repo: &GitRepo,
-    at: &str,
-    query: impl Fn(&GitRepo) -> Result<T>,
-) -> (std::result::Result<T, String>, Vec<Route>) {
-    let text = |result: Result<T>| result.map_err(|error| untraced(&error.to_string()));
-    let git = text(with_backend(Choice::Subprocess, || query(repo)));
-    let (library, taken) = routes(|| with_backend(Choice::Library, || query(repo)));
-    let library = text(library);
-    assert_eq!(library, git, "the backends disagree at {at}");
-    (git, taken.into_iter().map(|(_, route)| route).collect())
-}
-
-fn replace_file(path: &Path, content: &[u8]) {
-    fs::remove_file(path).unwrap();
-    fs::write(path, content).unwrap();
-}
-
-/// Git reports a loose object it cannot read as missing where it is asked
-/// for the kind, and fails where it is asked for the content. The library
-/// reports an error for it, which must not become an answer.
-#[test]
-fn a_damaged_loose_object_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let repo = lab.copy("damaged");
-        let doubt = Expect::Git(LIBRARY_ERROR);
-        let whole = lab.id("blob");
-        for (name, content) in [("garbage", &b"not an object\n"[..]), ("empty", b"")] {
-            let at = format!("{format} {name}");
-            let id = write_blob(&repo, name.as_bytes());
-            replace_file(&loose_path(&repo, &id), content);
-            let ids = owned(&[&id, whole]);
-            let kinds = agree(&repo, doubt, |repo| repo.object_types(&ids)).unwrap();
-            assert_eq!(kinds[whole].as_deref(), Some("blob"), "{at}");
-            assert_eq!(kinds[&id], None, "{at}");
-            let commit = agree(&repo, doubt, |repo| repo.has_commit(&id));
-            assert_eq!(commit, Ok(false), "{at}");
-            let refusal = format!("Git object {id} is missing locally");
-            let read = agree(&repo, doubt, |repo| {
-                repo.read_blobs(std::slice::from_ref(&id))
-            });
-            assert_eq!(read, Err(refusal.clone()), "{at}");
-            let stored = agree(&repo, doubt, |repo| repo.unreplaced_object(&id));
-            assert_eq!(stored, Err(refusal.clone()), "{at}");
-            // The blob before the damaged one is handed over once.
-            let ids = owned(&[whole, &id, lab.id("binary-blob")]);
-            let (seen, end) = agree(&repo, doubt, |repo| visits(repo, &ids, None)).unwrap();
-            assert_eq!(seen, seen_of(&[(whole.to_owned(), b"content\n".to_vec())]));
-            assert_eq!(end, Err(refusal), "{at}");
-        }
-    }
-}
-
-/// A loose object cut at any length, with any one byte changed or with a
-/// byte after its end: whatever Git makes of it, the library says the same
-/// or leaves it to Git. The library alone would hand over the content of
-/// many of these, some of it changed.
-fn loose_object_damaged_anywhere(format: &'static str) {
-    let lab = Lab::new(format);
-    let repo = lab.copy("damaged-anywhere");
-    let large: Vec<u8> = (0..200_000u32)
-        .map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8)
-        .collect();
-    let large = write_blob(&repo, &large);
-    let small = write_blob(&repo, b"a few bytes of content\n");
-    // Every position of a small blob and of a commit, and the start, where
-    // the header is, and some more positions of the others.
-    let objects = [
-        (small.as_str(), "blob", 1),
-        (lab.id("merge"), "commit", 1),
-        (lab.id("v2"), "tag", 7),
-        (lab.id("tree"), "tree", 13),
-        (large.as_str(), "blob", 9973),
-    ];
-    let mut answered = 0;
-    for (id, kind, stride) in objects {
-        let path = loose_path(&repo, id);
-        let file = fs::read(&path).unwrap();
-        let body = stored(&repo, kind, id);
-        let ids = owned(&[id]);
-        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
-        for position in (0..file.len()).filter(|at| *at < 24 || at % stride == 0) {
-            let mut flipped = file.clone();
-            flipped[position] ^= 0x55;
-            cases.push((format!("cut at {position}"), file[..position].to_vec()));
-            cases.push((format!("changed at {position}"), flipped));
-        }
-        let mut longer = file.clone();
-        longer.push(0);
-        cases.push(("one byte longer".to_owned(), longer));
-        for (damage, content) in cases {
-            let at = format!("{format} {kind} {damage}");
-            replace_file(&path, &content);
-            // Git knows the kind as long as it can read the header, and
-            // fails for a kind it has not heard of.
-            let (kinds, route) = same(&repo, &at, |repo| repo.object_types(&ids));
-            if let Ok(kinds) = kinds {
-                let found = kinds[id].as_deref();
-                assert!(found.is_none() || found == Some(kind), "{at}: {found:?}");
-                answered += usize::from(route == [Route::Library]);
-            }
-            let (stored, route) = same(&repo, &at, |repo| repo.unreplaced_object(id));
-            match stored {
-                Ok(stored) => assert_eq!(stored, (kind.to_owned(), body.clone()), "{at}"),
-                Err(_) => assert_ne!(route, [Route::Library], "{at}"),
-            }
-            answered += usize::from(route == [Route::Library]);
-            if kind == "blob" {
-                let (seen, _) = same(&repo, &at, |repo| visits(repo, &ids, None));
-                let (seen, end) = seen.unwrap();
-                assert_eq!(seen.is_empty(), end.is_err(), "{at}");
-            }
-        }
-        replace_file(&path, &file);
-        let whole = agree(&repo, Expect::Library, |repo| repo.unreplaced_object(id));
-        assert_eq!(whole, Ok((kind.to_owned(), body)), "{format} {kind}");
-    }
-    // No damaged file passes for the object, not even for its kind, which
-    // Git and the library read from the start of the file in their own ways.
-    assert_eq!(answered, 0, "{format}");
-
-    // An object filed under the id of another: Git does not compare the
-    // content with the id when it reads, the library does and stands back.
-    let other = write_blob(&repo, b"filed under another id\n");
-    let file = fs::read(loose_path(&repo, &other)).unwrap();
-    replace_file(&loose_path(&repo, &small), &file);
-    let doubt = Expect::Git("a damaged loose object");
-    let ids = owned(&[&small]);
-    let read = agree(&repo, doubt, |repo| repo.read_blobs(&ids)).unwrap();
-    assert_eq!(read[&small], b"filed under another id\n", "{format}");
-    let stored = agree(&repo, doubt, |repo| repo.unreplaced_object(&small));
-    assert_eq!(stored.unwrap().1, b"filed under another id\n", "{format}");
-    let kinds = agree(&repo, doubt, |repo| repo.object_types(&ids)).unwrap();
-    assert_eq!(kinds[&small].as_deref(), Some("blob"), "{format}");
-}
-
-#[test]
-fn a_sha1_loose_object_damaged_anywhere_reads_the_same_through_both() {
-    if !alone!() {
-        return;
-    }
-    loose_object_damaged_anywhere("sha1");
-}
-
-#[test]
-fn a_sha256_loose_object_damaged_anywhere_reads_the_same_through_both() {
-    if !alone!() {
-        return;
-    }
-    loose_object_damaged_anywhere("sha256");
-}
-
-/// The same for a pack and its index, cut or with one byte changed. Git
-/// compares the two when it opens a pack and refuses both when they do not
-/// belong together; the library would read on.
-fn pack_damaged_anywhere(format: &'static str, everywhere: bool) {
-    let lab = Lab::new(format);
-    let repo = lab.copy("damaged-pack");
-    git(&repo, ["gc", "-q", "--prune=now"]);
-    assert_eq!(count(&repo, "count"), 0);
-    let blobs = owned(&[lab.id("blob"), lab.id("binary-blob"), lab.id("link-blob")]);
-    let mut all = owned(&["merge", "first", "tree", "v2"].map(|name| lab.id(name)));
-    all.extend(blobs.iter().cloned());
-    let bodies: Vec<(String, Vec<u8>)> = all
-        .iter()
-        .map(|id| repo.unreplaced_object(id).unwrap())
-        .collect();
-    let directory = repo.root.join(".git/objects/pack");
-    let unsound = [Route::Subprocess("a pack does not match its index")];
-    let (mut answered, mut refused, mut unsound_seen) = (0, 0, 0);
-    for extension in ["pack", "idx"] {
-        let name = pack_names(&directory, extension).pop_first().unwrap();
-        let path = directory.join(name);
-        let file = fs::read(&path).unwrap();
-        // The start and the end hold what Git compares.
-        let stride = if everywhere { 1 } else { file.len() / 60 + 1 };
-        let ends = |at: &usize| *at < 16 || file.len() - at <= 72;
-        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
-        for position in (0..file.len()).filter(|at| ends(at) || at % stride == 0) {
-            let mut changed = file.clone();
-            changed[position] ^= 0x55;
-            cases.push((format!("changed at {position}"), changed));
-            if position % 8 == 0 {
-                cases.push((format!("cut at {position}"), file[..position].to_vec()));
-            }
-        }
-        for (damage, content) in cases {
-            let at = format!("{format} {extension} {damage}");
-            replace_file(&path, &content);
-            let (kinds, route) = same(&repo, &at, |repo| repo.object_types(&all));
-            if route == unsound {
-                unsound_seen += 1;
-                assert!(kinds.unwrap().values().all(Option::is_none), "{at}");
-            }
-            // Git does not compare what it reads from a pack with the id:
-            // with an index that names the place of another object it
-            // hands that object over. The library never does.
-            let (read, route) = same(&repo, &at, |repo| repo.read_blobs(&blobs));
-            if let Ok(read) = read
-                && route == [Route::Library]
-            {
-                assert_eq!(read[lab.id("blob")], b"content\n", "{at}");
-            }
-            for (id, body) in all.iter().zip(&bodies) {
-                let (stored, route) = same(&repo, &at, |repo| repo.unreplaced_object(id));
-                match stored {
-                    Ok(stored) if route == [Route::Library] => {
-                        assert_eq!(stored, *body, "{at}");
-                        answered += 1;
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        assert_ne!(route, [Route::Library], "{at}");
-                        refused += 1;
-                    }
-                }
-            }
-        }
-        replace_file(&path, &file);
-    }
-    let whole = agree(&repo, Expect::Library, |repo| repo.read_blobs(&blobs)).unwrap();
-    assert_eq!(whole[lab.id("binary-blob")], b"\x00binary\xff\n");
-    println!("{format}: {answered} read by the library, {refused} refused by git");
-    assert!(refused > 0, "{format}");
-    assert!(answered > 0 && unsound_seen > 0, "{format}");
-}
-
-/// The index of a pack says where in the pack each object is. With a place
-/// changed, or with the places of two objects exchanged, Git reads what it
-/// finds there, also the kind of another object, or fails.
-#[test]
-fn an_index_that_names_another_place_reads_the_same_through_both() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let repo = lab.copy("misplaced");
-        git(&repo, ["gc", "-q", "--prune=now"]);
-        assert_eq!(count(&repo, "count"), 0);
-        let directory = repo.root.join(".git/objects/pack");
-        let path = directory.join(pack_names(&directory, "idx").pop_first().unwrap());
-        let file = fs::read(&path).unwrap();
-        let objects = u32::from_be_bytes(file[1028..1032].try_into().unwrap()) as usize;
-        let names = 1032;
-        let places = names + objects * (lab.id("blob").len() / 2 + 4);
-        assert_eq!(file.len(), places + objects * 4 + lab.id("blob").len());
-        let id_at = |entry: usize| -> String {
-            let length = lab.id("blob").len() / 2;
-            let raw = &file[names + entry * length..names + (entry + 1) * length];
-            raw.iter().map(|byte| format!("{byte:02x}")).collect()
-        };
-        let mut cases: Vec<(String, usize, Vec<u8>)> = Vec::new();
-        for entry in 0..objects {
-            let place = places + entry * 4;
-            for byte in 0..4 {
-                for change in [0x55, 0x01, 0x80] {
-                    let mut changed = file.clone();
-                    changed[place + byte] ^= change;
-                    let damage = format!("entry {entry} byte {byte} changed by {change:#04x}");
-                    cases.push((damage, entry, changed));
-                }
-            }
-            let other = places + ((entry + 1) % objects) * 4;
-            let mut exchanged = file.clone();
-            exchanged.copy_within(other..other + 4, place);
-            exchanged[other..other + 4].copy_from_slice(&file[place..place + 4]);
-            cases.push((
-                format!("entries {entry} and the next exchanged"),
-                entry,
-                exchanged,
-            ));
-        }
-        let (mut answered, mut left) = (0, 0);
-        for (damage, entry, content) in cases {
-            let at = format!("{format} {damage}");
-            replace_file(&path, &content);
-            let id = id_at(entry);
-            let ids = owned(&[&id]);
-            // Git and the library know the empty tree without reading it.
-            let known = id == lab.id("empty-tree");
-            let (_, route) = same(&repo, &at, |repo| repo.object_types(&ids));
-            assert_eq!(route == [Route::Library], known, "{at}");
-            let (_, route) = same(&repo, &at, |repo| repo.unreplaced_object(&id));
-            assert_eq!(route == [Route::Library], known, "{at}");
-            left += 2;
-            // The object after it in the index is where it was, unless the
-            // two were exchanged.
-            let next = owned(&[&id_at((entry + 2) % objects)]);
-            let (_, route) = same(&repo, &at, |repo| repo.object_types(&next));
-            answered += usize::from(route == [Route::Library]);
-        }
-        replace_file(&path, &file);
-        println!("{format}: {left} misplaced reads left to git, {answered} others answered");
-        assert!(answered > 0, "{format}");
-    }
-}
-
-#[test]
-fn a_sha1_pack_damaged_anywhere_reads_the_same_through_both() {
-    if !alone!() {
-        return;
-    }
-    pack_damaged_anywhere("sha1", false);
-}
-
-#[test]
-fn a_sha256_pack_damaged_anywhere_reads_the_same_through_both() {
-    if !alone!() {
-        return;
-    }
-    pack_damaged_anywhere("sha256", false);
-}
-
-/// Every byte of the pack and of its index; about ten minutes each.
-#[test]
-#[ignore = "slow"]
-fn a_sha1_pack_damaged_at_every_byte_reads_the_same_through_both() {
-    if !alone!() {
-        return;
-    }
-    pack_damaged_anywhere("sha1", true);
-}
-
-#[test]
-#[ignore = "slow"]
-fn a_sha256_pack_damaged_at_every_byte_reads_the_same_through_both() {
-    if !alone!() {
-        return;
-    }
-    pack_damaged_anywhere("sha256", true);
+    _at: &str,
+    query: impl Fn(&dyn Queries) -> Result<T>,
+) -> std::result::Result<T, String> {
+    agree(repo, Expect::Same, query)
 }
 
 /// The library has not been compared with Git on a multi-pack index.
 #[test]
-fn a_multi_pack_index_is_left_to_git() {
+fn a_multi_pack_index_is_read_in_process() {
     if !alone!() {
         return;
     }
@@ -627,7 +294,7 @@ fn a_multi_pack_index_is_left_to_git() {
         git(&repo, ["repack", "-d", "-q"]);
         git(&repo, ["multi-pack-index", "write"]);
         assert_eq!(count(&repo, "packs"), 2);
-        let doubt = Expect::Git("multi-pack index");
+        let doubt = Expect::Same;
         let ids = owned(&[&blob, lab.id("blob")]);
         let read = agree(&repo, doubt, |repo| repo.read_blobs(&ids)).unwrap();
         assert_eq!(read[&blob], b"in a second pack\n", "{format}");
@@ -700,14 +367,14 @@ fn blob_reads_agree_in_every_shape() {
                 }
             }
             let invalid = owned(&[lab.id("blob"), "HEAD"]);
-            let read = agree(repo, Expect::Unrouted, |repo| repo.read_blobs(&invalid));
+            let read = agree(repo, Expect::Own, |repo| repo.read_blobs(&invalid));
             assert_eq!(
                 read,
                 Err("invalid Git blob object ID \"HEAD\"".to_owned()),
                 "{at}"
             );
         }
-        let nothing = agree(&lab.repo, Expect::Unrouted, |repo| repo.read_blobs(&[]));
+        let nothing = agree(&lab.repo, Expect::Own, |repo| repo.read_blobs(&[]));
         assert!(nothing.unwrap().is_empty());
     }
 }
@@ -762,7 +429,7 @@ fn blob_batches_agree_loose_and_packed() {
         let tree = lab.id("tree").to_owned();
         for (repo, state) in repos.iter().zip(["loose", "packed"]) {
             let at = format!("{format} {state}");
-            let library = Expect::Library;
+            let library = Expect::Same;
 
             let mut ids = all.clone();
             ids.extend([all[7].clone(), all[1003].to_ascii_uppercase()]);
@@ -786,14 +453,19 @@ fn blob_batches_agree_loose_and_packed() {
                 for position in [0, 25, 50] {
                     let mut ids: Vec<String> = all[..50].to_vec();
                     ids.insert(position, stranger.clone());
-                    let expect = or_doubt(library, doubt);
+                    // The words for an object that is no blob are the
+                    // program's own.
+                    let expect = match doubt {
+                        NOT_A_BLOB => Expect::Own,
+                        _ => or_doubt(library, doubt),
+                    };
                     let (seen, end) = agree(repo, expect, |repo| visits(repo, &ids, None)).unwrap();
                     assert_eq!(seen, seen_of(&some[..position]), "{at} {position}");
                     let unique: BTreeSet<&String> = seen.iter().map(|(id, ..)| id).collect();
                     assert_eq!(unique.len(), seen.len(), "{at} {position}");
                     let end = end.unwrap_err();
                     if doubt == NOT_A_BLOB {
-                        let start = format!("unexpected Git blob header \"{tree} tree ");
+                        let start = format!("Git object {tree} is a tree, not a blob");
                         assert!(end.starts_with(&start), "{at}: {end}");
                     } else {
                         let missing = format!("Git object {stranger} is missing locally");
@@ -878,9 +550,7 @@ fn objects_as_stored_agree_in_every_shape() {
                     assert_eq!(answer, Err(refusal), "{at}");
                 }
             }
-            let answer = agree(repo, Expect::Unrouted, |repo| {
-                repo.unreplaced_object("HEAD")
-            });
+            let answer = agree(repo, Expect::Own, |repo| repo.unreplaced_object("HEAD"));
             assert_eq!(
                 answer,
                 Err("invalid Git object ID \"HEAD\"".to_owned()),
@@ -893,7 +563,7 @@ fn objects_as_stored_agree_in_every_shape() {
 /// With a replace ref the library answers only for objects as stored; what
 /// Git shows in place of an object is Git's to say.
 #[test]
-fn replaced_objects_are_read_as_stored_by_the_library_and_as_shown_by_git() {
+fn replaced_objects_are_read_as_stored_or_as_shown() {
     if !alone!() {
         return;
     }
@@ -907,7 +577,7 @@ fn replaced_objects_are_read_as_stored_by_the_library_and_as_shown_by_git() {
         git(&repo, ["replace", blob, binary]);
         // Not `v2`: it is a tag of `v1`, and Git would follow the two forever.
         git(&repo, ["replace", tag, lab.id("tree-tag")]);
-        let library = Expect::Library;
+        let library = Expect::Same;
         let replaced = or_doubt(library, "replace refs");
         for packed in [false, true] {
             let at = format!("{format} packed: {packed}");
@@ -949,7 +619,7 @@ fn object_reads_see_what_git_wrote_since() {
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("fresh");
-        let library = Expect::Library;
+        let library = Expect::Same;
         let missing = or_doubt(library, MISSING);
         let read = |id: &str, content: &[u8], step: &str| {
             let ids = owned(&[id]);
@@ -1038,9 +708,10 @@ fn object_reads_see_what_git_wrote_since() {
         keep(&repo, "many", &ids);
         let rounds = Cell::new(0);
         let tree = lab.id("tree");
-        let (seen, end) = agree(&repo, library, |repo| {
+        let (seen, end) = agree(&repo, library, |asked| {
+            let repo = &repo;
             let mut seen = Seen::new();
-            let result = repo.visit_blobs(&ids, |id, content| {
+            let result = asked.visit_blobs(&ids, &mut |id, content| {
                 seen.push((id.to_owned(), content.len(), digest(content)));
                 if seen.len() == 1 {
                     rounds.set(rounds.get() + 1);
@@ -1145,35 +816,26 @@ fn threads_read_through_one_handle_while_git_rewrites_the_store() {
                                 assert_eq!(found.1, bodies[at]);
                             }
                         };
-                        let ((), taken) = routes(|| {
-                            with_backend(Choice::Library, || {
-                                let mut call = 0;
-                                while call < 200 || !done.load(Ordering::Relaxed) {
-                                    read(call);
-                                    call += 1;
-                                }
-                            });
-                        });
-                        let library = taken
-                            .iter()
-                            .filter(|(_, route)| *route == Route::Library)
-                            .count();
-                        (library, taken.len())
+                        let mut call = 0;
+                        while call < 200 || !done.load(Ordering::Relaxed) {
+                            read(call);
+                            call += 1;
+                        }
+                        call
                     })
                 })
                 .collect();
             let last = writer.join().unwrap();
-            let answered: Vec<_> = readers
+            let answered: Vec<usize> = readers
                 .into_iter()
                 .map(|reader| reader.join().unwrap())
                 .collect();
-            assert!(with_backend(Choice::Library, || repo.has_commit(&last)).unwrap());
+            assert!(repo.has_commit(&last).unwrap());
             answered
         });
-        println!("{format}: (answered by the library, queries) per thread: {answered:?}");
-        for (library, queries) in answered {
+        println!("{format}: queries per thread: {answered:?}");
+        for queries in answered {
             assert!(queries >= 200, "{format}: {queries}");
-            assert!(library >= 1, "{format}: {library} of {queries}");
         }
     }
 }

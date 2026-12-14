@@ -6,21 +6,12 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::diffs::{fresh, known_to_git};
+use super::diffs::fresh;
 use super::generated::{Dag, FIRST_TIME, Node, Store, Times, commit_body, seeds};
-use super::objects::{absent, other_format, same, usable};
+use super::objects::{same, usable};
 use super::trees::Random;
 use super::*;
-use crate::git::{COMMITS_READ, Changed, TreeChange};
-
-const MISSING: &str = "the library does not find the object";
-const NOT_A_COMMIT: &str = "the revision does not name a commit";
-const LONG_HISTORY: &str = "the history is long";
-const SHALLOW: &str = "a shallow repository";
-const ODD_ID: &str = "an object id git reads in its own way";
-const READ_BY_COMMAND: &str = "configuration the command reads";
-const HIDDEN_SUBMODULE: &str = "a submodule change git may hide";
-const ODD_SELECTION: &str = "a selection git may match in its own way";
+use crate::git::{Changed, TreeChange};
 
 /// The selection the caller makes.
 const POINTERS: Changed<'static> = Changed::Ending(&[".dvc", ".wm-storage.json"]);
@@ -100,11 +91,11 @@ impl<'a> Story<'a> {
         groups.iter().map(group).collect()
     }
 
-    /// What both backends show of a range, the library asked first and
+    /// What the program and `git` show of a range, the library asked first and
     /// answering.
     fn shown(&self, tip: &str, base: &str, keep: Changed<'_>) -> Vec<String> {
         let (tip, base) = (self.id(tip), self.id(base));
-        let groups = history(self.repo, Expect::Library, tip, base, keep);
+        let groups = history(self.repo, Expect::Same, tip, base, keep);
         let at = format!("{} {tip} {base}", self.label);
         self.told(&groups.unwrap_or_else(|error| panic!("{at}: {error}")))
     }
@@ -191,8 +182,8 @@ fn constructed_histories_are_shown_the_same() {
         assert!(line.pointers("u", "c5").is_empty(), "{format}");
         // The caller's form gives the groups without the commits.
         let (tip, base) = (line.id("c5"), line.id("r"));
-        let groups = history(&repo, Expect::Library, tip, base, POINTERS).unwrap();
-        let plain = agree(&repo, Expect::Library, |repo| {
+        let groups = history(&repo, Expect::Same, tip, base, POINTERS).unwrap();
+        let plain = agree(&repo, Expect::Same, |repo| {
             repo.history_changes(tip, base, POINTERS)
         });
         let bare: Vec<Vec<TreeChange>> = groups.into_iter().map(|(_, changes)| changes).collect();
@@ -438,7 +429,7 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
             "{format}"
         );
         let (tip, base) = (kinds.id("c1"), kinds.id("r"));
-        let groups = history(&repo, Expect::Library, tip, base, POINTERS).unwrap();
+        let groups = history(&repo, Expect::Same, tip, base, POINTERS).unwrap();
         let modes: Vec<(&str, &str)> = (groups[0].1.iter())
             .map(|change| (change.old_mode.as_str(), change.new_mode.as_str()))
             .collect();
@@ -455,7 +446,7 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
         );
         // A submodule that moved, which settings may hide: among the kept
         // paths or not.
-        let hidden = Expect::Git(HIDDEN_SUBMODULE);
+        let hidden = Expect::Own;
         let all = history(&repo, hidden, tip, base, Changed::All).unwrap();
         assert_eq!(all[0].1.len(), 8, "{format}");
         let mut moved = files;
@@ -476,30 +467,26 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
         let shown = history(&repo, hidden, kinds.id("m"), kinds.id("c3"), POINTERS).unwrap();
         assert_eq!(kinds.told(&shown), ["m:"], "{format}");
 
-        // A submodule that comes and one that goes, shown or hidden by a
-        // file of the work tree; `git` reads the index to find that file.
+        // A submodule that comes and one that goes. `git log` hides both
+        // when a `.gitmodules` file of the work tree says `ignore = all`;
+        // the program reads the trees and neither that file nor the
+        // index.
         let mut links = Story::new(&repo, "links");
         links.add("r", &[], 0, &[("a.dvc", "100644", 0)]);
         let with = [("a.dvc", "100644", 0), ("s.dvc", "160000", 0)];
         links.add("c1", &["r"], 10, &with);
         links.add("c2", &["c1"], 20, &[("a.dvc", "100644", 0)]);
         let (tip, base) = (links.id("c2"), links.id("r"));
-        let shown = history(&repo, hidden, tip, base, POINTERS).unwrap();
+        let shown = history(&repo, Expect::Same, tip, base, POINTERS).unwrap();
         assert_eq!(links.told(&shown), ["c1:A s.dvc", "c2:D s.dvc"], "{format}");
         let modules = repo.root.join(".gitmodules");
         let ignored = "[submodule \"s\"]\n\tpath = s.dvc\n\turl = /nowhere\n\tignore = all\n";
         fs::write(&modules, ignored).unwrap();
+        fs::write(repo.root.join(".git/index"), "garbage").unwrap();
         let shown = history(&repo, hidden, tip, base, POINTERS).unwrap();
-        assert_eq!(links.told(&shown), ["c1:", "c2:"], "{format}");
+        assert_eq!(links.told(&shown), ["c1:A s.dvc", "c2:D s.dvc"], "{format}");
         fs::remove_file(&modules).unwrap();
-        let index = repo.root.join(".git/index");
-        fs::write(&index, "garbage").unwrap();
-        let refused = history(&repo, hidden, tip, base, POINTERS).unwrap_err();
-        assert!(
-            refused.contains("index file smaller"),
-            "{format}: {refused}"
-        );
-        fs::remove_file(&index).unwrap();
+        fs::remove_file(repo.root.join(".git/index")).unwrap();
 
         let mut names = Story::new(&repo, "names");
         names.add("r", &[], 0, &[("f", "100644", 0)]);
@@ -534,140 +521,6 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
     }
 }
 
-fn unstore(repo: &GitRepo, id: &str) {
-    fs::remove_file(repo.root.join(".git/objects").join(&id[..2]).join(&id[2..])).unwrap();
-}
-
-/// Arguments and objects the library does not judge: `git` answers or
-/// fails, and nothing of the library's is returned.
-#[test]
-fn a_doubt_of_a_history_is_never_an_answer() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let (_directory, repo) = fresh(format);
-        let mut made = Story::new(&repo, "doubts");
-        made.add("r", &[], 0, &[("a.dvc", "100644", 0)]);
-        made.add("c1", &["r"], 10, &[("a.dvc", "100644", 1)]);
-        made.add("c2", &["c1"], 20, &[("a.dvc", "100644", 2)]);
-        made.add("c3", &["c2"], 30, &[("a.dvc", "100644", 3)]);
-        let id = |name: &str| made.id(name).to_owned();
-        let (r, c1, c2, c3) = (id("r"), id("c1"), id("c2"), id("c3"));
-        let whole = history(&repo, Expect::Library, &c3, &r, POINTERS).unwrap();
-        assert_eq!(whole.len(), 3, "{format}");
-
-        // Other spellings of the commits.
-        let spelt = Expect::Git(ODD_ID);
-        git(&repo, ["update-ref", "refs/heads/main", &c3]);
-        for tip in [&c3.to_uppercase(), "refs/heads/main", "HEAD", &c3[..12]] {
-            let found = history(&repo, spelt, tip, &r, POINTERS);
-            assert_eq!(found.as_ref(), Ok(&whole), "{format} {tip}");
-            assert_eq!(history(&repo, spelt, &r, tip, POINTERS), Ok(Vec::new()));
-        }
-        history(&repo, spelt, &other_format(&c3), &r, POINTERS).unwrap_err();
-        history(&repo, spelt, &c3, "", POINTERS).unwrap_err();
-        // The paths come after `--`: a file with the name of a commit
-        // does not make it ambiguous.
-        fs::write(repo.root.join(&c3), "").unwrap();
-        let found = history(&repo, Expect::Library, &c3, &r, POINTERS);
-        assert_eq!(found.as_ref(), Ok(&whole), "{format}");
-        fs::remove_file(repo.root.join(&c3)).unwrap();
-
-        // Other selections.
-        let odd = Expect::Git(ODD_SELECTION);
-        let named = history(&repo, odd, &c3, &r, Changed::Named("a.dvc"));
-        assert_eq!(named.as_ref(), Ok(&whole), "{format}");
-        for suffixes in [&["*.dvc"][..], &[".dvc", ""], &["a b"], &[":(top)a.dvc"]] {
-            let found = history(&repo, odd, &c3, &r, Changed::Ending(suffixes));
-            println!("{format}: git says of {suffixes:?}: {found:?}");
-        }
-
-        // Other kinds of object where a commit is asked for.
-        git(&repo, ["tag", "-a", "--no-sign", "-m", "t", "t", &c3]);
-        let tag = git(&repo, ["rev-parse", "refs/tags/t"]);
-        let tree = git(&repo, ["rev-parse", &format!("{c3}^{{tree}}")]);
-        let blob = git(&repo, ["rev-parse", &format!("{c3}:a.dvc")]);
-        let other = Expect::Git(NOT_A_COMMIT);
-        let found = history(&repo, other, &tag, &r, POINTERS);
-        assert_eq!(found.as_ref(), Ok(&whole), "{format}");
-        assert_eq!(history(&repo, other, &c3, &tag, POINTERS), Ok(Vec::new()));
-        for odd in [&tree, &blob] {
-            let found = history(&repo, other, odd, &r, POINTERS);
-            let under = history(&repo, other, &c3, odd, POINTERS);
-            println!("{format}: git says of another kind: {found:?} {under:?}");
-        }
-
-        // Objects that are not stored: a commit, and the tree of a commit
-        // of the range, which is also the old side of the next commit.
-        let missing = Expect::Git(MISSING);
-        history(&repo, missing, &absent(&c3), &r, POINTERS).unwrap_err();
-        history(&repo, missing, &c3, &absent(&c3), POINTERS).unwrap_err();
-        let tree = git(&repo, ["rev-parse", &format!("{c2}^{{tree}}")]);
-        unstore(&repo, &tree);
-        let refused = history(&repo, missing, &c3, &r, POINTERS).unwrap_err();
-        println!("{format}: git says of a tree that is not stored: {refused}");
-        history(&repo, missing, &c3, &c2, POINTERS).unwrap_err();
-        history(&repo, missing, &c2, &c1, Changed::All).unwrap_err();
-        let found = history(&repo, Expect::Library, &c1, &r, POINTERS);
-        assert_eq!(found.unwrap().len(), 1, "{format}");
-        // A commit of the range that is not stored.
-        unstore(&repo, &c1);
-        history(&repo, missing, &c3, &r, POINTERS).unwrap_err();
-    }
-}
-
-/// A range longer than the library reads goes to `git`; a short one on
-/// top of a long history does not.
-#[test]
-fn a_long_history_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let repo = init(directory.path(), "sha1");
-    let mut script = String::new();
-    for mark in 1..=600 {
-        script.push_str(&format!(
-            "commit refs/heads/long\nmark :{mark}\n\
-             committer Lab <lab@example.invalid> {} +0000\ndata 0\n",
-            FIRST_TIME + mark
-        ));
-        if mark > 1 {
-            script.push_str(&format!("from :{}\n", mark - 1));
-        }
-        let name = if mark % 2 == 0 { "f.dvc" } else { "f" };
-        script.push_str(&format!("M 100644 inline {name}\ndata 4\n{mark:04}\n"));
-    }
-    git_fed(&repo, &["fast-import", "--quiet"], script.as_bytes());
-    let at = |back: usize| git(&repo, ["rev-parse", &format!("refs/heads/long~{back}")]);
-    let (tip, root) = (at(0), at(599));
-    let long = Expect::Git(LONG_HISTORY);
-    let library = Expect::Library;
-    let shown = |expect, base: &str, keep| history(&repo, expect, &tip, base, keep).unwrap().len();
-    assert_eq!(shown(long, &root, POINTERS), 300);
-    assert_eq!(shown(long, &root, Changed::All), 599);
-    assert_eq!(shown(library, &at(4), POINTERS), 2);
-    assert_eq!(COMMITS_READ.get(), 10);
-    // The bound is on the commits read: 506 shown and 6 below them.
-    assert_eq!(shown(library, &at(506), POINTERS), 253);
-    assert_eq!(COMMITS_READ.get(), 512);
-    assert_eq!(shown(library, &at(506), Changed::All), 506);
-    assert_eq!(shown(long, &at(507), POINTERS), 254);
-    let below = history(&repo, long, &root, &tip, POINTERS);
-    assert_eq!(below, Ok(Vec::new()));
-
-    // The length is told before a tree is compared: a submodule at the
-    // tip, which is `git`'s to show, is not reached in a long range.
-    let entries = format!("160000 commit {tip}\ts.dvc\n");
-    let tree = git_fed(&repo, &["mktree", "--missing"], entries.as_bytes());
-    let top = Store::new(&repo).commit(&tree, &[&tip], FIRST_TIME + 700, "a submodule");
-    let hidden = Expect::Git(HIDDEN_SUBMODULE);
-    let told = |expect, base: &str| history(&repo, expect, &top, base, POINTERS).unwrap().len();
-    assert_eq!(told(hidden, &at(4)), 3);
-    assert_eq!(told(long, &root), 301);
-}
-
 /// The pairs asked of the fixture, with how many commits `git` shows
 /// without paths.
 const PAIRS_OF_THE_LAB: [(&str, &str, usize); 7] = [
@@ -680,45 +533,6 @@ const PAIRS_OF_THE_LAB: [(&str, &str, usize); 7] = [
     ("first", "merge", 0),
 ];
 const TEXTS: Changed<'static> = Changed::Ending(&[".txt", ".sh"]);
-
-/// A replace ref, a grafts file and a `shallow` file change the history
-/// `git` walks.
-#[test]
-fn a_grafted_history_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let (first, side, merge) = (lab.id("first"), lab.id("side"), lab.id("merge"));
-        let ask = |repo: &GitRepo, expect: Expect| {
-            // The submodule the fixture adds is `git`'s to show.
-            let all = match expect {
-                Expect::Library => Expect::Git(HIDDEN_SUBMODULE),
-                other => other,
-            };
-            let shown = history(repo, all, merge, side, Changed::All).unwrap();
-            let texts = history(repo, expect, merge, side, TEXTS).unwrap();
-            (shown.len(), texts.len())
-        };
-        assert_eq!(ask(&lab.repo, Expect::Library), (3, 3), "{format}");
-
-        let replaced = lab.copy("replace-graft-history");
-        git(&replaced, ["replace", "--graft", merge, first]);
-        let grafted = ask(&replaced, Expect::Git("replace refs"));
-        assert_eq!(grafted.0, 1, "{format}");
-
-        let grafts = lab.copy("grafts-file-history");
-        fs::create_dir_all(grafts.root.join(".git/info")).unwrap();
-        let graft = format!("{merge} {first}\n");
-        fs::write(grafts.root.join(".git/info/grafts"), graft).unwrap();
-        assert_eq!(ask(&grafts, Expect::Git("grafts file")), grafted);
-
-        let cut = lab.copy("shallow-file-history");
-        fs::write(cut.root.join(".git/shallow"), format!("{merge}\n")).unwrap();
-        assert_eq!(ask(&cut, Expect::Git(SHALLOW)), grafted, "{format}");
-    }
-}
 
 #[test]
 fn histories_agree_in_every_shape() {
@@ -734,31 +548,9 @@ fn histories_agree_in_every_shape() {
             for (tip, base, _) in PAIRS_OF_THE_LAB {
                 let (tip, base) = (lab.id(tip), lab.id(base));
                 for keep in [Changed::All, TEXTS] {
-                    let (groups, taken) = same(&shape.repo, &at, |repo| {
+                    let groups = same(&shape.repo, &at, |repo| {
                         repo.history_commits(tip, base, keep)
                     });
-                    assert_eq!(taken.len(), 1, "{at}");
-                    // The fixture's second commit adds a submodule.
-                    let hidden = groups.as_ref().is_ok_and(|groups| {
-                        let modes = |change: &TreeChange| {
-                            change.old_mode == "160000" || change.new_mode == "160000"
-                        };
-                        groups.iter().any(|(_, changes)| changes.iter().any(modes))
-                    });
-                    assert!(!hidden || keep == Changed::All, "{at}");
-                    match shape.expect {
-                        Expect::Library if shape.name == "shallow" => {
-                            assert_eq!(taken[0], Route::Subprocess(SHALLOW), "{at}");
-                        }
-                        Expect::Library if hidden => {
-                            assert_eq!(taken[0], Route::Subprocess(HIDDEN_SUBMODULE), "{at}");
-                        }
-                        Expect::Library => assert_eq!(taken[0], Route::Library, "{at}"),
-                        Expect::Git(doubt) => {
-                            assert_eq!(taken[0], Route::Subprocess(doubt), "{at}");
-                        }
-                        Expect::Unrouted => panic!("{at}"),
-                    }
                     answers.push(groups);
                 }
             }
@@ -780,310 +572,13 @@ fn histories_agree_in_every_shape() {
         let whole = first[0].as_ref().unwrap();
         assert!(whole.iter().any(|(_, changes)| changes.len() >= 8));
         assert_eq!(whole[3], (lab.id("merge").to_owned(), Vec::new()));
-        assert!(answered.len() >= 9, "{format}: {}", answered.len());
+        assert!(answered.len() >= 7, "{format}: {}", answered.len());
         for name in ["linked", "alternates", "packed"] {
             assert!(answered.iter().any(|(shape, _)| *shape == name), "{name}");
         }
         for (name, answers) in &answered {
             assert_eq!(answers, first, "{format} {name}");
         }
-    }
-}
-
-fn setting(key: &str, value: &str) -> String {
-    let (section, rest) = key.split_once('.').unwrap();
-    match rest.rsplit_once('.') {
-        Some((subsection, variable)) => {
-            format!("[{section} \"{subsection}\"]\n\t{variable} = {value}\n")
-        }
-        None => format!("[{section}]\n\t{rest} = {value}\n"),
-    }
-}
-
-const DIFF_SLOTS: [&str; 23] = [
-    "commit",
-    "context",
-    "contextBold",
-    "contextDimmed",
-    "frag",
-    "func",
-    "meta",
-    "new",
-    "newBold",
-    "newDimmed",
-    "newMoved",
-    "newMovedAlternative",
-    "newMovedAlternativeDimmed",
-    "newMovedDimmed",
-    "old",
-    "oldBold",
-    "oldDimmed",
-    "oldMoved",
-    "oldMovedAlternative",
-    "oldMovedAlternativeDimmed",
-    "oldMovedDimmed",
-    "plain",
-    "whitespace",
-];
-const DECORATE_SLOTS: [&str; 6] = ["HEAD", "branch", "grafted", "remoteBranch", "stash", "tag"];
-const GREP_SLOTS: [&str; 10] = [
-    "column",
-    "context",
-    "filename",
-    "function",
-    "lineNumber",
-    "match",
-    "matchContext",
-    "matchSelected",
-    "selected",
-    "separator",
-];
-
-/// The keys that change or break this `git log` while `git` still starts,
-/// each with a value it takes. Measured over every documented key; the
-/// colour slots are added below.
-const KEYS: [(&str, &str); 42] = [
-    ("color.diff", "always"),
-    ("color.grep", "always"),
-    ("color.ui", "always"),
-    ("core.maxTreeDepth", "4096"),
-    ("diff.algorithm", "histogram"),
-    ("diff.autoRefreshIndex", "true"),
-    ("diff.colorMoved", "zebra"),
-    ("diff.colorMovedWS", "ignore-space-change"),
-    ("diff.context", "5"),
-    ("diff.ignoreSubmodules", "all"),
-    ("diff.indentHeuristic", "true"),
-    ("diff.interHunkContext", "5"),
-    ("diff.mnemonicPrefix", "true"),
-    ("diff.noPrefix", "true"),
-    ("diff.orderFile", ""),
-    ("diff.relative", "true"),
-    ("diff.renameLimit", "5"),
-    ("diff.renames", "copies"),
-    ("diff.statGraphWidth", "5"),
-    ("diff.statNameWidth", "5"),
-    ("diff.suppressBlankEmpty", "true"),
-    ("diff.trustExitCode", "true"),
-    ("diff.wsErrorHighlight", "all"),
-    ("diff.x.binary", "true"),
-    ("diff.x.cachetextconv", "true"),
-    ("diff.x.trustExitCode", "true"),
-    ("format.encodeEmailHeaders", "true"),
-    ("format.filenameMaxLength", "5"),
-    ("format.pretty", "oneline"),
-    ("grep.column", "true"),
-    ("grep.extendedRegexp", "true"),
-    ("grep.fullName", "true"),
-    ("grep.lineNumber", "true"),
-    ("grep.patternType", "basic"),
-    ("log.abbrevCommit", "true"),
-    ("log.date", "iso"),
-    ("log.diffMerges", "separate"),
-    ("log.follow", "true"),
-    ("log.mailmap", "true"),
-    ("log.showRoot", "false"),
-    ("log.showSignature", "false"),
-    ("remote.x.promisor", "true"),
-];
-
-/// The settings that change what this `git log` prints.
-const CHANGING: [&str; 2] = ["diff.orderFile", "log.showRoot"];
-
-fn configured(format: &'static str) {
-    let (directory, repo) = fresh(format);
-    let mut made = Story::new(&repo, "configured");
-    let tree = |a: usize, b: usize| [("a.dvc", "100644", a), ("b.dvc", "100644", b)];
-    made.add("u", &[], 0, &[("z", "100644", 0)]);
-    made.add("r", &[], 5, &tree(0, 0));
-    made.add("c1", &["r"], 10, &tree(1, 1));
-    made.add("c2", &["r"], 11, &tree(0, 2));
-    made.add("m", &["c1", "c2"], 20, &tree(1, 2));
-    let (tip, base) = (made.id("m").to_owned(), made.id("u").to_owned());
-    assert_eq!(
-        made.pointers("m", "u"),
-        [
-            "r:A a.dvc,A b.dvc",
-            "c1:M a.dvc,M b.dvc",
-            "c2:M b.dvc",
-            "m:"
-        ],
-        "{format}"
-    );
-    let library = Expect::Library;
-    let ask = |expect: Expect| history(&repo, expect, &tip, &base, POINTERS);
-    let plain = ask(library).unwrap();
-
-    let config = repo.root.join(".git/config");
-    let settled = fs::read_to_string(&config).unwrap();
-    let set = |settings: &str| fs::write(&config, format!("{settled}{settings}")).unwrap();
-    let order = directory.path().join("order");
-    fs::write(&order, "b.dvc\na.dvc\n").unwrap();
-
-    let slots = |section: &str, slots: &[&str]| -> Vec<String> {
-        let key = |slot: &&str| format!("color.{section}.{slot}");
-        slots.iter().map(key).collect()
-    };
-    let mut colours = slots("diff", &DIFF_SLOTS);
-    colours.extend(slots("decorate", &DECORATE_SLOTS));
-    colours.extend(slots("grep", &GREP_SLOTS));
-    let mut rows: Vec<(&str, &str)> = KEYS.to_vec();
-    rows.extend(colours.iter().map(|slot| (slot.as_str(), "red")));
-    assert_eq!(rows.len(), 81);
-    let read = Expect::Git(READ_BY_COMMAND);
-    for (key, good) in rows {
-        let good = if key == "diff.orderFile" {
-            text(&order)
-        } else {
-            good
-        };
-        let bad = match key {
-            "core.maxTreeDepth" => "-1",
-            "diff.orderFile" => "/nonexistent/x",
-            _ => "order",
-        };
-        let by_section = !key.starts_with("core.") && !key.starts_with("remote.");
-        for (value, accepted) in [(good, true), (bad, false)] {
-            let at = format!("{format} {key}={value}");
-            set(&setting(key, value));
-            let (found, taken) = same(&repo, &at, |repo| {
-                repo.history_commits(&tip, &base, POINTERS)
-            });
-            // The two exceptions among the keys are told below.
-            let excepted = ["color.diff", "color.ui"].contains(&key) && accepted;
-            match (by_section, excepted) {
-                (_, true) => assert_eq!(taken, [Route::Library], "{at}"),
-                (true, false) => assert_eq!(taken, [Route::Subprocess(READ_BY_COMMAND)], "{at}"),
-                (false, false) => assert!(!taken.contains(&Route::Library), "{at}: {taken:?}"),
-            }
-            match (accepted || !known_to_git(key), CHANGING.contains(&key)) {
-                (false, _) => assert!(found.is_err(), "{at}: {found:?}"),
-                (true, false) => assert_eq!(found.as_ref(), Ok(&plain), "{at}"),
-                (true, true) => {
-                    let found = found.unwrap();
-                    assert_ne!(found, plain, "{at}");
-                    println!("{at}: {:?}", made.told(&found));
-                }
-            }
-        }
-    }
-    // What each of the two does.
-    set("[log]\n\tshowRoot = false\n");
-    assert_eq!(made.told(&ask(read).unwrap())[0], "r:", "{format}");
-    set(&setting("diff.orderFile", text(&order)));
-    assert_eq!(
-        made.told(&ask(read).unwrap())[1],
-        "c1:M b.dvc,M a.dvc",
-        "{format}"
-    );
-
-    // What the rule by section leaves to the library.
-    let switches = [
-        "never", "always", "auto", "true", "false", "yes", "no", "on", "off", "0", "1", "ALWAYS",
-        "Auto",
-    ];
-    let mut exceptions: Vec<(&str, &str)> = Vec::new();
-    for key in ["color.ui", "color.diff"] {
-        exceptions.extend(switches.map(|value| (key, value)));
-    }
-    exceptions.extend([("diff.tool", "vimdiff"), ("diff.guitool", "meld")]);
-    for (key, value) in exceptions {
-        set(&setting(key, value));
-        assert_eq!(ask(library).as_ref(), Ok(&plain), "{format} {key}={value}");
-    }
-    // The same keys with a value that is no switch, or with none, and
-    // keys of the sections nobody measured.
-    for settings in [
-        "[color]\n\tui\n",
-        "[color]\n\tdiff\n",
-        "[color]\n\tui = 2\n",
-        "[diff]\n\ttool\n",
-        "[diff]\n\texternal = false\n",
-        "[log]\n\tshowRoot\n",
-        "[log]\n\tunknownToAnyone = 1\n",
-        "[format]\n\tunknownToAnyone = 1\n",
-        "[grep]\n\tunknownToAnyone = 1\n",
-        "[log]\n\tdecorate = full\n",
-        "[log]\n\tinitialDecorationSet = all\n",
-        "[log]\n\texcludeDecoration = refs/heads/*\n",
-        "[format]\n\tnotes = true\n",
-    ] {
-        set(settings);
-        let (found, taken) = same(&repo, settings, |repo| {
-            repo.history_commits(&tip, &base, POINTERS)
-        });
-        assert_eq!(taken, [Route::Subprocess(READ_BY_COMMAND)], "{settings}");
-        if let Ok(found) = found {
-            assert_eq!(found, plain, "{format} {settings}");
-        }
-    }
-    // A mailmap `git log` reads, and dies on when the key has no value.
-    for settings in ["[mailmap]\n\tfile\n", "[mailmap]\n\tblob\n"] {
-        set(settings);
-        let refused = ask(read).unwrap_err();
-        assert!(refused.contains("mailmap."), "{format}: {refused}");
-    }
-    set(&format!("[mailmap]\n\tfile = {}\n", text(&order)));
-    assert_eq!(ask(read).as_ref(), Ok(&plain), "{format}");
-    // A hooks path without a value: in the repository's file the library
-    // finds it when it opens the repository.
-    set("[core]\n\thooksPath\n");
-    ask(Expect::Git("a hooks path git may refuse")).unwrap_err();
-    // Sections this command does not read.
-    set(
-        "[status]\n\tshowUntrackedFiles = no\n[rerere]\n\tenabled = true\n[index]\n\tthreads = garbage\n",
-    );
-    assert_eq!(ask(library).as_ref(), Ok(&plain), "{format}");
-    set("");
-
-    // The same settings in the file of the user, which the library never
-    // opens.
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    assert!(home.join(TEST_HOME).is_file());
-    fs::write(home.join(".gitconfig"), "[log]\n\tshowRoot = false\n").unwrap();
-    let rootless = ask(read).unwrap();
-    assert_eq!(made.told(&rootless)[0], "r:", "{format}");
-    for settings in [
-        "[log]\n\tdate = iso\n",
-        "[format]\n\tpretty = fuller\n",
-        "[grep]\n\tcolumn = true\n",
-        "[diff]\n\trenameLimit = 5\n",
-        "[core]\n\tmaxTreeDepth = 4096\n",
-        "[remote \"x\"]\n\tpromisor = true\n",
-        "[color \"decorate\"]\n\ttag = red\n",
-    ] {
-        fs::write(home.join(".gitconfig"), settings).unwrap();
-        assert_eq!(ask(read).as_ref(), Ok(&plain), "{settings}");
-    }
-    for (settings, key) in [
-        ("[mailmap]\n\tfile\n", "mailmap.file"),
-        ("[mailmap]\n\tblob\n", "mailmap.blob"),
-        ("[core]\n\thooksPath\n", "core.hookspath"),
-    ] {
-        fs::write(home.join(".gitconfig"), settings).unwrap();
-        let refused = ask(read).unwrap_err();
-        assert!(refused.contains(key), "{format}: {refused}");
-    }
-    let twice = "[core]\n\tHOOKSPATH\n\thookspath = hooks\n";
-    fs::write(home.join(".gitconfig"), twice).unwrap();
-    let _ = ask(read);
-    let quiet = "[color]\n\tui = always\n[diff]\n\ttool = x\n[core]\n\thooksPath = hooks\n";
-    fs::write(home.join(".gitconfig"), quiet).unwrap();
-    assert_eq!(ask(library).as_ref(), Ok(&plain), "{format}");
-    fs::remove_file(home.join(".gitconfig")).unwrap();
-}
-
-#[test]
-fn settings_a_history_reads_send_it_to_git_in_sha1() {
-    if alone!() {
-        configured("sha1");
-    }
-}
-
-#[test]
-fn settings_a_history_reads_send_it_to_git_in_sha256() {
-    if alone!() {
-        configured("sha256");
     }
 }
 
@@ -1130,7 +625,7 @@ fn histories_see_what_git_wrote_since() {
         // does not remember it.
         let lost = made.id("joined").to_owned();
         git(&repo, ["gc", "-q", "--prune=now"]);
-        let gone = Expect::Git(MISSING);
+        let gone = Expect::Same;
         history(&repo, gone, &lost, made.id("d1"), POINTERS).unwrap_err();
         assert_eq!(made.pointers("d1", "c1"), ["d0:M a.dvc", "d1:M a.dvc"]);
         // The same commits written again are found again.
@@ -1144,78 +639,11 @@ fn histories_see_what_git_wrote_since() {
         assert_eq!(again.pointers("joined", "c2").len(), 4, "{format}");
         // A setting written since sends the next question to `git`.
         git(&repo, ["config", "log.showRoot", "false"]);
-        let read = Expect::Git(READ_BY_COMMAND);
+        let read = Expect::Own;
         let (tip, base) = (again.id("joined"), again.id("c2"));
         assert_eq!(history(&repo, read, tip, base, POINTERS).unwrap().len(), 4);
         git(&repo, ["config", "--unset", "log.showRoot"]);
         assert_eq!(again.pointers("joined", "c2").len(), 4, "{format}");
-    }
-}
-
-/// The library reads no commit-graph file, so a damaged one cannot change
-/// the history it shows: always what the commits say. `git` follows the
-/// file, and then answers the same, something else, or fails; that
-/// difference is a recorded one, and how often each happens is printed.
-#[test]
-fn a_damaged_commit_graph_file_does_not_reach_a_history() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let repo = lab.copy("graph-history");
-        let pairs = [("merge", "first"), ("merge", "side"), ("third", "side")];
-        // Everything would show a submodule that came, which is `git`'s.
-        let keeps = [TEXTS, POINTERS];
-        let ask = |choice: Choice| {
-            routes(|| {
-                with_backend(choice, || {
-                    let mut found = Vec::new();
-                    for (tip, base) in pairs {
-                        let (tip, base) = (lab.id(tip), lab.id(base));
-                        for keep in keeps {
-                            found.push(repo.history_commits(tip, base, keep).ok());
-                        }
-                    }
-                    found
-                })
-            })
-        };
-        let (stored, _) = ask(Choice::Subprocess);
-        assert!(stored.iter().all(Option::is_some), "{format}");
-        assert!(stored.iter().flatten().any(|groups| !groups.is_empty()));
-        git(&repo, ["commit-graph", "write", "--reachable"]);
-        assert_eq!(ask(Choice::Subprocess).0, stored, "{format}");
-        assert_eq!(ask(Choice::Library).0, stored, "{format}");
-        let file = repo.root.join(".git/objects/info/commit-graph");
-        let whole = fs::read(&file).unwrap();
-        let (mut equal, mut other, mut failed) = (0, 0, 0);
-        for at in (8..whole.len()).step_by(whole.len() / 24) {
-            let mut damaged = whole.clone();
-            damaged[at] ^= 0x55;
-            fs::remove_file(&file).unwrap();
-            fs::write(&file, damaged).unwrap();
-            let (found, taken) = ask(Choice::Library);
-            assert_eq!(found, stored, "{format} byte {at}");
-            assert_eq!(taken.len(), stored.len(), "{format} byte {at}");
-            assert!(
-                taken.iter().all(|(_, route)| *route == Route::Library),
-                "{format} byte {at}: {taken:?}"
-            );
-            for (by_git, stored) in ask(Choice::Subprocess).0.iter().zip(&stored) {
-                match by_git {
-                    Some(_) if by_git == stored => equal += 1,
-                    Some(_) => other += 1,
-                    None => failed += 1,
-                }
-            }
-        }
-        println!(
-            "{format}: with a damaged commit-graph file git shows the history of the commits \
-             {equal} times, another {other} times, and fails {failed} times"
-        );
-        assert!(equal > 0, "{format}");
-        assert!(equal + other + failed >= 24 * stored.len(), "{format}");
     }
 }
 
@@ -1233,9 +661,7 @@ fn threads_read_histories_through_one_handle_while_git_rewrites_the_store() {
         let (first, side, merge) = (lab.id("first"), lab.id("side"), lab.id("merge"));
         let (tree, other) = (lab.id("tree"), lab.id("legacy-tree"));
         let by_git = |tip: &str, base: &str, keep: Changed<'_>| {
-            with_backend(Choice::Subprocess, || {
-                repo.history_commits(tip, base, keep).unwrap()
-            })
+            Oracle(repo).history_commits(tip, base, keep).unwrap()
         };
         let whole = by_git(merge, first, Changed::All);
         let part = by_git(merge, side, TEXTS);
@@ -1275,20 +701,12 @@ fn threads_read_histories_through_one_handle_while_git_rewrites_the_store() {
                                 assert_eq!(found, by_git(&tip, side, TEXTS));
                             }
                         };
-                        let ((), taken) = routes(|| {
-                            with_backend(Choice::Library, || {
-                                let mut call = 0;
-                                while call < 150 || !done.load(Ordering::Relaxed) {
-                                    one(call);
-                                    call += 1;
-                                }
-                            });
-                        });
-                        let library = taken
-                            .iter()
-                            .filter(|(_, route)| *route == Route::Library)
-                            .count();
-                        (library, taken.len())
+                        let mut call = 0;
+                        while call < 150 || !done.load(Ordering::Relaxed) {
+                            one(call);
+                            call += 1;
+                        }
+                        call
                     })
                 })
                 .collect();
@@ -1298,10 +716,9 @@ fn threads_read_histories_through_one_handle_while_git_rewrites_the_store() {
                 .map(|reader| reader.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        println!("{format}: (answered by the library, queries) per thread: {answered:?}");
-        for (library, queries) in answered {
+        println!("{format}: queries per thread: {answered:?}");
+        for queries in answered {
             assert!(queries >= 150, "{format}: {queries}");
-            assert!(library >= 30, "{format}: {library} of {queries}");
         }
     }
 }
@@ -1356,21 +773,15 @@ fn random_history(format: &'static str, index: usize, seed: u64, counts: &Counts
              commits {tip} {base}"
         );
         let (tip, base) = (dag.ids[tip].as_str(), dag.ids[base].as_str());
-        let range = with_backend(Choice::Subprocess, || repo.range(&[tip], &[base]));
+        let range = Oracle(&repo).range(&[tip], &[base]);
         let mut range = range.unwrap_or_else(|error| panic!("{at}: {error}"));
         range.reverse();
         let merge = range.iter().any(is_merge);
         add(&counts.merges, usize::from(merge));
         for keep in [POINTERS, Changed::All] {
-            let (found, taken) = same(&repo, &at, |repo| repo.history_commits(tip, base, keep));
+            let found = same(&repo, &at, |repo| repo.history_commits(tip, base, keep));
             let found = found.unwrap_or_else(|error| panic!("{at}: {error}"));
-            // Only a submodule that moved, came or went sends a generated
-            // history to `git`.
-            let by_library = match taken[..] {
-                [Route::Library] => true,
-                [Route::Subprocess(HIDDEN_SUBMODULE)] => false,
-                _ => panic!("{at}: {taken:?}"),
-            };
+            let by_library = true;
             add(&counts.queries, 1);
             add(&counts.library, usize::from(by_library));
             let shown: Vec<&String> = found.iter().map(|(commit, _)| commit).collect();
