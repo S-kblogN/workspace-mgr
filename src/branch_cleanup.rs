@@ -602,4 +602,224 @@ mod tests {
         let error = local_heads(&repo).unwrap_err().to_string();
         assert!(error.contains("refs/heads/broken"), "{error}");
     }
+
+    /// What the cleanup of merged branches does when the Git remote
+    /// answers with an HTTP `200` without a body, which Git reads as a
+    /// remote without refs. Each test runs in a process of its own, with a
+    /// stand-in for `gh` that knows one merged pull request.
+    #[cfg(all(unix, feature = "test-storage"))]
+    mod empty_answers {
+        use super::*;
+        use crate::git::empty_answer::{Remote, apart};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+
+        const GH: &str = "WORKSPACE_MGR_TEST_GH";
+
+        struct Fixture {
+            _temp: tempfile::TempDir,
+            repo: GitRepo,
+            bare: PathBuf,
+            base: String,
+            merged: String,
+        }
+
+        fn git(directory: &Path, arguments: &[&str]) -> String {
+            process::run("git", arguments.iter().copied(), directory)
+                .unwrap()
+                .stdout
+        }
+
+        /// A checkout on `main` with the branch `merged`, both also on the
+        /// remote, and a pull request that merged `merged` into `main`.
+        /// The stand-in for `gh` is written where this process was told to
+        /// find it.
+        fn fixture() -> Fixture {
+            let temp = tempfile::tempdir().unwrap();
+            let bare = temp.path().join("remote.git");
+            let root = temp.path().join("checkout");
+            fs::create_dir(&root).unwrap();
+            let repo = GitRepo::init_with_ref_files(&root);
+            for (key, value) in [
+                ("user.name", "Cleanup fixture"),
+                ("user.email", "cleanup@example.invalid"),
+                ("commit.gpgsign", "false"),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            git(
+                temp.path(),
+                &["init", "-q", "--bare", bare.to_str().unwrap()],
+            );
+            // The remote's own HEAD names its default branch.
+            git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+            repo.run(["remote", "add", "origin", bare.to_str().unwrap()])
+                .unwrap();
+            repo.run(["commit", "-q", "--allow-empty", "-m", "work"])
+                .unwrap();
+            repo.run(["branch", "merged"]).unwrap();
+            let merged = repo.optional_oid("refs/heads/merged").unwrap().unwrap();
+            repo.run(["commit", "-q", "--allow-empty", "-m", "merge"])
+                .unwrap();
+            let base = repo.optional_oid("HEAD").unwrap().unwrap();
+            repo.run(["push", "-q", "origin", "main", "merged"])
+                .unwrap();
+            let gh = PathBuf::from(std::env::var_os(GH).unwrap());
+            let requests = temp.path().join("pull-requests.json");
+            fs::write(
+                &requests,
+                serde_json::json!([{
+                    "number":1,"state":"MERGED","mergedAt":"2026-07-12T20:00:00Z",
+                    "mergeCommit":{"oid":base},"headRefName":"merged","headRefOid":merged,
+                    "baseRefName":"main","isCrossRepository":false
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(
+                &gh,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = api ]; then echo '{{\"protected\":false}}'; exit 0; fi\ncase \" $* \" in\n*' --head merged '*) cat '{}';;\n*) echo '[]';;\nesac\n",
+                    requests.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            Fixture {
+                _temp: temp,
+                repo,
+                bare,
+                base,
+                merged,
+            }
+        }
+
+        impl Fixture {
+            fn local(&self) -> Option<String> {
+                self.repo.optional_oid("refs/heads/merged").unwrap()
+            }
+
+            fn remote(&self) -> String {
+                git(&self.bare, &["for-each-ref", "--format=%(refname)"])
+            }
+
+            fn cleanup(&self) -> BranchCleanupReport {
+                execute(&self.repo, &Config::default(), &self.base, false)
+            }
+        }
+
+        /// The place of the stand-in for `gh`, which has to be known when
+        /// the process of the test starts.
+        fn tools() -> (tempfile::TempDir, String) {
+            let tools = tempfile::tempdir().unwrap();
+            let gh = tools.path().join("gh").to_str().unwrap().to_owned();
+            (tools, gh)
+        }
+
+        #[test]
+        fn a_remote_answered_by_itself_has_its_merged_branch_cleaned_up() {
+            let (_tools, gh) = tools();
+            if !apart!((GH, gh.as_str())) {
+                return;
+            }
+            let fixture = fixture();
+            let Some(remote) = Remote::serving(&fixture.repo, &fixture.bare, |_| false) else {
+                return;
+            };
+            remote.answer_for(&fixture.repo, "origin");
+            let report = execute(&fixture.repo, &Config::default(), &fixture.base, true);
+            assert_eq!(report.status, "dry_run", "{:?}", report.warnings);
+            assert_eq!(report.planned.len(), 1);
+            assert_eq!(report.planned[0].branch, "merged");
+            assert!(report.planned[0].local && report.planned[0].remote);
+        }
+
+        #[test]
+        fn empty_answers_make_no_cleanup_plan_and_delete_no_branch() {
+            let (_tools, gh) = tools();
+            if !apart!((GH, gh.as_str())) {
+                return;
+            }
+            let fixture = fixture();
+            let Some(empty) = Remote::empty(&fixture.repo) else {
+                return;
+            };
+            empty.answer_for(&fixture.repo, "origin");
+            let report = fixture.cleanup();
+            assert_eq!(report.status, "unavailable");
+            assert_eq!(report.warnings.len(), 1);
+            assert!(
+                report.warnings[0].contains("cannot identify the remote default branch safely"),
+                "{:?}",
+                report.warnings
+            );
+            assert!(report.planned.is_empty() && report.deleted.is_empty());
+            assert!(!report.remote_writes);
+            assert_eq!(fixture.local(), Some(fixture.merged.clone()));
+            assert_eq!(fixture.remote(), "refs/heads/main\nrefs/heads/merged\n");
+            assert!(empty.served() >= 2);
+        }
+
+        /// The listing of the remote's branches (1) is answered empty and
+        /// its default branch (2) by the remote; the listing that confirms
+        /// each branch before it is deleted (3) is answered by the remote
+        /// or, with `confirmation_empty`, empty as well.
+        fn cleanup_with_an_empty_branch_listing(
+            confirmation_empty: bool,
+        ) -> Option<(Fixture, BranchCleanupReport)> {
+            let fixture = fixture();
+            let remote = Remote::serving(&fixture.repo, &fixture.bare, move |listing| {
+                listing == 1 || (confirmation_empty && listing > 2)
+            })?;
+            remote.answer_for(&fixture.repo, "origin");
+            let report = fixture.cleanup();
+            assert_eq!(report.status, "complete", "{:?}", report.warnings);
+            // The branch is planned as one the remote does not have.
+            assert_eq!(report.planned.len(), 1);
+            assert!(report.planned[0].local && !report.planned[0].remote);
+            assert!(!report.remote_writes);
+            assert_eq!(fixture.remote(), "refs/heads/main\nrefs/heads/merged\n");
+            Some((fixture, report))
+        }
+
+        #[test]
+        fn an_empty_branch_listing_alone_deletes_nothing() {
+            let (_tools, gh) = tools();
+            if !apart!((GH, gh.as_str())) {
+                return;
+            }
+            let Some((fixture, report)) = cleanup_with_an_empty_branch_listing(false) else {
+                return;
+            };
+            assert!(report.deleted.is_empty());
+            assert_eq!(report.errors.len(), 1);
+            assert!(
+                report.errors[0]
+                    .error
+                    .contains("branch has new or changed commits during cleanup"),
+                "{}",
+                report.errors[0].error
+            );
+            assert_eq!(fixture.local(), Some(fixture.merged.clone()));
+        }
+
+        // The local branch is at the head of its merged pull request, which
+        // is what permits deleting it; the remote's answers only decide
+        // whether the remote branch is deleted too, and it is not.
+        #[test]
+        fn empty_branch_listings_delete_the_merged_local_branch_and_leave_the_remote_one() {
+            let (_tools, gh) = tools();
+            if !apart!((GH, gh.as_str())) {
+                return;
+            }
+            let Some((fixture, report)) = cleanup_with_an_empty_branch_listing(true) else {
+                return;
+            };
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.deleted.len(), 1);
+            assert!(report.deleted[0].local && !report.deleted[0].remote);
+            assert_eq!(fixture.local(), None);
+        }
+    }
 }

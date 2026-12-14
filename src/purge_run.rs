@@ -1027,4 +1027,35 @@ pub(crate) mod tests {
         assert_eq!(run.base(&repo).unwrap(), later);
         assert_eq!(run.round_trips(), (0, 3));
     }
+
+    // An HTTP `200` without a body, which Git reads as a remote without
+    // refs, is an answer to the run and not a failure: what must refuse is
+    // whoever needs a ref the answer does not hold. The fetch of the shared
+    // branch does fail. The test runs in a process of its own.
+    #[test]
+    fn an_empty_http_answer_is_an_answer_without_refs_and_fails_the_fetch_of_the_shared_branch() {
+        use crate::git::empty_answer::{Remote, apart};
+
+        if !apart!() {
+            return;
+        }
+        let (_temp, repo, _log) = fixture();
+        let run = PurgeRun::new(&repo).unwrap();
+        assert_eq!(run.fresh_refs(&repo).unwrap().len(), 1);
+        let Some(empty) = Remote::empty(&repo) else {
+            return;
+        };
+        empty.answer_for(&repo, "origin");
+        assert_eq!(*run.fresh_refs(&repo).unwrap(), RemoteRefs::new());
+        // Asked once: an answer is not repeated.
+        assert_eq!(run.round_trips(), (2, 0));
+        assert_eq!(PurgeRun::binding_lines(&run.known_refs(&repo).unwrap()), "");
+        let error = run.base(&repo).unwrap_err();
+        assert!(error.is_transient());
+        assert!(
+            error.to_string().contains("couldn't find remote ref"),
+            "{error}"
+        );
+        assert_eq!(run.round_trips(), (2, 1));
+    }
 }

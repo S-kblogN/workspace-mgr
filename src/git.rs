@@ -604,6 +604,121 @@ pub(crate) mod twin {
     }
 }
 
+/// For the tests of the callers of the helpers that read from a remote: a
+/// remote of which every answer, or the answers a test picks, are read by
+/// Git as "this remote has no refs".
+#[cfg(all(test, unix))]
+pub(crate) mod empty_answer {
+    use super::GitRepo;
+    use super::network_faults::{Listener, environment};
+    use super::tests::{UNSET, rerun_apart_with};
+
+    /// Runs the test it is called in once more in a process of its own,
+    /// whose Git finds no proxy, agent, credential helper, prompt or
+    /// configuration of whoever runs the suite, and which has the
+    /// variables of `more` as well; true in that process.
+    pub(crate) fn apart_at(here: &str, more: &[(&str, &str)]) -> bool {
+        let (module, name) = here
+            .strip_suffix("::here")
+            .and_then(|test| test.rsplit_once("::"))
+            .unwrap();
+        let mut variables: Vec<(&str, &str)> = environment(UNSET);
+        variables.extend_from_slice(more);
+        rerun_apart_with(module, name, &[&variables])
+    }
+
+    macro_rules! apart {
+        ($($more:expr),*) => {{
+            fn here() {}
+            $crate::git::empty_answer::apart_at(std::any::type_name_of_val(&here), &[$($more),*])
+        }};
+    }
+    pub(crate) use apart;
+
+    /// An HTTP server on 127.0.0.1 that stands for a remote of the test.
+    /// It lives until the value is dropped.
+    pub(crate) struct Remote {
+        server: Listener,
+        listings: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    /// False when this Git cannot speak HTTP at all, which a test then has
+    /// nothing to say about; on CI that is a failure.
+    fn speaks_http(repo: &GitRepo) -> bool {
+        let programs = repo.run(["--exec-path"]).unwrap().stdout;
+        let helper = std::path::Path::new(programs.trim()).join("git-remote-http");
+        if !helper.exists() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "{helper:?} is missing: the HTTP cases cannot run"
+            );
+            eprintln!("skipped: {helper:?} is missing, so this Git cannot speak HTTP");
+            return false;
+        }
+        // An empty value ends the list of helpers of any other
+        // configuration.
+        repo.run(["config", "credential.helper", ""]).unwrap();
+        true
+    }
+
+    impl Remote {
+        /// Answers every request with `200`, a content type that is not the
+        /// smart one and no body, which Git takes for the listing of a
+        /// remote without refs.
+        pub(crate) fn empty(repo: &GitRepo) -> Option<Self> {
+            speaks_http(repo).then(|| Self {
+                server: Listener::http("200 OK", &[("Content-Type", "text/plain")], b""),
+                listings: None,
+            })
+        }
+
+        /// Serves the bare repository at `bare` as a plain file server
+        /// does, except that the listings of refs for which `empty` says
+        /// true (asked with their number, from 1) are answered like
+        /// [`Self::empty`]: one answer comes from something in between,
+        /// the others from the remote.
+        pub(crate) fn serving(
+            repo: &GitRepo,
+            bare: &std::path::Path,
+            empty: impl Fn(usize) -> bool + Send + 'static,
+        ) -> Option<Self> {
+            speaks_http(repo).then(|| {
+                let (server, listings) = Listener::serving(bare, empty);
+                Self {
+                    server,
+                    listings: Some(listings),
+                }
+            })
+        }
+
+        pub(crate) fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/x.git", self.server.port)
+        }
+
+        /// Makes this server the one fetch and push destination of `remote`
+        /// and says what the destination was.
+        pub(crate) fn answer_for(&self, repo: &GitRepo, remote: &str) -> String {
+            let healthy = repo.run(["remote", "get-url", remote]).unwrap().stdout;
+            repo.run(["remote", "set-url", remote, &self.url()])
+                .unwrap();
+            healthy.trim().to_owned()
+        }
+
+        /// How many requests the server has answered.
+        pub(crate) fn served(&self) -> usize {
+            self.server.served()
+        }
+
+        /// How many listings of refs a [`Self::serving`] server was asked
+        /// for.
+        pub(crate) fn listings(&self) -> usize {
+            self.listings.as_ref().map_or(0, |listings| {
+                listings.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        }
+    }
+}
+
 impl GitRepo {
     /// A handle for the checkout at `root`, which is not inspected.
     pub fn at(root: impl Into<PathBuf>) -> Self {

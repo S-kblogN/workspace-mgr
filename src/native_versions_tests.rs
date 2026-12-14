@@ -1841,6 +1841,9 @@ enum DestinationGuardFault {
     EmptyInventory,
     ChangedRegistry,
     BindingAfterDelete,
+    /// Every request to the Git remote is answered with an empty HTTP 200.
+    #[cfg(unix)]
+    EmptyGitAnswers,
 }
 
 fn generic_destination_guard_fixture(
@@ -1970,10 +1973,24 @@ fn generic_destination_guard_fixture(
             candidates.push(json!({"pointer":"archive/task/a.dvc","object":"archive/task/a","version_id":version}));
         }
     }
+    #[cfg(unix)]
+    let _empty = if matches!(fault, DestinationGuardFault::EmptyGitAnswers) {
+        let Some(empty) = crate::git::empty_answer::Remote::empty(&repo) else {
+            return (Value::Null, Vec::new());
+        };
+        empty.answer_for(&repo, "origin");
+        Some(empty)
+    } else {
+        None
+    };
     let result = purge(&repo, "delete", &json!(candidates));
     let requests = worker.finish_requests();
     match fault {
         DestinationGuardFault::None => (result.unwrap(), requests),
+        // The fixture's provider answers no batch deletion, so only what
+        // was sent to it says what the request did.
+        #[cfg(unix)]
+        DestinationGuardFault::EmptyGitAnswers => (json!({"sent":true}), requests),
         _ => {
             let error = result.unwrap_err().to_string();
             assert!(
@@ -3204,4 +3221,253 @@ fn cleanup_request_probes_no_registry_above_objects_inside_its_prefix_and_rememb
     assert_eq!(probes("other"), 2 + 2 * 2);
     assert_eq!(probes("other/dir"), 2 + 2 * 2);
     assert_eq!(mutations(&requests), 1);
+}
+
+/// What cleanup does when a request to the Git remote is answered with an
+/// HTTP `200` without a body, which Git reads as a remote without refs. Each
+/// test runs in a process of its own.
+#[cfg(unix)]
+mod empty_answers {
+    use super::*;
+    use crate::git::empty_answer::{Remote, apart};
+    use crate::purge_run::RemoteRefs;
+
+    const PROTECTION: &str = "refs/workspace-mgr/archive-destination-protection";
+
+    fn bare(fixture: &CleanupRunFixture) -> std::path::PathBuf {
+        fixture._directory.path().join("remote.git")
+    }
+
+    fn refs(repo: &GitRepo, namespace: &str) -> usize {
+        repo.run(["for-each-ref", namespace])
+            .unwrap()
+            .stdout
+            .lines()
+            .count()
+    }
+
+    #[test]
+    fn an_empty_listing_for_a_run_holds_no_ref_and_is_no_proof_of_a_binding() {
+        if !apart!() {
+            return;
+        }
+        let fixture = cleanup_run_fixture(|_| panic!("the source must not be listed"));
+        let run = PurgeRun::new(&fixture.repo).unwrap();
+        // The shared branch is fetched while the remote still answers.
+        run.base(&fixture.repo).unwrap();
+        let Some(empty) = Remote::empty(&fixture.repo) else {
+            return;
+        };
+        empty.answer_for(&fixture.repo, "origin");
+        assert_eq!(*run.fresh_refs(&fixture.repo).unwrap(), RemoteRefs::new());
+        assert_eq!(*run.known_refs(&fixture.repo).unwrap(), RemoteRefs::new());
+        let refused =
+            "archive registry has no canonical Git coordination binding; cleanup never creates one";
+        let error =
+            crate::archive_registry::coordinate_cleanup(&run, &fixture.repo, &fixture.receipt)
+                .unwrap_err();
+        assert!(!error.is_transient());
+        assert!(error.to_string().contains(refused), "{error}");
+        let error = crate::storage_metadata::version_purge_delete(
+            &run,
+            &fixture.repo,
+            &cleanup_request(&fixture.receipt),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(refused), "{error}");
+        assert!(empty.served() >= 3, "{}", empty.served());
+        assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+    }
+
+    #[test]
+    fn an_empty_answer_to_the_confirmation_before_a_deletion_refuses_it() {
+        if !apart!() {
+            return;
+        }
+        // The proof is built while the remote answers; the confirmation the
+        // deletion waits for is the first request answered empty.
+        let fixture = cleanup_run_fixture(|home| {
+            let url = fs::read_to_string(home.join("empty-url")).unwrap();
+            GitRepo::at(home.join("checkout"))
+                .run(["remote", "set-url", "origin", &url])
+                .unwrap();
+        });
+        let Some(empty) = Remote::empty(&fixture.repo) else {
+            return;
+        };
+        fs::write(fixture._directory.path().join("empty-url"), empty.url()).unwrap();
+        let run = PurgeRun::new(&fixture.repo).unwrap();
+        let error = crate::storage_metadata::version_purge_delete(
+            &run,
+            &fixture.repo,
+            &cleanup_request(&fixture.receipt),
+        )
+        .unwrap_err();
+        assert!(!error.is_transient());
+        assert!(
+            error
+                .to_string()
+                .contains("archive registry Git CAS binding was removed or replaced"),
+            "{error}"
+        );
+        assert!(empty.served() >= 1);
+        assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
+    }
+
+    #[test]
+    fn an_empty_listing_is_no_binding_of_a_retained_destination() {
+        if !apart!() {
+            return;
+        }
+        let fixture = cleanup_run_fixture(|_| {});
+        crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt)
+            .unwrap();
+        let Some(empty) = Remote::empty(&fixture.repo) else {
+            return;
+        };
+        empty.answer_for(&fixture.repo, "origin");
+        let error =
+            crate::s3_purge::verify_retained_destination_binding(&fixture.repo, &fixture.receipt)
+                .unwrap_err();
+        assert!(!error.is_transient());
+        assert!(
+            error.to_string().contains(
+                "retained archive destination has no matching canonical Git coordination binding"
+            ),
+            "{error}"
+        );
+        assert!(empty.served() >= 1);
+    }
+
+    #[test]
+    fn an_empty_listing_after_the_claims_were_read_is_a_change_of_the_claims() {
+        if !apart!() {
+            return;
+        }
+        let fixture = cleanup_run_fixture(|_| {});
+        let run = PurgeRun::new(&fixture.repo).unwrap();
+        let client = run.client(&fixture.repo).unwrap();
+        let catalog = bound_destination_receipts(client, &fixture.repo, None).unwrap();
+        assert_eq!(catalog.receipts, vec![fixture.receipt.clone()]);
+        let reference = crate::archive_registry::binding_ref(&fixture.receipt).unwrap();
+        let healthy = destination_binding_snapshot(&fixture.repo, "origin", None).unwrap();
+        assert!(healthy.ends_with(&format!("\t{reference}\n")), "{healthy}");
+        assert_eq!(catalog.binding_snapshot, Some(("origin".into(), healthy)));
+        verify_destination_catalog(&fixture.repo, None, &catalog).unwrap();
+
+        let Some(empty) = Remote::empty(&fixture.repo) else {
+            return;
+        };
+        empty.answer_for(&fixture.repo, "origin");
+        assert_eq!(
+            destination_binding_snapshot(&fixture.repo, "origin", None).unwrap(),
+            ""
+        );
+        for run in [None, Some(&run)] {
+            let error = verify_destination_catalog(&fixture.repo, run, &catalog)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("archive destination claims changed during retirement"),
+                "{error}"
+            );
+        }
+    }
+
+    /// The claims are read twice from a remote served over HTTP. The first
+    /// reading is answered by the remote: listing 1 is its fetch, listing 2
+    /// the answer the fetched claims are compared with. Of the second
+    /// reading the fetch (3) is answered empty and, with `both`, the
+    /// listing (4) as well. What the second reading gave, and how many
+    /// claims its local mirror holds afterwards.
+    fn second_reading(with_run: bool, both: bool) -> Option<(Result<DestinationCatalog>, usize)> {
+        let fixture = cleanup_run_fixture(|_| {});
+        let remote = Remote::serving(&fixture.repo, &bare(&fixture), move |listing| {
+            listing == 3 || (both && listing > 3)
+        })?;
+        remote.answer_for(&fixture.repo, "origin");
+        let run = PurgeRun::new(&fixture.repo).unwrap();
+        let client = run.client(&fixture.repo).unwrap();
+        let run = with_run.then_some(&run);
+        let first = bound_destination_receipts(client, &fixture.repo, run).unwrap();
+        assert_eq!(first.receipts, vec![fixture.receipt.clone()]);
+        assert_eq!(refs(&fixture.repo, PROTECTION), 1);
+        assert_eq!(remote.listings(), 2);
+        let second = bound_destination_receipts(client, &fixture.repo, run);
+        assert_eq!(remote.listings(), 4);
+        Some((second, refs(&fixture.repo, PROTECTION)))
+    }
+
+    #[test]
+    fn an_empty_claims_fetch_prunes_the_mirror_and_is_refused_while_the_listing_shows_the_claim() {
+        if !apart!() {
+            return;
+        }
+        for with_run in [false, true] {
+            let Some((second, mirrored)) = second_reading(with_run, false) else {
+                return;
+            };
+            let error = second.err().unwrap().to_string();
+            assert!(
+                error.contains("archive destination claims changed during discovery"),
+                "{error}"
+            );
+            // The fetch succeeded and removed the claim from the mirror.
+            assert_eq!(mirrored, 0);
+        }
+    }
+
+    // KNOWN HAZARD, pinned and not fixed here: see "Network operations stay
+    // with git" in docs/architecture.md. When the fetch of the claims and
+    // the listing it is compared with are both answered empty, the two
+    // agree, and the request goes on without any claim.
+    #[test]
+    fn known_hazard_an_empty_claims_fetch_and_an_empty_listing_agree_on_no_claim() {
+        if !apart!() {
+            return;
+        }
+        for with_run in [false, true] {
+            let Some((second, mirrored)) = second_reading(with_run, true) else {
+                return;
+            };
+            let catalog = second.unwrap();
+            assert!(catalog.receipts.is_empty());
+            assert_eq!(
+                catalog.binding_snapshot,
+                Some(("origin".into(), String::new()))
+            );
+            assert_eq!(mirrored, 0);
+        }
+    }
+
+    // KNOWN HAZARD, the consequence of the one above: the copies that only
+    // a registry claim keeps (its receipt is in no live tree) are deleted
+    // for good by a deletion request whose questions to the Git remote are
+    // all answered empty. With the remote answering,
+    // `generic_retirement_preserves_canonical_destination_history_without_a_live_receipt`
+    // shows the same request keeping both.
+    #[test]
+    fn known_hazard_empty_answers_let_a_deletion_request_delete_the_copies_a_claim_keeps() {
+        if !apart!() {
+            return;
+        }
+        let (result, requests) =
+            generic_destination_guard_fixture(DestinationGuardFault::EmptyGitAnswers, true);
+        if result.is_null() {
+            return;
+        }
+        let deletions = requests
+            .iter()
+            .filter(|request| !matches!(request.method.as_str(), "GET" | "HEAD"))
+            .collect::<Vec<_>>();
+        assert_eq!(deletions.len(), 1);
+        assert_eq!(
+            batch_delete_items(deletions[0])
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            ["dst", "dst-marker", "later-edit"]
+                .map(|version| ("root/archive/task/a".to_owned(), version.to_owned()))
+                .into()
+        );
+    }
 }

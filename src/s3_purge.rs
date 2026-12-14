@@ -4360,4 +4360,198 @@ mod tests {
             );
         }
     }
+
+    /// What cleanup does when a request to the Git remote is answered with
+    /// an HTTP `200` without a body, which Git reads as a remote without
+    /// refs. Each test runs in a process of its own.
+    #[cfg(unix)]
+    mod empty_answers {
+        use super::*;
+        use crate::git::empty_answer::{Remote, apart};
+        use crate::native_s3::tests::{Reply, WireRequest, configure_repo, routed_fixture};
+
+        fn protection_refs(repo: &GitRepo) -> String {
+            repo.run(["for-each-ref", "refs/workspace-mgr/s3-protection"])
+                .unwrap()
+                .stdout
+        }
+
+        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
+        // stay with git" in docs/architecture.md. The fetch of the live
+        // branches and tags prunes its mirror on such an answer, and
+        // nothing requires the shared branch, which the run has just
+        // fetched from the same remote, to be among the tips.
+        #[test]
+        fn known_hazard_an_empty_tips_answer_drops_live_branch_protection() {
+            if !apart!() {
+                return;
+            }
+            let (_directory, repo, _reference) = parent_reference_fixture(false);
+            let old = retired_child_version();
+            let candidates = [old.clone()];
+            let base = repo.fetch_branch("origin", "main").unwrap();
+            let published = archive_receipts_at(&repo, &base, &[]).unwrap();
+            // Only the live branch `parent-live` still names the object.
+            assert_eq!(
+                referenced_objects_at(&repo, "origin", &candidates, &published, None).unwrap(),
+                [old]
+            );
+            assert_eq!(protection_refs(&repo).lines().count(), 3);
+
+            let Some(empty) = Remote::empty(&repo) else {
+                return;
+            };
+            empty.answer_for(&repo, "origin");
+            let protected =
+                referenced_objects_at(&repo, "origin", &candidates, &published, None).unwrap();
+            assert!(protected.is_empty(), "{protected:?}");
+            assert_eq!(protection_refs(&repo), "");
+            assert!(empty.served() >= 1);
+            // With every request answered that way the run stops earlier:
+            // the shared branch cannot be fetched.
+            let error = referenced_objects(&repo, &Config::default(), "origin", &candidates)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("couldn't find remote ref"), "{error}");
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Tips {
+            Answered,
+            Empty,
+        }
+
+        /// A whole cleanup run over one retired version that only the live
+        /// branch `parent-live` still names. The remote is served over
+        /// HTTP; with [`Tips::Empty`] its second listing, the one of the
+        /// fetch of the live branches and tags, is answered empty, and
+        /// every other request as the remote answers.
+        /// `None` when this Git cannot speak HTTP.
+        fn cleanup_of_a_version_a_live_branch_names(
+            tips: Tips,
+        ) -> Option<(PurgeReport, Vec<WireRequest>, usize)> {
+            let (directory, repo, _reference) = parent_reference_fixture(false);
+            let old = retired_child_version();
+            let retired = std::sync::atomic::AtomicBool::new(false);
+            let (client, worker) = routed_fixture(move |request| {
+                let url = url::Url::parse(&format!("http://fixture{}", request.target)).unwrap();
+                let query = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+                if request.method == "DELETE" {
+                    retired.store(true, Ordering::SeqCst);
+                    return Reply {
+                        status: 204,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    };
+                }
+                assert_eq!(request.method, "GET");
+                if query.contains_key("versioning") {
+                    return Reply::xml(
+                        "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+                    );
+                }
+                assert!(query.contains_key("versions"), "{}", request.target);
+                let rows = if query["prefix"] == "root/task/data/child/a.bin"
+                    && !retired.load(Ordering::SeqCst)
+                {
+                    "<Version><Key>root/task/data/child/a.bin</Key><VersionId>old-version</VersionId><IsLatest>true</IsLatest><LastModified>2026-10-07T00:00:00Z</LastModified><ETag>&quot;abc&quot;</ETag><Size>3</Size></Version>"
+                } else {
+                    ""
+                };
+                Reply::xml(&format!(
+                    "<ListVersionsResult>{rows}<IsTruncated>false</IsTruncated></ListVersionsResult>"
+                ))
+            });
+            configure_repo(&client, &repo);
+            let endpoint_url = Config::load(&repo).unwrap().s3.unwrap().endpoint_url;
+            let config = Config {
+                s3: Some(crate::config::S3Config {
+                    url: "s3://fixture-bucket/root".to_owned(),
+                    endpoint_url,
+                }),
+                ..Config::default()
+            };
+            fs::write(Config::path(&repo), config.render().unwrap()).unwrap();
+            queue(&repo, std::slice::from_ref(&old)).unwrap();
+            // The fixture's registry tag names a blob that is no receipt,
+            // which would end the deletion request for a reason of its own.
+            repo.run([
+                "push",
+                "-q",
+                "origin",
+                ":refs/tags/workspace-mgr/archive-registry/fixture",
+            ])
+            .unwrap();
+            let bare = directory.path().join("remote.git");
+            let remote = Remote::serving(&repo, &bare, move |listing| {
+                tips == Tips::Empty && listing == 2
+            })?;
+            remote.answer_for(&repo, "origin");
+            let report = purge_run(&repo, &config, "origin").unwrap();
+            Some((report, worker.finish_requests(), remote.listings()))
+        }
+
+        fn mutations(requests: &[WireRequest]) -> usize {
+            requests
+                .iter()
+                .filter(|request| !matches!(request.method.as_str(), "GET" | "HEAD"))
+                .count()
+        }
+
+        #[test]
+        fn a_cleanup_run_over_http_keeps_a_version_a_live_branch_names() {
+            if !apart!() {
+                return;
+            }
+            let old = retired_child_version();
+            let Some((report, requests, listings)) =
+                cleanup_of_a_version_a_live_branch_names(Tips::Answered)
+            else {
+                return;
+            };
+            assert_eq!(report.status, "cleanup_pending");
+            assert_eq!(report.protected.as_slice(), std::slice::from_ref(&old));
+            assert_eq!(report.pending, [old]);
+            assert!(report.deleted.is_empty());
+            assert_eq!(mutations(&requests), 0);
+            // The shared branch and the live branches and tags.
+            assert_eq!(listings, 2);
+        }
+
+        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
+        // stay with git" in docs/architecture.md. One listing answered
+        // empty, the one of the fetch of the live branches and tags, and
+        // every other request answered by the remote: no later check
+        // stops the run, and the version the live branch names is deleted.
+        #[test]
+        fn known_hazard_a_cleanup_run_deletes_a_version_a_live_branch_names_after_one_empty_tips_answer()
+         {
+            if !apart!() {
+                return;
+            }
+            let old = retired_child_version();
+            let Some((report, requests, listings)) =
+                cleanup_of_a_version_a_live_branch_names(Tips::Empty)
+            else {
+                return;
+            };
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert!(report.protected.is_empty());
+            assert_eq!(report.deleted, [old]);
+            assert!(report.pending.is_empty());
+            let deletions = requests
+                .iter()
+                .filter(|request| !matches!(request.method.as_str(), "GET" | "HEAD"))
+                .map(|request| format!("{} {}", request.method, request.target))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                deletions,
+                ["DELETE /fixture-bucket/root/task/data/child/a.bin?versionId=old-version"]
+            );
+            // After the two fetches the deletion request asked the remote
+            // again, for the registry claims and for its refs, and was
+            // answered by the remote each time.
+            assert!(listings > 2, "{listings}");
+        }
+    }
 }

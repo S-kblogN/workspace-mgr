@@ -109,6 +109,75 @@ impl Listener {
         })
     }
 
+    /// Serves the bare repository at `root` as `/x.git` the way a plain
+    /// file server does (Git's dumb protocol), so that fetches and listings
+    /// work. `empty` is asked with the number, from 1, of each request for
+    /// the listing of refs: where it says true the answer is `200` with no
+    /// body, as from something in between that answers for the server.
+    /// The second value counts the listings asked for.
+    pub fn serving(
+        root: &Path,
+        empty: impl Fn(usize) -> bool + Send + 'static,
+    ) -> (Self, Arc<AtomicUsize>) {
+        let root = root.to_path_buf();
+        let listings = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::clone(&listings);
+        let answer = |status: &str, body: &[u8]| {
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            response
+        };
+        let listener = Self::start(move |mut stream| {
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&chunk[..read]),
+                    _ => return false,
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            let target = request.split(' ').nth(1).unwrap_or_default();
+            let path = target.split('?').next().unwrap_or_default();
+            let file = path.strip_prefix("/x.git/").filter(|file| {
+                !file
+                    .split('/')
+                    .any(|part| part.is_empty() || part.starts_with('.'))
+            });
+            let response = match file {
+                Some("info/refs") => {
+                    let number = asked.fetch_add(1, Ordering::SeqCst) + 1;
+                    if empty(number) {
+                        answer("200 OK", b"")
+                    } else {
+                        // The listing a file server would hold, as of now.
+                        let _ = std::process::Command::new("git")
+                            .arg("--git-dir")
+                            .arg(&root)
+                            .arg("update-server-info")
+                            .output();
+                        match fs::read(root.join("info/refs")) {
+                            Ok(body) => answer("200 OK", &body),
+                            Err(_) => answer("404 Not Found", b""),
+                        }
+                    }
+                }
+                Some(file) => match fs::read(root.join(file)) {
+                    Ok(body) => answer("200 OK", &body),
+                    Err(_) => answer("404 Not Found", b""),
+                },
+                None => answer("404 Not Found", b""),
+            };
+            let _ = stream.write_all(&response);
+            true
+        });
+        (listener, listings)
+    }
+
     /// How many clients were served: connections for the plain listeners,
     /// requests for [`Self::http`].
     pub fn served(&self) -> usize {

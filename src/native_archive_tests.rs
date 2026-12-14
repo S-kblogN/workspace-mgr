@@ -4182,3 +4182,124 @@ fn a_renamed_task_confirmation_allows_later_versions_but_no_lost_copy() {
         .retain(|row| row.value["VersionId"] != copied);
     assert!(confirm_history_with(&fixture.store, &context, &receipt, &verified).is_err());
 }
+
+/// What a copy and a registry write do when the Git remote answers with an
+/// HTTP `200` without a body, which Git reads as a remote without refs.
+/// Each test runs in a process of its own.
+#[cfg(unix)]
+mod empty_answers {
+    use super::*;
+    use crate::git::empty_answer::{Remote, apart};
+
+    #[test]
+    fn an_empty_listing_is_a_lost_reservation_and_nothing_is_copied() {
+        if !apart!() {
+            return;
+        }
+        let mut fixture = Fixture::new();
+        fixture.store.source("data", "source", b"payload", false);
+        fixture.reserve();
+        let Some(empty) = Remote::empty(&fixture.repo) else {
+            return;
+        };
+        empty.answer_for(&fixture.repo, "origin");
+        let error = fixture.run("copy").unwrap_err().to_string();
+        assert!(
+            error.contains("archive copy reservation Git claim was removed or replaced"),
+            "{error}"
+        );
+        assert!(empty.served() >= 1);
+        for operation in ["copy_object", "put_object", "delete_object"] {
+            assert_eq!(fixture.store.count(operation), 0, "{operation}");
+        }
+    }
+
+    #[test]
+    fn an_empty_listing_is_a_lost_binding_and_the_registry_is_not_written() {
+        if !apart!() {
+            return;
+        }
+        let mut fixture = Fixture::new();
+        fixture.store.source("data", "source", b"payload", false);
+        fixture.reserve();
+        let receipt = fixture.run("copy").unwrap();
+        let proof = fixture.claim_registry(&receipt);
+        let copies = fixture.store.count("copy_object");
+        let Some(empty) = Remote::empty(&fixture.repo) else {
+            return;
+        };
+        empty.answer_for(&fixture.repo, "origin");
+        for operation in ["publish", "cancel"] {
+            let error = fixture
+                .registry(operation, &receipt, &proof)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("archive registry Git CAS binding was removed or replaced"),
+                "{operation}: {error}"
+            );
+        }
+        assert!(empty.served() >= 2);
+        assert_eq!(fixture.store.count("copy_object"), copies);
+        assert_eq!(fixture.store.count("put_object"), 0);
+        assert_eq!(fixture.store.count("delete_object"), 0);
+    }
+
+    #[test]
+    fn an_empty_listing_of_the_shared_branch_is_a_stale_publication_proof() {
+        if !apart!() {
+            return;
+        }
+        let mut fixture = Fixture::new();
+        fixture.store.source("data", "source", b"payload", false);
+        fixture.reserve();
+        let receipt = fixture.run("copy").unwrap();
+        let mut proof = fixture.claim_registry(&receipt);
+        let repo = &fixture.repo;
+        repo.run(["config", "user.name", "Native archive fixture"])
+            .unwrap();
+        repo.run(["config", "user.email", "fixture@example.invalid"])
+            .unwrap();
+        let path = "2026/07/task/.workspace-mgr-archive.json";
+        fs::create_dir_all(repo.root.join(path).parent().unwrap()).unwrap();
+        fs::write(repo.root.join(path), canonical(&receipt).unwrap()).unwrap();
+        repo.run(["add", path]).unwrap();
+        repo.run(["commit", "-q", "-m", "Record exact published receipt"])
+            .unwrap();
+        repo.run(["push", "-q", "origin", "main"]).unwrap();
+        object_mut(&mut proof).unwrap().remove("state_path");
+        proof["publication_oid"] = repo
+            .run(["rev-parse", "HEAD"])
+            .unwrap()
+            .stdout
+            .trim()
+            .into();
+        proof["receipt_path"] = path.into();
+        // The binding is listed by the remote (1), the shared branch is
+        // answered empty (2).
+        let Some(remote) =
+            Remote::serving(repo, Path::new(&fixture.remote), |listing| listing == 2)
+        else {
+            return;
+        };
+        remote.answer_for(repo, "origin");
+        let error = fixture
+            .registry("publish", &receipt, &proof)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "archive registry publication proof is not the current configured shared branch"
+            ),
+            "{error}"
+        );
+        assert_eq!(remote.listings(), 2);
+        assert_eq!(fixture.store.count("put_object"), 0);
+        assert_eq!(fixture.store.count("delete_object"), 0);
+        // With both answered by the remote the same proof publishes.
+        assert_eq!(
+            fixture.registry("publish", &receipt, &proof).unwrap()["status"],
+            "published"
+        );
+    }
+}
