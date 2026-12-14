@@ -1,5 +1,5 @@
 //! Writes compared: the same write is made by `git` in one repository and
-//! by the library in a copy of it, and then the two have to hold the same
+//! by the program in a copy of it, and then the two have to hold the same
 //! refs, reflogs and objects, and no lock or temporary file.
 
 use std::time::SystemTime;
@@ -25,7 +25,7 @@ pub(super) enum Form {
     Alternates,
 }
 
-/// Two repositories of the same bytes: `git` writes into one, the library
+/// Two repositories of the same bytes: `git` writes into one, the program
 /// into the other.
 pub(super) struct Twin {
     pub(super) git: GitRepo,
@@ -288,7 +288,15 @@ impl Snapshot {
 /// Fails with the entries in which the two differ.
 #[track_caller]
 pub(super) fn assert_same(here: &Snapshot, there: &Snapshot, what: &str) {
-    assert!(here == there, "{what}:{}", here.differences(there));
+    // `git` leaves the directories it made for a lock it gave up, and the
+    // library removes its own: an empty directory tells nothing.
+    let files = |snapshot: &Snapshot| {
+        let mut files = snapshot.clone();
+        files.state.retain(|name, _| !name.ends_with('/'));
+        files
+    };
+    let (here, there) = (files(here), files(there));
+    assert!(here == there, "{what}:{}", here.differences(&there));
 }
 
 pub(super) fn snapshot(repo: &GitRepo) -> Snapshot {
@@ -305,12 +313,16 @@ pub(super) fn rootless(text: &str, repo: &GitRepo) -> String {
     text
 }
 
-/// What one write gave in both twins, once the repositories were found
-/// equal before it and after it.
+/// What one write gave in both twins, which were found equal before it.
 pub(super) struct Written<T> {
+    /// What the program gave.
     pub(super) result: std::result::Result<T, String>,
-    /// Who answered in the twin where the library is asked first.
-    pub(super) routes: Vec<Route>,
+    /// What `git` gave in its twin.
+    by_git: std::result::Result<T, String>,
+    /// The two twins after the write.
+    after: (Snapshot, Snapshot),
+    /// Whether the write left the twin of the program as it was.
+    untouched: bool,
     /// The seconds of each reflog line that appeared, with its file.
     stamps: Vec<(String, u64)>,
     /// The seconds at which the write began and ended.
@@ -318,21 +330,45 @@ pub(super) struct Written<T> {
     at: String,
 }
 
-impl<T> Written<T> {
-    /// The route is judged as in [`agree`].
+impl<T: PartialEq + Debug> Written<T> {
+    /// Judges the write as [`agree`] judges a query: with the same result
+    /// the two repositories have to be equal afterwards, but for the
+    /// seconds in their reflogs.
+    #[track_caller]
     pub(super) fn routed(self, expect: Expect) -> Self {
-        let (at, taken) = (&self.at, &self.routes);
-        let expected = match expect {
-            Expect::Library => Some(Route::Library),
-            Expect::Git(doubt) => Some(Route::Subprocess(doubt)),
-            Expect::Unrouted => None,
+        let at = &self.at;
+        let (library, git) = &self.after;
+        let same = match (&self.result, &self.by_git) {
+            (Err(_), Err(_)) => true,
+            (found, git) => found == git,
         };
-        match expected {
-            Some(route) => assert!(
-                !taken.is_empty() && taken.iter().all(|taken| *taken == route),
-                "expected {route:?} at {at}, took {taken:?}"
-            ),
-            None => assert!(taken.is_empty(), "expected no query at {at}: {taken:?}"),
+        match expect {
+            Expect::Own => {}
+            Expect::Unsupported => {
+                let refusal = self.result.as_ref().err().map(String::as_str);
+                assert!(
+                    refusal.is_some_and(|refusal| refusal.contains(UNSUPPORTED)),
+                    "at {at}: {:?}",
+                    self.result
+                );
+                assert!(self.untouched, "a refused write changed {at}");
+            }
+            Expect::Same => {
+                assert!(
+                    same,
+                    "the program and git disagree at {at}: {:?} and {:?}",
+                    self.result, self.by_git
+                );
+                assert_same(
+                    library,
+                    git,
+                    &format!("after the write the program's twin differs from git's at {at}"),
+                );
+            }
+            Expect::Refused => {
+                assert!(self.result.is_err(), "at {at}: {:?}", self.result);
+                assert!(self.untouched, "a refused write changed {at}");
+            }
         }
         self
     }
@@ -352,12 +388,10 @@ impl<T> Written<T> {
     }
 }
 
-/// Runs `write` with `git` on one twin and with the library asked first on
-/// the other. The results have to be equal, and so the repositories
-/// afterwards, but for the seconds in their reflogs.
+/// Runs `write` with `git` on one twin and in the program on the other.
 pub(super) fn compare_written<T: PartialEq + Debug>(
     twin: &Twin,
-    write: impl Fn(&GitRepo) -> Result<T>,
+    write: impl Fn(&dyn Queries) -> Result<T>,
 ) -> Written<T> {
     let at = twin.library.root.display().to_string();
     let seconds = |moment: SystemTime| {
@@ -369,22 +403,15 @@ pub(super) fn compare_written<T: PartialEq + Debug>(
     assert_same(
         &library_before,
         &git_before,
-        &format!("the library's twin differs from git's at {at}"),
+        &format!("the program's twin differs from git's at {at}"),
     );
     let started = seconds(SystemTime::now());
-    let by_git = with_backend(Choice::Subprocess, || write(&twin.git))
-        .map_err(|error| rootless(&error.to_string(), &twin.git));
-    let (by_library, taken) = routes(|| with_backend(Choice::Library, || write(&twin.library)));
-    let by_library = by_library.map_err(|error| rootless(&error.to_string(), &twin.library));
+    let by_git = write(&Oracle(&twin.git)).map_err(|error| rootless(&error.to_string(), &twin.git));
+    let result = write(&twin.library).map_err(|error| rootless(&error.to_string(), &twin.library));
     let ended = seconds(SystemTime::now());
-    assert_eq!(by_library, by_git, "the backends disagree at {at}");
     let (git_after, git_now) = observe(&twin.git);
     let (library_after, library_now) = observe(&twin.library);
-    assert_same(
-        &library_after,
-        &git_after,
-        &format!("after the write the library's twin differs from git's at {at}"),
-    );
+    let untouched = library_after == library_before;
     let mut stamps = Vec::new();
     for (before, now) in [(git_stamps, git_now), (library_stamps, library_now)] {
         for (log, found) in now {
@@ -393,19 +420,22 @@ pub(super) fn compare_written<T: PartialEq + Debug>(
         }
     }
     Written {
-        result: by_library,
-        routes: taken.into_iter().map(|(_, route)| route).collect(),
+        result,
+        by_git,
+        after: (library_after, git_after),
+        untouched,
         stamps,
         ran: (started, ended),
         at,
     }
 }
 
-/// [`compare_written`] with the route judged and the reflog times checked.
+/// [`compare_written`], judged, with the reflog times checked.
+#[track_caller]
 pub(super) fn agree_written<T: PartialEq + Debug>(
     twin: &Twin,
     expect: Expect,
-    write: impl Fn(&GitRepo) -> Result<T>,
+    write: impl Fn(&dyn Queries) -> Result<T>,
 ) -> std::result::Result<T, String> {
     compare_written(twin, write).routed(expect).timed().result
 }

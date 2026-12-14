@@ -42,6 +42,7 @@ where
     run_with(program, args, cwd, &BTreeMap::new(), None, true)
 }
 
+#[cfg(test)]
 pub fn run_unchecked<I, S>(program: &str, args: I, cwd: &Path) -> Result<CommandOutput>
 where
     I: IntoIterator<Item = S>,
@@ -194,6 +195,20 @@ fn pin_git_locale(command: &mut Command, lc_all: Option<OsString>) {
         .env_remove("LC_ALL")
         .env_remove("LANGUAGE")
         .env("LC_MESSAGES", "C");
+}
+
+/// The locale a `git` started by this program reads its character type
+/// from, as [`pin_git_locale`] leaves it: `LC_ALL`, else `LC_CTYPE`, else
+/// `LANG`, the first that is set to something. `None` is the C locale. The
+/// ignore rules read in the process depend on it where case is folded.
+pub fn git_character_type() -> Option<OsString> {
+    character_type(|name| std::env::var_os(name))
+}
+
+fn character_type(variable: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|name| variable(name).filter(|value| !value.is_empty()))
 }
 
 /// Runs a command and returns its standard output without text decoding.
@@ -644,6 +659,35 @@ mod tests {
                 ])
             );
         }
+    }
+
+    #[test]
+    fn the_character_type_of_git_is_the_first_locale_variable_that_is_set() {
+        let among = |set: &[(&str, &str)]| {
+            character_type(|name| {
+                let found = set.iter().find(|(known, _)| *known == name);
+                found.map(|(_, value)| OsString::from(value))
+            })
+        };
+        assert_eq!(among(&[]), None);
+        assert_eq!(among(&[("LANG", "")]), None);
+        assert_eq!(among(&[("LANG", "a")]), Some("a".into()));
+        assert_eq!(among(&[("LANG", "a"), ("LC_CTYPE", "b")]), Some("b".into()));
+        assert_eq!(
+            among(&[("LANG", "a"), ("LC_CTYPE", "b"), ("LC_ALL", "c")]),
+            Some("c".into())
+        );
+        assert_eq!(
+            among(&[("LANG", "a"), ("LC_CTYPE", ""), ("LC_ALL", "")]),
+            Some("a".into())
+        );
+        // What the child is given names the same locale.
+        let mut pinned = Command::new("git");
+        pin_git_locale(&mut pinned, Some("c".into()));
+        assert_eq!(
+            environment(&pinned).get("LC_CTYPE"),
+            Some(&Some("c".to_owned()))
+        );
     }
 
     #[test]

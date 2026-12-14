@@ -34,26 +34,7 @@ pub fn directory_unmigrated(repo: &GitRepo) -> Result<PathBuf> {
     if root.canonicalize().ok().as_ref() == Some(&common) {
         // With --separate-git-dir, Git lists the metadata directory as its
         // primary worktree and records no reverse pointer unless configured.
-        let configured = repo.run_unchecked([
-            "--git-dir",
-            &common.to_string_lossy(),
-            "config",
-            "--local",
-            "--path",
-            "--get",
-            "core.worktree",
-        ])?;
-        if !configured.success() || configured.stdout.trim().is_empty() {
-            return Err(Error::message(
-                "workspace-mgr cannot locate the primary checkout of a separate Git directory; configure Git core.worktree with the absolute primary checkout path",
-            ));
-        }
-        let configured = PathBuf::from(configured.stdout.trim());
-        root = if configured.is_absolute() {
-            configured
-        } else {
-            common.join(configured)
-        };
+        root = GitRepo::configured_work_tree(&common)?;
     }
     let primary = GitRepo::discover(&root).map_err(|error| {
         Error::message(format!(

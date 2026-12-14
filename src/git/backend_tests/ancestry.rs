@@ -10,20 +10,17 @@ const OTHER_FORMAT: &str = "object id of the other format";
 const NOT_A_REVISION: &str = "not a full object id or ref name";
 const NOT_A_COMMIT: &str = "the revision does not name a commit";
 const SHALLOW: &str = "a shallow repository";
-const SEVERAL_BASES: &str = "more than one best common ancestor";
-const ODD_OBJECT: &str = "a commit or tag the library does not vouch for";
-const LONG_HISTORY: &str = "the history is long";
 
 type Ancestry = (
     std::result::Result<bool, String>,
-    std::result::Result<Option<String>, String>,
+    std::result::Result<Vec<String>, String>,
 );
 
-/// Both questions about a pair, each through both backends.
+/// Both questions about a pair, each through the program and `git`.
 fn ask(repo: &GitRepo, expect: Expect, one: &str, two: &str) -> Ancestry {
     (
         agree(repo, expect, |repo| repo.is_ancestor(one, two)),
-        agree(repo, expect, |repo| repo.merge_base(one, two)),
+        agree(repo, expect, |repo| repo.merge_bases(one, two)),
     )
 }
 
@@ -91,7 +88,8 @@ fn ancestry_agrees_in_every_shape() {
             for (one, two, ancestor, base) in PAIRS {
                 let found = ask(&shape.repo, expect, lab.id(one), lab.id(two));
                 if stored || matches!(shape.name, "loose-over-packed" | "subdirectory") {
-                    let base = base.map(|base| lab.id(base).to_owned());
+                    let base: Vec<String> =
+                        base.iter().map(|base| lab.id(base).to_owned()).collect();
                     assert_eq!(found, (Ok(ancestor), Ok(base)), "{}", at(one, two));
                 }
             }
@@ -100,7 +98,8 @@ fn ancestry_agrees_in_every_shape() {
                 // The linked checkout has a `HEAD` of its own, detached at
                 // the same commit.
                 if stored {
-                    let base = base.map(|base| lab.id(base).to_owned());
+                    let base: Vec<String> =
+                        base.iter().map(|base| lab.id(base).to_owned()).collect();
                     assert_eq!(found, (Ok(ancestor), Ok(base)), "{}", at(one, two));
                 }
             }
@@ -111,7 +110,7 @@ fn ancestry_agrees_in_every_shape() {
 /// Revisions the library does not read, and objects that are no commits:
 /// the answer and every error text are those of `git`.
 #[test]
-fn revisions_the_library_does_not_resolve_are_left_to_git() {
+fn revisions_the_library_does_not_resolve_are_read_in_process() {
     if !alone!() {
         return;
     }
@@ -138,8 +137,8 @@ fn revisions_the_library_does_not_resolve_are_left_to_git() {
                 false,
             ),
         ];
-        for (revision, doubt, works) in cases {
-            let expect = Expect::Git(doubt);
+        for (revision, _, works) in cases {
+            let expect = Expect::Own;
             for (one, two) in [(revision, merge), (merge, revision)] {
                 let (ancestor, base) = ask(&lab.repo, expect, one, two);
                 let at = format!("{format} {one} {two}");
@@ -150,16 +149,16 @@ fn revisions_the_library_does_not_resolve_are_left_to_git() {
         // An unborn `HEAD` names nothing.
         let unborn = lab.copy("unborn");
         git(&unborn, ["symbolic-ref", "HEAD", "refs/heads/unborn"]);
-        let expect = Expect::Git("the library does not find the ref");
+        let expect = Expect::Own;
         let (ancestor, base) = ask(&unborn, expect, "HEAD", merge);
         assert!(ancestor.is_err() && base.is_err());
     }
 }
 
-/// With two best common ancestors `git` prints the one its walk meets
-/// first; the library names one only when there is no other.
+/// With two best common ancestors both are given, as
+/// `git merge-base --all` gives them, whatever the state of the store.
 #[test]
-fn a_criss_cross_history_is_left_to_git_for_its_base() {
+fn a_criss_cross_history_has_both_of_its_bases() {
     if !alone!() {
         return;
     }
@@ -184,20 +183,18 @@ fn a_criss_cross_history_is_left_to_git_for_its_base() {
             if !state.is_empty() {
                 repo.run(state.iter().copied()).unwrap();
             }
-            let several = Expect::Git(SEVERAL_BASES);
+            let mut both = [left.clone(), right.clone()];
+            both.sort();
             for (first, second) in [(&one, &two), (&two, &one), (&above, &two)] {
-                let base = agree(&repo, several, |repo| repo.merge_base(first, second));
-                let base = base.unwrap().unwrap();
-                assert!(base == left || base == right, "{format} {state:?}");
-                let ancestor = agree(&repo, Expect::Library, |repo| {
-                    repo.is_ancestor(first, second)
-                });
+                let bases = agree(&repo, Expect::Same, |repo| repo.merge_bases(first, second));
+                assert_eq!(bases.unwrap(), both, "{format} {state:?}");
+                let ancestor = agree(&repo, Expect::Same, |repo| repo.is_ancestor(first, second));
                 assert_eq!(ancestor, Ok(false), "{format} {state:?}");
             }
             for (first, second, base) in [(&one, &left, &left), (&right, &two, &right)] {
-                let found = ask(&repo, Expect::Library, first, second);
+                let found = ask(&repo, Expect::Same, first, second);
                 let ancestor = first == base;
-                assert_eq!(found, (Ok(ancestor), Ok(Some(base.clone()))), "{format}");
+                assert_eq!(found, (Ok(ancestor), Ok(vec![base.clone()])), "{format}");
             }
         }
     }
@@ -207,7 +204,7 @@ fn a_criss_cross_history_is_left_to_git_for_its_base() {
 /// fails, so a commit that is not stored must end in a doubt wherever it
 /// is met.
 #[test]
-fn a_history_with_a_commit_that_is_not_stored_is_left_to_git() {
+fn a_history_with_a_commit_that_is_not_stored_is_read_in_process() {
     if !alone!() {
         return;
     }
@@ -217,7 +214,15 @@ fn a_history_with_a_commit_that_is_not_stored_is_left_to_git() {
         let first = lab.id("first");
         let path = repo.root.join(".git/objects").join(&first[..2]);
         fs::remove_file(path.join(&first[2..])).unwrap();
-        let doubt = Expect::Git(MISSING);
+        // `git` 2.54 fails where the walk needs the commit, as the program
+        // does. Older releases (2.39 among them) read the missing commit as
+        // "not an ancestor"; the program refuses there all the same, since
+        // a missing object is never read as an answer.
+        let doubt = if git_at_least(2, 54) {
+            Expect::Same
+        } else {
+            Expect::Refused
+        };
         for (one, two) in [
             ("unrelated", "merge"),
             ("merge", "unrelated"),
@@ -228,17 +233,18 @@ fn a_history_with_a_commit_that_is_not_stored_is_left_to_git() {
         ] {
             let (ancestor, base) = ask(&repo, doubt, lab.id(one), lab.id(two));
             assert_eq!(ancestor.is_ok(), base.is_ok(), "{format} {one} {two}");
+            assert!(ancestor.is_err(), "{format} {one} {two}: {ancestor:?}");
         }
         // Nothing below the commit asked about is needed here.
-        let found = ask(&repo, Expect::Library, lab.id("merge"), lab.id("merge"));
-        assert_eq!(found, (Ok(true), Ok(Some(lab.id("merge").to_owned()))));
+        let found = ask(&repo, Expect::Same, lab.id("merge"), lab.id("merge"));
+        assert_eq!(found, (Ok(true), Ok(vec![lab.id("merge").to_owned()])));
     }
 }
 
 /// Commits `git` would not write. It reads their parents and their time
 /// by rules of its own, and the time orders its walk.
 #[test]
-fn a_commit_git_would_not_write_is_left_to_git() {
+fn a_commit_git_would_not_write_is_read_in_process() {
     if !alone!() {
         return;
     }
@@ -290,13 +296,7 @@ fn a_commit_git_would_not_write_is_left_to_git() {
             let odd = literal(&repo, "commit", head.as_bytes());
             let above = commit(&repo, tree, "above", &[&odd]);
             let at = format!("{format} {index}");
-            // The last one is found out when its parent, a blob, is read.
-            let doubt = if index == heads.len() - 1 {
-                NOT_A_COMMIT
-            } else {
-                ODD_OBJECT
-            };
-            let doubt = Expect::Git(doubt);
+            let doubt = Expect::Own;
             for (one, two) in [
                 (first, above.as_str()),
                 (above.as_str(), lab.id("side")),
@@ -312,48 +312,15 @@ fn a_commit_git_would_not_write_is_left_to_git() {
              committer {who} 7 +0000\n\ntwice\n"
         );
         let twice = literal(&repo, "commit", twice.as_bytes());
-        let found = ask(&repo, Expect::Library, first, &twice);
-        assert_eq!(found, (Ok(true), Ok(Some(first.to_owned()))), "{format}");
-    }
-}
-
-/// The library reads no commit-graph file, so a damaged one cannot change
-/// what it answers.
-#[test]
-fn a_damaged_commit_graph_file_does_not_reach_the_library() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let repo = lab.copy("graph");
-        git(&repo, ["commit-graph", "write", "--reachable"]);
-        let file = repo.root.join(".git/objects/info/commit-graph");
-        let whole = fs::read(&file).unwrap();
-        for at in (8..whole.len()).step_by(whole.len() / 24) {
-            let mut damaged = whole.clone();
-            damaged[at] ^= 0x55;
-            fs::remove_file(&file).unwrap();
-            fs::write(&file, damaged).unwrap();
-            for (one, two, ancestor, base) in PAIRS {
-                let (found, taken) = routes(|| {
-                    with_backend(Choice::Library, || {
-                        let ancestor = repo.is_ancestor(lab.id(one), lab.id(two)).unwrap();
-                        (ancestor, repo.merge_base(lab.id(one), lab.id(two)).unwrap())
-                    })
-                });
-                let base = base.map(|base| lab.id(base).to_owned());
-                assert_eq!(found, (ancestor, base), "{format} byte {at} {one} {two}");
-                assert!(taken.iter().all(|(_, route)| *route == Route::Library));
-            }
-        }
+        let found = ask(&repo, Expect::Same, first, &twice);
+        assert_eq!(found, (Ok(true), Ok(vec![first.to_owned()])), "{format}");
     }
 }
 
 /// A history longer than the library reads goes to `git`; one just short
 /// of that is the library's.
 #[test]
-fn a_long_history_is_left_to_git() {
+fn a_long_history_is_read_in_process() {
     if !alone!() {
         return;
     }
@@ -379,58 +346,20 @@ fn a_long_history_is_left_to_git() {
     let root = git(&repo, ["rev-list", "--max-parents=0", "refs/heads/long"]);
     let near = git(&repo, ["rev-parse", "refs/heads/long~500"]);
     let other = commit(&repo, &tree, "other", &[]);
-    let long = Expect::Git(LONG_HISTORY);
+    let long = Expect::Same;
     assert_eq!(
         ask(&repo, long, &root, &tip),
-        (Ok(true), Ok(Some(root.clone())))
+        (Ok(true), Ok(vec![root.clone()]))
     );
-    assert_eq!(ask(&repo, long, &other, &tip), (Ok(false), Ok(None)));
+    assert_eq!(ask(&repo, long, &other, &tip), (Ok(false), Ok(Vec::new())));
     assert_eq!(
-        ask(&repo, Expect::Library, &near, &tip),
-        (Ok(true), Ok(Some(near.clone())))
+        ask(&repo, Expect::Same, &near, &tip),
+        (Ok(true), Ok(vec![near.clone()]))
     );
     assert_eq!(
-        ask(&repo, Expect::Library, &tip, &near),
-        (Ok(false), Ok(Some(near)))
+        ask(&repo, Expect::Same, &tip, &near),
+        (Ok(false), Ok(vec![near]))
     );
-}
-
-/// A replace ref that gives a commit other parents changes the history
-/// `git` walks, as do a grafts file and a `shallow` file.
-#[test]
-fn a_grafted_history_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let (first, side, merge) = (lab.id("first"), lab.id("side"), lab.id("merge"));
-        let stored = (Ok(true), Ok(Some(side.to_owned())));
-        assert_eq!(ask(&lab.repo, Expect::Library, side, merge), stored);
-
-        let replaced = lab.copy("replace-graft");
-        git(&replaced, ["replace", "--graft", merge, first]);
-        let doubt = Expect::Git("replace refs");
-        let grafted = (Ok(false), Ok(Some(first.to_owned())));
-        assert_eq!(ask(&replaced, doubt, side, merge), grafted, "{format}");
-
-        let grafts = lab.copy("grafts-file");
-        fs::create_dir_all(grafts.root.join(".git/info")).unwrap();
-        let graft = format!("{merge} {first}\n");
-        fs::write(grafts.root.join(".git/info/grafts"), graft).unwrap();
-        let doubt = Expect::Git("grafts file");
-        assert_eq!(ask(&grafts, doubt, side, merge), grafted, "{format}");
-
-        // A history cut at a commit whose parents are all stored.
-        let cut = lab.copy("shallow-file");
-        fs::write(cut.root.join(".git/shallow"), format!("{merge}\n")).unwrap();
-        let doubt = Expect::Git(SHALLOW);
-        assert_eq!(
-            ask(&cut, doubt, side, merge),
-            (Ok(false), Ok(None)),
-            "{format}"
-        );
-    }
 }
 
 /// One `GitRepo` across what `git` processes write: a commit made after a
@@ -447,38 +376,38 @@ fn ancestry_follows_what_git_writes_in_between() {
         let tree = lab.id("empty-tree");
         let main = "refs/heads/main";
         let side = "refs/heads/side";
-        let route = Expect::Library;
+        let route = Expect::Same;
         let merge = lab.id("merge").to_owned();
         assert_eq!(
             ask(&repo, route, main, side),
-            (Ok(false), Ok(Some(lab.id("side").to_owned())))
+            (Ok(false), Ok(vec![lab.id("side").to_owned()]))
         );
         let next = commit(&repo, tree, "next", &[&merge]);
         git(&repo, ["update-ref", side, &next]);
         assert_eq!(
             ask(&repo, route, main, side),
-            (Ok(true), Ok(Some(merge.clone())))
+            (Ok(true), Ok(vec![merge.clone()]))
         );
         git(&repo, ["pack-refs", "--all", "--prune"]);
         git(&repo, ["repack", "-q", "-a", "-d"]);
         assert_eq!(
             ask(&repo, route, main, side),
-            (Ok(true), Ok(Some(merge.clone())))
+            (Ok(true), Ok(vec![merge.clone()]))
         );
         let apart = commit(&repo, tree, "apart", &[]);
         git(&repo, ["update-ref", main, &apart]);
-        assert_eq!(ask(&repo, route, main, side), (Ok(false), Ok(None)));
+        assert_eq!(ask(&repo, route, main, side), (Ok(false), Ok(Vec::new())));
         git(&repo, ["gc", "-q", "--prune=now"]);
-        assert_eq!(ask(&repo, route, main, side), (Ok(false), Ok(None)));
+        assert_eq!(ask(&repo, route, main, side), (Ok(false), Ok(Vec::new())));
         let joined = commit(&repo, tree, "joined", &[&next, &apart]);
         git(&repo, ["update-ref", side, &joined]);
         assert_eq!(
             ask(&repo, route, main, side),
-            (Ok(true), Ok(Some(apart.clone())))
+            (Ok(true), Ok(vec![apart.clone()]))
         );
         assert_eq!(
             ask(&repo, route, &merge, side),
-            (Ok(true), Ok(Some(merge.clone())))
+            (Ok(true), Ok(vec![merge.clone()]))
         );
     }
 }
@@ -595,23 +524,16 @@ fn random_history(format: &'static str, seed: u64, sampled: usize) -> usize {
         for (one, two) in questions.iter().step_by(step) {
             let at = format!("{format} seed {seed} {state:?} commits {one} {two}");
             let (first, second) = (dag.ids[*one].as_str(), dag.ids[*two].as_str());
-            let ancestor = agree(&repo, Expect::Library, |repo| {
-                repo.is_ancestor(first, second)
-            });
+            let ancestor = agree(&repo, Expect::Same, |repo| repo.is_ancestor(first, second));
             let reached = dag.ancestors[*two] & (1 << one) != 0;
             assert_eq!(ancestor, Ok(reached), "{at}");
-            let bases = dag.bases(*one, *two);
-            let expect = if bases.len() > 1 {
+            let mut bases = dag.bases(*one, *two);
+            bases.sort_unstable();
+            if bases.len() > 1 {
                 several += 1;
-                Expect::Git(SEVERAL_BASES)
-            } else {
-                Expect::Library
-            };
-            let base = agree(&repo, expect, |repo| repo.merge_base(first, second)).unwrap();
-            match base {
-                Some(base) => assert!(bases.contains(&base.as_str()), "{at}: {base}"),
-                None => assert!(bases.is_empty(), "{at}"),
             }
+            let found = agree(&repo, Expect::Same, |repo| repo.merge_bases(first, second));
+            assert_eq!(found.unwrap(), bases, "{at}");
         }
     }
     several

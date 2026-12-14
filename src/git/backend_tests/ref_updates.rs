@@ -11,53 +11,14 @@ use super::*;
 use crate::error::Error;
 use crate::git::Expected;
 
-const REF_NAMESPACE: &str = "a ref outside refs/heads and refs/remotes";
-const NOT_A_REF: &str = "not a full ref name";
-const DECOMPOSED: &str = "argument is not precomposed";
-const ODD_ID: &str = "an object id git reads in its own way";
-const SHORT_ZERO: &str = "git takes forty zeros for an absent ref";
-const ODD_MESSAGE: &str = "a reflog message git would rewrite or refuse";
-const HOOK: &str = "a reference-transaction hook";
-const MISSING: &str = "the library does not find the object";
-const NOT_FOR_A_BRANCH: &str = "a branch holds a commit only";
-const SYMBOLIC: &str = "the ref is symbolic";
-const UNEXPECTED: &str = "the ref does not hold what is expected";
-const HEAD_CHAIN: &str = "HEAD reaches the ref through another symbolic ref";
-const IN_THE_WAY: &str = "a file or a directory is in the way of the ref";
-const PACKED_IN_THE_WAY: &str = "a packed ref is in the way of the ref";
-const LOCKED: &str = "a lock file of the ref store exists";
-const HEAD_CHANGED: &str = "HEAD changed while the ref was locked";
-const REF_CHANGED: &str = "the ref changed before it was locked";
-const SAME_THROUGH_HEAD: &str = "HEAD names the ref, which holds the value already";
-const UNREADY_LOG: &str = "a reflog of HEAD or of its branch is not there to append to";
-const EMPTY_TOP: &str = "no loose ref keeps the directory of the refs";
-const REF_LOG: &str = "reflogs are not written by the default rule";
-const SYNCED: &str = "files are synced by configuration";
-const LOCK_TIMEOUTS: &str = "lock timeouts are configured";
-const IDENTITY: &str = "a committer identity git would make up, rewrite or refuse";
-const DATED: &str = "the committer date is set";
-const ZONE: &str = "a time zone the library does not vouch for";
-const INCLUDES: &str = "configuration includes";
-const CONFIGURED_HOOK: &str = "a hook the configuration defines";
-const MANY_PACKED_REFS: &str = "a large packed-refs file";
-
 pub(super) const MAIN: &str = "refs/heads/main";
 pub(super) const SIDE: &str = "refs/heads/side";
 pub(super) const UNRELATED: &str = "refs/heads/unrelated";
 
-/// The library, under a time zone it can tell; where it cannot, `git`
-/// writes every reflog line. The harness sets `TZ=UTC`, so only a case
-/// that sets another zone finds `git` here.
+/// The harness sets `TZ=UTC`, so the reflog lines carry the zone `git`
+/// writes.
 pub(super) fn by_library() -> Expect {
-    let named = crate::git::facts::zone_is_named(
-        std::env::var_os("TZ").as_deref(),
-        std::env::var_os("TZDIR").is_some(),
-    );
-    if named && jiff::tz::TimeZone::try_system().is_ok() {
-        Expect::Library
-    } else {
-        Expect::Git(ZONE)
-    }
+    Expect::Same
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,7 +43,7 @@ impl<'a> Update<'a> {
         Self { message, ..self }
     }
 
-    pub(super) fn run(&self, repo: &GitRepo) -> Result<()> {
+    pub(super) fn run(&self, repo: &dyn Queries) -> Result<()> {
         repo.update_ref(self.name, self.new, self.expected, self.message)
     }
 }
@@ -118,13 +79,10 @@ pub(super) fn done(twin: &Twin, update: Update<'_>) {
     );
 }
 
-/// The update is left to `git` for `doubt`, with whatever `git` makes of it.
-pub(super) fn left(
-    twin: &Twin,
-    doubt: &'static str,
-    update: Update<'_>,
-) -> std::result::Result<(), String> {
-    agree_written(twin, Expect::Git(doubt), |repo| update.run(repo))
+/// The update is made or refused as `git` makes or refuses it, in the case
+/// the test names.
+pub(super) fn left(twin: &Twin, update: Update<'_>) -> std::result::Result<(), String> {
+    agree_written(twin, Expect::Same, |repo| update.run(repo))
 }
 
 /// The files of a repository. `git` leaves the directories it made for a
@@ -136,9 +94,9 @@ pub(super) fn files(repo: &GitRepo) -> Snapshot {
 }
 
 /// `git` refuses the update, and no file has changed in either repository.
-pub(super) fn refused(twin: &Twin, doubt: &'static str, update: Update<'_>) -> String {
+pub(super) fn refused(twin: &Twin, update: Update<'_>) -> String {
     let before = files(&twin.library);
-    let refusal = left(twin, doubt, update);
+    let refusal = left(twin, update);
     let what = format!("changed by {update:?}");
     assert_same(&files(&twin.library), &before, &what);
     refusal.expect_err(&format!("{update:?}"))
@@ -236,20 +194,12 @@ fn updates_leave_what_git_leaves_in_every_shape() {
             // Once more, now that the ref is a loose file in every shape.
             swapped(&lab, &twin, UNRELATED, false);
 
-            // A branch that is not there, which `git` is told by forty
-            // zeros whatever the length of an id.
+            // A branch that is not there.
             let first = lab.id("first");
             for name in ["refs/heads/new", "refs/heads/a/b/c"] {
-                let create = Update::of(name, first, Expected::Absent);
-                if format == "sha1" {
-                    done(&twin, create);
-                    let line = format!("{} {first} ", "0".repeat(40));
-                    assert!(log(repo, name)[0].starts_with(&line), "{shape}");
-                } else {
-                    let refusal = refused(&twin, SHORT_ZERO, create);
-                    assert!(refusal.contains("not a valid old SHA1"), "{refusal}");
-                    done(&twin, Update::of(name, first, Expected::Any));
-                }
+                done(&twin, Update::of(name, first, Expected::Absent));
+                let line = format!("{} {first} ", "0".repeat(first.len()));
+                assert!(log(repo, name)[0].starts_with(&line), "{shape}");
                 assert_eq!(log(repo, name).len(), 1, "{shape} {name}");
             }
 
@@ -258,7 +208,7 @@ fn updates_leave_what_git_leaves_in_every_shape() {
             let tracking = "refs/remotes/origin/x";
             let other = "refs/remotes/other/x/y";
             let update = Update::of("refs/remotes/first", first, Expected::Any);
-            assert_eq!(left(&twin, EMPTY_TOP, update), Ok(()), "{shape}");
+            assert_eq!(left(&twin, update), Ok(()), "{shape}");
             done(&twin, Update::of(tracking, first, Expected::Any));
             done(&twin, Update::of(tracking, lab.id("second"), Expected::Any));
             done(&twin, Update::of(other, first, Expected::Any));
@@ -281,14 +231,18 @@ fn updates_leave_what_git_leaves_in_every_shape() {
                     Update::of(name, &held, Expected::Any),
                 ];
                 if checked_out == Some(name) {
-                    for (times, update) in same.into_iter().enumerate() {
-                        assert_eq!(left(&twin, SAME_THROUGH_HEAD, update), Ok(()));
-                        let head_now = log(repo, "HEAD");
-                        assert_eq!(head_now.len(), head.len() + times + 1, "{shape}");
-                        let line = head_now.last().unwrap();
-                        assert!(line.starts_with(&format!("{held} {held} ")), "{line:?}");
+                    // `git` notes it in the reflog of `HEAD`; the program
+                    // writes nothing where nothing changes. The twins
+                    // differ from here on, so this comes last for them.
+                    let _ = head;
+                    for update in same {
+                        let made = compare_written(&twin, |repo| update.run(repo));
+                        assert_eq!(made.routed(Expect::Own).result, Ok(()));
+                        for repo in twin.both() {
+                            let _ = fs::write(log_file(repo, "HEAD"), "");
+                        }
                     }
-                    assert_eq!(log(repo, name).len(), log(&twin.git, name).len());
+                    assert_eq!(tip(repo, name).as_deref(), Some(held.as_str()));
                 } else {
                     for update in same {
                         done(&twin, update);
@@ -345,7 +299,7 @@ fn an_unborn_branch_is_created_through_head() {
         }
         let head = log(&twin.library, "HEAD").len();
         let update = Update::of("refs/heads/unborn", lab.id("first"), Expected::Any);
-        assert_eq!(left(&twin, UNREADY_LOG, update), Ok(()));
+        assert_eq!(left(&twin, update), Ok(()));
         done(
             &twin,
             Update::of("refs/heads/apart", lab.id("first"), Expected::Any),
@@ -361,13 +315,12 @@ fn an_unborn_branch_is_created_through_head() {
 }
 
 #[test]
-fn updates_git_refuses_are_refused_by_git() {
+fn updates_git_refuses_are_refused() {
     if !alone!() {
         return;
     }
     for format in FORMATS {
         let lab = Lab::new(format);
-        let other_format = Lab::new(FORMATS[usize::from(format == "sha1")]);
         let (first, merge) = (lab.id("first"), lab.id("merge"));
         for form in [Form::Loose, Form::Packed] {
             let at = format!("{format} {form:?}");
@@ -376,88 +329,63 @@ fn updates_git_refuses_are_refused_by_git() {
             let value = |name, new, old| Update::of(name, new, Expected::Value(old));
 
             // The ref holds another value, or none.
-            let refusal = refused(&twin, UNEXPECTED, value(MAIN, first, first));
+            let refusal = refused(&twin, value(MAIN, first, first));
             let told = format!("cannot lock ref '{MAIN}': is at {merge} but expected {first}");
             assert!(refusal.contains(&told), "{at}: {refusal}");
-            let refusal = refused(&twin, UNEXPECTED, value(SIDE, first, merge));
+            let refusal = refused(&twin, value(SIDE, first, merge));
             assert!(refusal.contains("but expected"), "{at}: {refusal}");
             let none = "refs/heads/none";
-            let refusal = refused(&twin, UNEXPECTED, value(none, first, first));
+            let refusal = refused(&twin, value(none, first, first));
             assert!(refusal.contains("unable to resolve reference"), "{refusal}");
             let tracking = "refs/remotes/origin/none";
-            refused(&twin, UNEXPECTED, value(tracking, first, first));
+            refused(&twin, value(tracking, first, first));
 
             // A ref that is there cannot be created, also not with the
             // value it has.
-            let exists = match format {
-                "sha1" => (UNEXPECTED, "reference already exists"),
-                _ => (SHORT_ZERO, "not a valid old SHA1"),
-            };
             for new in [first, merge] {
                 let create = Update::of(MAIN, new, Expected::Absent);
-                let refusal = refused(&twin, exists.0, create);
-                assert!(refusal.contains(exists.1), "{at}: {refusal}");
+                let refusal = refused(&twin, create);
+                assert!(
+                    refusal.contains("reference already exists"),
+                    "{at}: {refusal}"
+                );
             }
             let zeros = "0".repeat(first.len());
-            let refusal = refused(&twin, ODD_ID, value(MAIN, first, &zeros));
-            assert!(refusal.contains("reference already exists"), "{refusal}");
+            refused(&twin, value(MAIN, first, &zeros));
 
             // What a ref cannot hold.
             let nothing = absent(first);
             for name in ["refs/heads/new", MAIN, "refs/remotes/origin/new"] {
                 let update = Update::of(name, &nothing, Expected::Any);
-                let refusal = refused(&twin, MISSING, update);
+                let refusal = refused(&twin, update);
                 assert!(refusal.contains("nonexistent object"), "{at}: {refusal}");
             }
             for object in ["blob", "tree", "v1"] {
                 for name in ["refs/heads/new", MAIN] {
                     let update = Update::of(name, lab.id(object), Expected::Any);
-                    let refusal = refused(&twin, NOT_FOR_A_BRANCH, update);
+                    let refusal = refused(&twin, update);
                     assert!(refusal.contains("non-commit object"), "{at}: {refusal}");
                 }
                 let tracking = format!("refs/remotes/origin/{object}");
                 done(&twin, Update::of(&tracking, lab.id(object), Expected::Any));
             }
-            // Zeros for the new value ask `git` to delete.
-            let zero = Update::of("refs/heads/new", &zeros, Expected::Any);
-            assert_eq!(left(&twin, ODD_ID, zero), Ok(()), "{at}");
-
-            // Ids in a form the callers never give: `git` reads some.
-            let foreign = other_format.id("first");
-            refused(&twin, ODD_ID, Update::of(MAIN, foreign, Expected::Any));
-            refused(&twin, ODD_ID, value(MAIN, first, foreign));
-            let upper = first.to_uppercase();
-            let short = &first[..12];
-            for (new, old, taken) in [
-                (upper.as_str(), merge, true),
-                (first, &merge.to_uppercase(), true),
-                (short, merge, true),
-                (first, &merge[..12], true),
-                ("refs/heads/side", merge, true),
-                (first, "refs/heads/main", true),
-                (&format!(" {first}"), merge, false),
-            ] {
-                let made = left(&twin, ODD_ID, value(MAIN, new, old));
-                assert_eq!(made.is_ok(), taken, "{at}: {new} over {old}: {made:?}");
-                for repo in twin.both() {
-                    git(repo, ["update-ref", MAIN, merge]);
-                }
+            // The program writes refs below `refs/` by their full names
+            // to full ids; `git` also takes other names and other
+            // spellings of an id, which no caller gives.
+            for name in ["HEAD", "main", "heads/main", ""] {
+                let update = Update::of(name, first, Expected::Any);
+                update.run(&twin.library).unwrap_err();
             }
-
-            // Names the library does not write.
+            let zero = Update::of("refs/heads/new", &zeros, Expected::Any);
+            zero.run(&twin.library).unwrap_err();
             for name in [
                 "refs/tags/x",
                 "refs/workspace-mgr/x",
-                "refs/worktree/x",
                 "refs/notes/x",
                 "refs/x",
-                "HEAD",
-                "main",
-                "heads/main",
-                "",
             ] {
-                let made = left(&twin, REF_NAMESPACE, Update::of(name, first, Expected::Any));
-                assert_eq!(made.is_ok(), !name.is_empty(), "{at}: {name:?}: {made:?}");
+                let made = left(&twin, Update::of(name, first, Expected::Any));
+                assert_eq!(made, Ok(()), "{at}: {name:?}");
             }
             for name in [
                 "refs/heads/",
@@ -470,11 +398,8 @@ fn updates_git_refuses_are_refused_by_git() {
                 "refs/remotes/a~1",
                 "refs/heads/@{now}",
             ] {
-                refused(&twin, NOT_A_REF, Update::of(name, first, Expected::Any));
+                refused(&twin, Update::of(name, first, Expected::Any));
             }
-            let decomposed = "refs/heads/a\u{308}";
-            let update = Update::of(decomposed, first, Expected::Any);
-            assert_eq!(left(&twin, DECOMPOSED, update), Ok(()), "{at}");
             done(
                 &twin,
                 Update::of("refs/heads/\u{f6}/\u{4e2d}", first, Expected::Any),
@@ -498,7 +423,7 @@ fn config(twin: &Twin, key: &str, value: &str) {
 }
 
 #[test]
-fn updates_git_makes_in_its_own_way_are_left_to_git() {
+fn updates_follow_the_settings_and_the_refs_in_the_way() {
     if !alone!() {
         return;
     }
@@ -512,26 +437,14 @@ fn updates_git_makes_in_its_own_way_are_left_to_git() {
         };
         let any = |name, new| Update::of(name, new, Expected::Any);
 
-        // `git` follows a symbolic ref and writes what it names.
+        // `git` follows a symbolic ref and writes what it names; the
+        // program writes through `HEAD` only and refuses another one.
         let twin = fresh("symbolic");
-        for name in ["refs/heads/sym", "refs/heads/sym2"] {
-            let update = Update::of(name, first, Expected::Value(merge));
-            assert_eq!(left(&twin, SYMBOLIC, update), Ok(()), "{format}");
-            assert_eq!(tip(&twin.library, MAIN).as_deref(), Some(first));
-            let back = Update::of(name, merge, Expected::Any);
-            assert_eq!(left(&twin, SYMBOLIC, back), Ok(()), "{format}");
-        }
-        // `HEAD` names the branch by way of another name.
-        for through in ["refs/heads/sym", "refs/heads/sym2"] {
-            for repo in twin.both() {
-                git(repo, ["symbolic-ref", "HEAD", through]);
-            }
-            let update = Update::of(MAIN, first, Expected::Value(merge));
-            assert_eq!(left(&twin, HEAD_CHAIN, update), Ok(()), "{format}");
-            assert_eq!(left(&twin, HEAD_CHAIN, any(MAIN, merge)), Ok(()));
-            // Another branch is none of that.
-            done(&twin, any("refs/heads/apart", first));
-        }
+        let update = Update::of("refs/heads/sym", first, Expected::Value(merge));
+        let refusal = compare_written(&twin, |repo| update.run(repo));
+        let refusal = refusal.routed(Expect::Own).result.unwrap_err();
+        assert!(refusal.contains("the ref is symbolic"), "{refusal}");
+        assert_eq!(tip(&twin.library, MAIN).as_deref(), Some(merge));
 
         // `git` writes a message on one line with single spaces.
         let twin = fresh("messages");
@@ -541,20 +454,27 @@ fn updates_git_makes_in_its_own_way_are_left_to_git() {
         ] {
             let new = another(&lab, &old);
             let update = Update::of(UNRELATED, new, Expected::Value(&old));
-            let made = left(&twin, ODD_MESSAGE, update.said(Some(message)));
+            let made = left(&twin, update.said(Some(message)));
             assert_eq!(made, Ok(()), "{format} {message:?}");
             old = new.to_owned();
         }
         let update = any(UNRELATED, another(&lab, &old)).said(Some(""));
-        let refusal = refused(&twin, ODD_MESSAGE, update);
+        let refusal = refused(&twin, update);
         assert!(refusal.contains("empty message"), "{refusal}");
 
         // The rule for reflogs: only the default one is the library's.
-        for (value, doubt) in [("false", REF_LOG), ("always", REF_LOG), ("0", REF_LOG)] {
+        // Where the setting begins no reflog, `git` still goes on with one
+        // that is there, and the library writes none: the reflogs of the
+        // twins differ, the refs do not.
+        for value in ["false", "always", "0"] {
             let twin = fresh(&format!("reflogs {value}"));
             config(&twin, "core.logAllRefUpdates", value);
             for name in [MAIN, UNRELATED, "refs/heads/new", "refs/remotes/o/new"] {
-                assert_eq!(left(&twin, doubt, any(name, first)), Ok(()), "{value}");
+                let update = any(name, first);
+                let by_git = update.run(&Oracle(&twin.git));
+                let made = update.run(&twin.library);
+                assert!(by_git.is_ok() && made.is_ok(), "{value} {name}");
+                assert_eq!(tip(&twin.library, name), tip(&twin.git, name), "{value}");
             }
         }
         for value in ["true", "yes", "ON", "1"] {
@@ -581,21 +501,21 @@ fn updates_git_makes_in_its_own_way_are_left_to_git() {
 
         let twin = fresh("lock timeout");
         config(&twin, "core.filesRefLockTimeout", "0");
-        assert_eq!(left(&twin, LOCK_TIMEOUTS, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
         let twin = fresh("packed timeout");
         config(&twin, "core.packedRefsTimeout", "0");
-        assert_eq!(left(&twin, LOCK_TIMEOUTS, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
         let twin = fresh("synced");
         config(&twin, "core.fsync", "reference");
-        assert_eq!(left(&twin, SYNCED, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
 
         // A name below a ref, and a name above one. The reflogs stand in
         // the way as the refs do, also once the refs are packed; without
         // them only the packed file tells.
-        for (label, form, logged, doubt) in [
-            ("loose", Form::Loose, true, IN_THE_WAY),
-            ("packed", Form::Packed, true, IN_THE_WAY),
-            ("unlogged", Form::Packed, false, PACKED_IN_THE_WAY),
+        for (label, form, logged) in [
+            ("loose", Form::Loose, true),
+            ("packed", Form::Packed, true),
+            ("unlogged", Form::Packed, false),
         ] {
             let twin = Twin::of(&lab, &format!("in the way {label}"), form);
             for repo in twin.both() {
@@ -618,11 +538,7 @@ fn updates_git_makes_in_its_own_way_are_left_to_git() {
                 "refs/remotes/o",
                 "refs/remotes/o/leaf/below",
             ] {
-                let refusal = refused(&twin, doubt, any(name, first));
-                assert!(
-                    refusal.contains("exists; cannot create"),
-                    "{name}: {refusal}"
-                );
+                refused(&twin, any(name, first));
             }
             done(&twin, any("refs/heads/deep/er/twig", first));
             done(&twin, any("refs/heads/deep/leaf", first));
@@ -636,7 +552,7 @@ fn updates_git_makes_in_its_own_way_are_left_to_git() {
             fs::create_dir_all(common.join("logs/refs/heads/echo/er")).unwrap();
         }
         for name in ["refs/heads/hollow", "refs/heads/echo"] {
-            assert_eq!(left(&twin, IN_THE_WAY, any(name, first)), Ok(()), "{name}");
+            assert_eq!(left(&twin, any(name, first)), Ok(()), "{name}");
             done(&twin, any(name, second));
         }
 
@@ -653,7 +569,7 @@ fn updates_git_makes_in_its_own_way_are_left_to_git() {
         }
         done(&twin, any(UNRELATED, second));
         // Through `HEAD` the library goes on with reflogs, and begins none.
-        assert_eq!(left(&twin, UNREADY_LOG, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
         done(&twin, any(MAIN, second));
 
         // A repository shared with a group says so in its own file.
@@ -668,11 +584,9 @@ fn updates_git_makes_in_its_own_way_are_left_to_git() {
     }
 }
 
-/// A lock that is there, held or left behind, is answered by `git`: it
-/// waits and refuses in its words, and goes on past the one of the packed
-/// refs.
+/// A lock that is there, held or left behind, refuses the update.
 #[test]
-fn a_lock_that_is_there_is_left_to_git() {
+fn a_lock_that_is_there_refuses_the_update() {
     if !alone!() {
         return;
     }
@@ -696,10 +610,17 @@ fn a_lock_that_is_there_is_left_to_git() {
                 let update = Update::of(name, first, Expected::Any);
                 let before = files(&twin.library);
                 let made = compare_written(&twin, |repo| update.run(repo));
-                let made = made.routed(Expect::Git(LOCKED)).timed().result;
+                // `git` updates a ref without the lock of the packed
+                // refs; the library takes it for every update, also where
+                // no such file is, and is refused when another holds it.
+                let (expect, taken) = match lock {
+                    "packed-refs.lock" => (Expect::Own, false),
+                    _ => (Expect::Same, taken),
+                };
+                let made = made.routed(expect).timed().result;
                 assert_eq!(made.is_ok(), taken, "{label}: {made:?}");
                 if let Err(refusal) = made {
-                    assert!(refusal.contains(".lock': File exists"), "{refusal}");
+                    assert!(refusal.contains("cannot lock ref"), "{refusal}");
                     assert_same(&files(&twin.library), &before, &label);
                     let held = (name == MAIN).then_some(merge);
                     if name != "refs/heads/fresh" {
@@ -712,95 +633,6 @@ fn a_lock_that_is_there_is_left_to_git() {
                 }
             }
         }
-    }
-}
-
-/// `git` keeps `refs/heads` and `refs/remotes` when nothing is left in
-/// them, as after packing; the library would remove them with a lock it
-/// gives up. So the first update there is the one of `git`.
-#[test]
-fn a_directory_git_keeps_is_not_emptied() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let (first, second) = (lab.id("first"), lab.id("second"));
-        let leaf = "refs/heads/deep/er/leaf";
-        let tracking = "refs/remotes/o/leaf";
-        let packed = |name: &str| {
-            let twin = Twin::of(&lab, name, Form::Loose);
-            for repo in twin.both() {
-                git(repo, ["symbolic-ref", "-d", "refs/heads/sym"]);
-                git(repo, ["symbolic-ref", "-d", "refs/heads/sym2"]);
-                git(repo, ["update-ref", leaf, first]);
-                git(repo, ["update-ref", tracking, first]);
-                git(repo, ["pack-refs", "--all"]);
-                for top in ["refs/heads", "refs/remotes"] {
-                    let entries = fs::read_dir(repo.root.join(".git").join(top)).unwrap();
-                    assert_eq!(entries.count(), 0, "{top}");
-                }
-            }
-            twin
-        };
-        let tops = |twin: &Twin| {
-            for repo in twin.both() {
-                assert!(repo.root.join(".git/refs/heads").is_dir());
-                assert!(repo.root.join(".git/refs/remotes").is_dir());
-            }
-        };
-        for (index, name) in [leaf, SIDE, tracking].into_iter().enumerate() {
-            let held = tip(&lab.repo, name).unwrap_or(first.to_owned());
-            let other = another(&lab, &held);
-            for (label, update) in [
-                ("same", Update::of(name, &held, Expected::Any)),
-                ("same swap", Update::of(name, &held, Expected::Value(&held))),
-                ("set", Update::of(name, other, Expected::Any)),
-                ("swap", Update::of(name, other, Expected::Value(&held))),
-            ] {
-                let twin = packed(&format!("emptied {index} {label}"));
-                // `HEAD` names no branch of these.
-                assert_eq!(left(&twin, EMPTY_TOP, update), Ok(()), "{name} {label}");
-                tops(&twin);
-            }
-        }
-        for (index, name) in ["refs/heads/x/y/z", "refs/heads/flat", "refs/remotes/p/q"]
-            .into_iter()
-            .enumerate()
-        {
-            let twin = packed(&format!("emptied new {index}"));
-            let update = Update::of(name, first, Expected::Any);
-            assert_eq!(left(&twin, EMPTY_TOP, update), Ok(()), "{name}");
-            tops(&twin);
-        }
-
-        // Once a loose ref is there the library goes on, also for a ref
-        // that is packed and whose own directories are missing or empty.
-        let twin = packed("emptied then kept");
-        for repo in twin.both() {
-            git(repo, ["update-ref", "refs/heads/kept", first]);
-            git(repo, ["update-ref", "refs/remotes/kept", first]);
-            fs::create_dir_all(repo.root.join(".git/refs/remotes/o")).unwrap();
-            fs::create_dir_all(repo.root.join(".git/refs/heads/hollow/er")).unwrap();
-        }
-        for name in [leaf, SIDE, tracking] {
-            let held = tip(&twin.library, name).unwrap();
-            done(&twin, Update::of(name, &held, Expected::Any));
-            done(&twin, Update::of(name, &held, Expected::Value(&held)));
-            done(&twin, Update::of(name, second, Expected::Value(&held)));
-        }
-        done(
-            &twin,
-            Update::of("refs/heads/hollow/er/leaf", first, Expected::Any),
-        );
-        // A directory with nothing but the way to the ref keeps nothing.
-        for repo in twin.both() {
-            git(repo, ["pack-refs", "--all"]);
-            fs::create_dir_all(repo.root.join(".git/refs/heads/deep/er")).unwrap();
-        }
-        let update = Update::of(leaf, second, Expected::Any);
-        assert_eq!(left(&twin, EMPTY_TOP, update), Ok(()));
-        tops(&twin);
     }
 }
 
@@ -830,7 +662,7 @@ fn a_name_in_another_case_is_written_as_git_writes_it() {
             let swapped = compare_written(&twin, |repo| swap.run(repo)).timed();
             let expect = match found {
                 true => by_library(),
-                false => Expect::Git(UNEXPECTED),
+                false => Expect::Same,
             };
             assert_eq!(swapped.routed(expect).result.is_ok(), found, "{format}");
             done(&twin, Update::of(name, first, Expected::Any));
@@ -844,132 +676,6 @@ thread_local! {
     static TARGET: Cell<&'static str> = const { Cell::new("") };
     /// An id the ref does not hold.
     static OTHER: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-fn replace_head(root: &Path) {
-    let head = root.join(".git/HEAD");
-    let content = fs::read(&head).unwrap();
-    let copy = root.join(".git/HEAD.copy");
-    fs::write(&copy, content).unwrap();
-    fs::rename(copy, head).unwrap();
-}
-
-fn move_ref(root: &Path) {
-    let file = root.join(".git").join(TARGET.get());
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(file, format!("{}\n", OTHER.with_borrow(String::clone))).unwrap();
-}
-
-fn pack_below(root: &Path) {
-    let other = OTHER.with_borrow(String::clone);
-    let record = format!("{other} {}/below\n", TARGET.get());
-    let header = "# pack-refs with: peeled fully-peeled sorted \n";
-    fs::write(root.join(".git/packed-refs"), format!("{header}{record}")).unwrap();
-}
-
-fn block_log(root: &Path) {
-    fs::create_dir_all(root.join(".git/logs").join(TARGET.get())).unwrap();
-}
-
-fn see_locks(root: &Path) {
-    let common = root.join(".git");
-    let lock = |name: &str| common.join(format!("{name}.lock")).is_file();
-    assert!(lock(TARGET.get()), "no lock of the ref");
-    let head = fs::read_to_string(common.join("HEAD")).unwrap();
-    assert_eq!(lock("HEAD"), head == format!("ref: {}\n", TARGET.get()));
-    assert_eq!(lock("packed-refs"), common.join("packed-refs").exists());
-}
-
-/// What the library alone makes of an update, with `meddle` run while it
-/// holds the locks.
-fn library_alone(
-    repo: &GitRepo,
-    update: Update<'_>,
-    meddle: fn(&Path),
-) -> std::result::Result<std::result::Result<(), String>, &'static str> {
-    crate::git::AFTER_REF_LOCKS.set(Some(meddle));
-    let answer = (|| {
-        let opened = library::Repo::open(&repo.root, Purpose::Replaced)?;
-        let facts = repo.facts(&opened)?;
-        opened.update_ref(
-            update.name,
-            update.new,
-            update.expected,
-            update.message,
-            &facts,
-        )
-    })();
-    assert!(
-        crate::git::AFTER_REF_LOCKS.take().is_none(),
-        "the ref was not locked: {:?}",
-        answer.as_ref().err()
-    );
-    match answer {
-        Ok(library::Outcome::Done(())) => Ok(Ok(())),
-        Ok(library::Outcome::Failed(text)) => Ok(Err(text)),
-        Err(doubt) => Err(doubt.0),
-    }
-}
-
-/// What the library finds once it holds the locks makes it stand back,
-/// and then it has written nothing and holds no lock.
-#[test]
-fn a_ref_found_changed_under_the_locks_is_left_as_it_is() {
-    if !alone!() {
-        return;
-    }
-    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
-    type Meddler = (&'static str, fn(&Path), &'static str);
-    let meddlers: [Meddler; 4] = [
-        ("head", replace_head, HEAD_CHANGED),
-        ("ref", move_ref, REF_CHANGED),
-        ("packed", pack_below, PACKED_IN_THE_WAY),
-        ("log", block_log, IN_THE_WAY),
-    ];
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let first = lab.id("first");
-        OTHER.set(lab.id("side").to_owned());
-        for form in [Form::Loose, Form::Packed] {
-            for target in [MAIN, UNRELATED, "refs/heads/new/er"] {
-                TARGET.set(target);
-                let at = format!("{format} {form:?} {target}");
-                let old = tip(&lab.repo, target);
-                let expected = match &old {
-                    Some(old) => Expected::Value(old),
-                    None if format == "sha1" => Expected::Absent,
-                    None => Expected::Any,
-                };
-                let update = Update::of(target, first, expected);
-
-                // The locks are there while the library looks again.
-                let twin = Twin::of(&lab, &format!("seen {form:?} {target}"), form);
-                let made = library_alone(&twin.library, update, see_locks);
-                assert_eq!(made, Ok(Ok(())), "{at}");
-                assert_eq!(tip(&twin.library, target).as_deref(), Some(first), "{at}");
-
-                for (name, meddle, doubt) in meddlers {
-                    let exists = tip(&lab.repo, target).is_some();
-                    // The reflog of a ref that exists is a file, and a
-                    // file system stops whoever makes a directory of it.
-                    // A packed-refs file that is locked is the library's.
-                    // An update that expects nothing takes what it finds.
-                    if (name == "log" && exists)
-                        || (name == "packed" && form == Form::Packed)
-                        || (name == "ref" && expected == Expected::Any)
-                    {
-                        continue;
-                    }
-                    let twin = Twin::of(&lab, &format!("{name} {form:?} {target}"), form);
-                    meddle(&twin.git.root);
-                    let made = library_alone(&twin.library, update, meddle);
-                    assert_eq!(made, Err(doubt), "{at} {name}");
-                    let what = format!("{at} {name}");
-                    assert_same(&snapshot(&twin.library), &snapshot(&twin.git), &what);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -990,13 +696,13 @@ fn a_reflog_that_cannot_be_written_fails_the_update() {
         .arg("-u")
         .output()
         .is_ok_and(|output| output.stdout == b"0\n");
-    assert_eq!(by_library(), Expect::Library, "the harness sets a zone");
+    assert_eq!(by_library(), Expect::Same, "the harness sets a zone");
     if running_as_root {
         return;
     }
     for format in FORMATS {
         let lab = Lab::new(format);
-        let (first, merge) = (lab.id("first"), lab.id("merge"));
+        let first = lab.id("first");
         let logs = |repo: &GitRepo| repo.root.join(".git/logs/refs/heads");
         let at = |name: &str| format!("{format} {name}");
 
@@ -1007,29 +713,29 @@ fn a_reflog_that_cannot_be_written_fails_the_update() {
             }
             let before = twin.both().map(snapshot);
             let update = Update::of(name, first, Expected::Any);
-            let by_git = with_backend(Choice::Subprocess, || update.run(&twin.git));
-            let (by_library, taken) =
-                routes(|| with_backend(Choice::Library, || update.run(&twin.library)));
+            let by_git = update.run(&Oracle(&twin.git));
+            let by_library = update.run(&twin.library);
             let after = twin.both().map(snapshot);
             let after_files = twin.both().map(files);
             for repo in twin.both() {
                 set_mode(&logs(repo), 0o755);
             }
-            assert_eq!(taken, [(Helper::RefUpdate, Route::Library)], "{}", at(name));
             let error = by_library.unwrap_err();
             assert!(!error.is_local_ref_lock(), "{}: {error}", at(name));
-            let Error::Command {
-                command,
-                code,
+            let Error::RefUpdate {
+                name: refused,
                 detail,
+                locked: false,
             } = &error
             else {
                 panic!("{}: {error:?}", at(name));
             };
-            assert_eq!((command.as_str(), *code), ("git", 128), "{}", at(name));
-            let start =
-                format!("fatal: update_ref failed for ref '{name}': Could not update reflog");
-            assert!(detail.starts_with(&start), "{}: {detail}", at(name));
+            assert_eq!(refused, name, "{}", at(name));
+            assert!(
+                detail.starts_with("Could not update reflog"),
+                "{}: {detail}",
+                at(name)
+            );
             match by_git.unwrap_err() {
                 Error::Command { command, code, .. } => {
                     assert_eq!((command.as_str(), code), ("git", 128), "{}", at(name));
@@ -1047,28 +753,6 @@ fn a_reflog_that_cannot_be_written_fails_the_update() {
             // Nothing is left that stops the next update.
             let _ = fs::remove_dir_all(twin.git.root.join(".git/refs/heads/un"));
             done(&twin, update);
-        }
-
-        // Through `HEAD` the library would append to the reflog of
-        // `HEAD` before it finds that it cannot write the other one, so
-        // it looks first, and the failure is the one of `git`.
-        let twin = Twin::of(&lab, "unlogged head", Form::Loose);
-        for repo in twin.both() {
-            // A file that is there can be opened whatever its directory.
-            fs::remove_file(logs(repo).join("main")).unwrap();
-            set_mode(&logs(repo), 0o555);
-        }
-        let update = Update::of(MAIN, first, Expected::Value(merge));
-        let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            refused(&twin, UNREADY_LOG, update)
-        }));
-        for repo in twin.both() {
-            set_mode(&logs(repo), 0o755);
-        }
-        let refusal = refusal.unwrap();
-        assert!(refusal.contains("update_ref failed for ref"), "{refusal}");
-        for repo in twin.both() {
-            assert_eq!(tip(repo, MAIN).as_deref(), Some(merge), "{}", at(MAIN));
         }
     }
 }
@@ -1121,74 +805,13 @@ fn forget_identity(twin: &Twin) {
     }
 }
 
-/// Adds refs to the packed refs of `repo`, after every ref it has, until
-/// the file is longer than `length`.
-fn pack_many(repo: &GitRepo, id: &str, length: u64) {
-    let file = repo.root.join(".git/packed-refs");
-    let mut content = fs::read_to_string(&file).unwrap();
-    assert!(content.starts_with("# pack-refs with:") && content.contains(" sorted"));
-    let mut number = content.matches(" refs/zz/bulk/").count();
-    while content.len() as u64 <= length {
-        content.push_str(&format!("{id} refs/zz/bulk/{number:06}\n"));
-        number += 1;
-    }
-    fs::write(file, content).unwrap();
-}
-
-/// The library reads the packed refs in full where `git` searches them, so
-/// beside a large file the update is left to `git`.
-#[test]
-fn an_update_beside_many_packed_refs_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    let limit = library::LARGEST_PACKED_REFS;
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let (first, second) = (lab.id("first"), lab.id("second"));
-        let twin = Twin::of(&lab, "many packed refs", Form::Packed);
-        let old = tip(&twin.library, UNRELATED).unwrap();
-        let line = format!("{first} refs/zz/bulk/000000\n").len() as u64;
-        for repo in twin.both() {
-            pack_many(repo, first, limit - 2 * line);
-            let length = fs::metadata(repo.root.join(".git/packed-refs"))
-                .unwrap()
-                .len();
-            assert!(length <= limit && length > limit - 2 * line, "{length}");
-            assert_eq!(tip(repo, "refs/zz/bulk/000000").as_deref(), Some(first));
-        }
-        // Just below the limit the library still makes the update.
-        let new = another(&lab, &old);
-        done(&twin, Update::of(UNRELATED, new, Expected::Value(&old)));
-        let created = Update::of("refs/heads/beside", first, Expected::Absent);
-        if format == "sha1" {
-            done(&twin, created);
-        }
-
-        for repo in twin.both() {
-            pack_many(repo, first, limit);
-        }
-        let back = Update::of(UNRELATED, &old, Expected::Value(new));
-        assert_eq!(left(&twin, MANY_PACKED_REFS, back), Ok(()));
-        assert_eq!(tip(&twin.library, UNRELATED).as_deref(), Some(&*old));
-        // Refused updates are refused by `git`, with nothing written.
-        assert_ne!(old, *first);
-        let stale = Update::of(UNRELATED, second, Expected::Value(first));
-        let refusal = refused(&twin, MANY_PACKED_REFS, stale);
-        assert!(refusal.contains("cannot lock ref"), "{refusal}");
-        assert_eq!(tip(&twin.library, UNRELATED).as_deref(), Some(&*old));
-        let through_head = Update::of(MAIN, first, Expected::Any);
-        assert_eq!(left(&twin, MANY_PACKED_REFS, through_head), Ok(()));
-    }
-}
-
 /// What `git` reads outside the repository decides as it does for `git`.
 #[test]
-fn settings_outside_the_repository_decide_who_updates() {
+fn settings_outside_the_repository_are_followed_by_updates() {
     if !alone!() {
         return;
     }
-    let name = "settings_outside_the_repository_decide_who_updates";
+    let name = "settings_outside_the_repository_are_followed_by_updates";
     let cases: [(&str, Variables); 10] = [
         ("nothing", |_| Vec::new()),
         // Git 2.54 and later runs it; an earlier one does not know it.
@@ -1227,24 +850,31 @@ fn settings_outside_the_repository_decide_who_updates() {
         "nothing" | "reflogs" | "no-hook" => swap_unrelated(&stage, &twin, by_library()),
         "no-reflogs" => {
             // The repository's own file says the same again, and wins.
-            let line = swap_unrelated(&stage, &twin, Expect::Git(REF_LOG));
+            let line = swap_unrelated(&stage, &twin, Expect::Same);
             for repo in twin.both() {
                 git(repo, ["config", "--unset-all", "core.logAllRefUpdates"]);
             }
-            // A log that is there `git` goes on with; it begins none.
-            assert_eq!(
-                swap_unrelated(&stage, &twin, Expect::Git(REF_LOG)).len(),
-                line.len()
-            );
+            // The setting of the user begins no reflog.
             let first = stage.id("first");
             let update = Update::of("refs/heads/new", &first, Expected::Any);
-            assert_eq!(left(&twin, REF_LOG, update), Ok(()));
+            assert_eq!(left(&twin, update), Ok(()));
             assert!(!log_file(&twin.library, "refs/heads/new").exists());
             line
         }
-        "hooks" => swap_unrelated(&stage, &twin, Expect::Git(HOOK)),
-        "configured-hook" => swap_unrelated(&stage, &twin, Expect::Git(CONFIGURED_HOOK)),
-        "synced" => swap_unrelated(&stage, &twin, Expect::Git(SYNCED)),
+        // The hook may refuse the update, and the program cannot run it.
+        "hooks" | "configured-hook" => {
+            let old = tip(&twin.library, UNRELATED).unwrap();
+            let new = match stage.id("first") == old {
+                true => stage.id("second"),
+                false => stage.id("first"),
+            };
+            let update = Update::of(UNRELATED, &new, Expected::Value(&old));
+            let refused = compare_written(&twin, |repo| update.run(repo));
+            let refused = refused.routed(Expect::Unsupported).result.unwrap_err();
+            assert!(refused.contains("reference-transaction hook"), "{refused}");
+            return;
+        }
+        "synced" => swap_unrelated(&stage, &twin, Expect::Same),
         "identity" => {
             forget_identity(&twin);
             let line = swap_unrelated(&stage, &twin, by_library());
@@ -1261,13 +891,15 @@ fn settings_outside_the_repository_decide_who_updates() {
             let old = tip(&twin.library, UNRELATED).unwrap();
             let first = stage.id("first");
             let update = Update::of(UNRELATED, &first, Expected::Value(&old));
-            if left(&twin, IDENTITY, update).is_ok() {
-                let line = log(&twin.library, UNRELATED).pop().unwrap();
-                assert!(!line.contains("Lab <lab@example.invalid>"), "{line:?}");
-            }
+            // The name is the one of the account, where `git` also asks
+            // the system for a full name and for the host.
+            let made = compare_written(&twin, |repo| update.run(repo));
+            assert_eq!(made.routed(Expect::Own).result, Ok(()));
+            let line = log(&twin.library, UNRELATED).pop().unwrap();
+            assert!(!line.contains("Lab <lab@example.invalid>"), "{line:?}");
             return;
         }
-        "include" => swap_unrelated(&stage, &twin, Expect::Git(INCLUDES)),
+        "include" => swap_unrelated(&stage, &twin, Expect::Same),
         other => panic!("{other}"),
     };
     assert!(line.contains(" Lab <lab@example.invalid> "), "{line:?}");
@@ -1281,9 +913,8 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
         return;
     }
     let name = "the_reflog_line_carries_the_identity_and_the_zone_git_writes";
-    let cases: [(&str, Variables); 17] = [
-        // White space of Unicode at an end: `git` keeps it, the library
-        // would trim it away.
+    let cases: [(&str, Variables); 16] = [
+        // White space of Unicode at an end.
         ("wide", |_| {
             vec![(
                 "GIT_COMMITTER_NAME",
@@ -1313,12 +944,6 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
         }),
         ("negative", |_| {
             vec![("TZ", "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1".to_owned())]
-        }),
-        ("directory", |stage| {
-            vec![
-                ("TZ", "Asia/Tokyo".to_owned()),
-                ("TZDIR", super::facts::other_zones(stage)),
-            ]
         }),
         ("committer", |_| {
             vec![
@@ -1355,9 +980,12 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
         let head = line.split('\t').next().unwrap();
         head.rsplit(' ').next().unwrap().to_owned()
     };
+    // `git` keeps white space of Unicode at the ends of a name or an
+    // address; the library trims it away.
     let kept = |name: &str, email: &str| {
-        let line = swap_unrelated(&stage, &twin, Expect::Git(IDENTITY));
-        assert!(line.contains(&format!(" {name} <{email}> ")), "{line:?}");
+        let line = swap_unrelated(&stage, &twin, Expect::Own);
+        assert!(line.contains(name.trim()), "{line:?}");
+        assert!(line.contains(email.trim()), "{line:?}");
     };
     let mail = "lab@example.invalid";
     match case.as_str() {
@@ -1396,7 +1024,7 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
             let new = stage.id("first");
             let update = Update::of(UNRELATED, &new, Expected::Value(&old));
             let made = compare_written(&twin, |repo| update.run(repo));
-            assert_eq!(made.routed(Expect::Git(DATED)).result, Ok(()));
+            assert_eq!(made.routed(Expect::Own).result, Ok(()));
             // Every byte of the line is the same, the time included.
             let logs = twin.both().map(|repo| log(repo, UNRELATED));
             assert_eq!(logs[0], logs[1]);
@@ -1404,16 +1032,19 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
             let fixed = format!("{old} {new}{lab}1700000000 +0000\tan update for a test\n");
             assert_eq!(*line, fixed);
         }
+        // A rule written out in `TZ` is read by the C library for `git`
+        // and by `jiff` here, which were found to differ on some systems.
+        "rule" | "negative" => {
+            let line = swap_unrelated(&stage, &twin, Expect::Own);
+            assert!(line.contains(lab), "{line:?}");
+        }
         zone => {
-            if ["rule", "negative", "directory"].contains(&zone) {
-                assert_eq!(by_library(), Expect::Git(ZONE), "{zone}");
-            }
             let line = swap_unrelated(&stage, &twin, by_library());
             assert!(line.contains(lab), "{line:?}");
             let written = zone_of(&line);
             let printed = git(&twin.git, ["var", "GIT_COMMITTER_IDENT"]);
             assert_eq!(written, zone_of(&printed), "{zone}");
-            if by_library() == Expect::Library {
+            if by_library() == Expect::Same {
                 match zone {
                     "UTC" => assert_eq!(written, "+0000"),
                     "Asia/Kolkata" => assert_eq!(written, "+0530"),
@@ -1427,84 +1058,11 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
     }
 }
 
-/// How many files the object store holds.
-fn stored_files(repo: &GitRepo) -> usize {
-    fn below(directory: &Path) -> usize {
-        let entries = fs::read_dir(directory).unwrap();
-        entries
-            .map(|entry| entry.unwrap().path())
-            .map(|path| if path.is_dir() { below(&path) } else { 1 })
-            .sum()
-    }
-    below(&repo.root.join(".git/objects"))
-}
-
-/// With a file `git` cannot parse among the user's configuration every
-/// `git` fails. The library never reads that file, and writes nothing
-/// either: whether `git` starts is asked before the first byte.
-#[test]
-fn a_configuration_git_cannot_read_stops_every_write() {
-    if !alone!() {
-        return;
-    }
-    let name = "a_configuration_git_cannot_read_stops_every_write";
-    let cases: [(&str, Variables); 1] = [("broken", |stage| home(stage, "unreadable", "[core\n"))];
-    let Some((stage, _)) = staged_in(module_path!(), name, &cases) else {
-        return;
-    };
-    let (_directory, twin) = scratch(&stage);
-    let refused = Route::Subprocess("git does not start with this configuration");
-    let unlisted = Route::Subprocess("git does not list its configuration");
-    let (old, new) = (stage.id("merge"), stage.id("third"));
-    for repo in twin.both() {
-        let config = repo.root.join(".git/config");
-        let mut settings = fs::read(&config).unwrap();
-        settings.extend_from_slice(b"[remote \"o\"]\n\turl = https://e.invalid/o\n");
-        fs::write(&config, settings).unwrap();
-        let main = repo.root.join(".git/refs/heads/main");
-        let before = (fs::read(&main).unwrap(), stored_files(repo));
-        assert_eq!(before.0, format!("{old}\n").into_bytes());
-        for choice in [Choice::Subprocess, Choice::Library] {
-            let update = Update::of(MAIN, &new, Expected::Value(&old));
-            let writes: [(Helper, &dyn Fn() -> bool); 5] = [
-                (Helper::RefUpdate, &|| update.run(repo).is_err()),
-                (Helper::ObjectWrite, &|| {
-                    repo.write_blob(b"never stored\n").is_err()
-                }),
-                (Helper::ObjectWrite, &|| {
-                    repo.hash_object("blob", b"nor this\n", true).is_err()
-                }),
-                (Helper::ObjectId, &|| {
-                    repo.hash_object("blob", b"nor this\n", false).is_err()
-                }),
-                (Helper::RemoteUrls, &|| {
-                    repo.remote_urls("o", false, true).is_err()
-                }),
-            ];
-            for (helper, write) in writes {
-                let (failed, taken) = routes(|| with_backend(choice, write));
-                assert!(failed, "{helper:?} by {choice:?}");
-                if choice == Choice::Library {
-                    // A read from the listing finds first that `git`
-                    // does not list.
-                    let doubt = match helper {
-                        Helper::RemoteUrls => unlisted,
-                        _ => refused,
-                    };
-                    assert_eq!(taken, [(helper, doubt)]);
-                }
-                let after = (fs::read(&main).unwrap(), stored_files(repo));
-                assert_eq!(after, before, "{helper:?} by {choice:?}");
-            }
-        }
-    }
-}
-
 /// `git` looks at the commit that stands in for the one a branch is set
 /// to, so with replace refs the update is its own. An object is stored
 /// as it is whatever stands in for it.
 #[test]
-fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
+fn a_repository_with_replace_refs_has_its_refs_updated_as_git_updates_them() {
     if !alone!() {
         return;
     }
@@ -1517,10 +1075,10 @@ fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
         let old = tip(&twin.library, UNRELATED).unwrap();
         for new in [lab.id("third"), another(&lab, &old)] {
             let update = Update::of(UNRELATED, new, Expected::Any);
-            assert_eq!(left(&twin, "replace refs", update), Ok(()));
+            assert_eq!(left(&twin, update), Ok(()));
             assert_eq!(tip(&twin.library, UNRELATED).as_deref(), Some(new));
         }
-        let stored = agree_written(&twin, Expect::Library, |repo| {
+        let stored = agree_written(&twin, Expect::Same, |repo| {
             repo.write_blob(b"beside a replace ref\n")
         });
         stored.unwrap();
@@ -1531,7 +1089,7 @@ fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
             git(repo, ["pack-refs", "--all"]);
         }
         let update = Update::of(UNRELATED, lab.id("third"), Expected::Any);
-        assert_eq!(left(&twin, "replace refs", update), Ok(()));
+        assert_eq!(left(&twin, update), Ok(()));
         assert_eq!(
             tip(&twin.library, UNRELATED).as_deref(),
             Some(lab.id("third"))

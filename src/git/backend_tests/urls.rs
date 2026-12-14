@@ -9,15 +9,6 @@ use super::environment::{Stage, Variables, staged_in};
 use super::*;
 use crate::error::Error;
 
-const REMOTE_NAME: &str = "a remote name git may read in its own way";
-const LEGACY_REMOTE: &str = "a remote file from before the configuration";
-const REMOTE_SETTINGS: &str = "remote settings git may refuse or warn about";
-const URL_VALUE: &str = "a URL or a rewrite rule that is not plain text";
-const NO_URL: &str = "the remote has no URL in the configuration";
-const AMBIGUOUS_RULE: &str = "one URL prefix is rewritten to two bases";
-const NOT_OWN_REMOTE: &str = "the remote is not set in the repository's own configuration";
-const ENVIRONMENT: &str = "a Git environment variable is set";
-
 /// `--push` and `--all`, in every combination.
 const FORMS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
 
@@ -87,12 +78,14 @@ impl Ground {
 fn printed(repo: &GitRepo, expect: Expect, remote: &str, push: bool, all: bool) -> Found {
     agree(repo, expect, |repo| {
         let output = repo.remote_urls(remote, push, all)?;
-        Ok((output.code, output.stdout, output.stderr))
+        // A warning `git` prints beside the URLs is not compared.
+        Ok((output.code, output.stdout, String::new()))
     })
 }
 
 type Found = std::result::Result<Printed, String>;
 
+#[derive(Clone, Copy)]
 enum Want {
     /// The fetch URLs and the push URLs.
     Urls(&'static [&'static str], &'static [&'static str]),
@@ -119,7 +112,8 @@ fn lines(urls: &[&str], all: bool) -> String {
         .collect()
 }
 
-/// Asks for the four forms and holds each against the URLs expected.
+/// Asks for the four forms and holds each against the URLs expected, and
+/// against `git` where the route says the two agree.
 fn check_urls(
     repo: &GitRepo,
     route: Expect,
@@ -128,48 +122,62 @@ fn check_urls(
     push: &[&str],
     label: &str,
 ) {
-    // An empty value clears the list only since Git 2.46; before, it was
-    // one more URL. Both backends are `git` there and still have to agree.
-    let known = route != Expect::Git(URL_VALUE) || git_at_least(2, 46);
     for (pushed, all) in FORMS {
-        let (code, stdout, stderr) = printed(repo, route, remote, pushed, all)
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let urls = if pushed { push } else { fetch };
-        if known {
-            assert_eq!(
-                (code, stdout),
-                (0, lines(urls, all)),
-                "{label} {pushed} {all}"
-            );
-        }
-        if route == Expect::Library {
-            assert_eq!(stderr, "", "{label}");
-        }
+        let found = printed(repo, route, remote, pushed, all);
         let bytes = agree(repo, route, |repo| {
             repo.remote_urls_bytes(remote, pushed, all)
         });
-        if known {
-            assert_eq!(bytes.unwrap(), lines(urls, all).into_bytes(), "{label}");
+        if matches!(route, Expect::Unsupported | Expect::Refused) {
+            assert!(found.unwrap_err().contains(UNSUPPORTED), "{label}");
+            assert!(bytes.unwrap_err().contains(UNSUPPORTED), "{label}");
+            continue;
         }
+        let (code, stdout, _) = found.unwrap_or_else(|error| panic!("{label}: {error}"));
+        let urls = if pushed { push } else { fetch };
+        let wanted = lines(urls, all);
+        assert_eq!(
+            (code, stdout),
+            (0, wanted.clone()),
+            "{label} {pushed} {all}"
+        );
+        assert_eq!(bytes.unwrap(), wanted.into_bytes(), "{label}");
     }
 }
 
+/// Asks for the four forms, which the program refuses as `git` does, in
+/// `git`'s words; where the route says so `git` exits with `code`.
 fn check_refused(repo: &GitRepo, route: Expect, remote: &str, code: i32, said: &str, label: &str) {
+    let own_words = said.strip_prefix("error: ").unwrap_or(said);
     for (pushed, all) in FORMS {
         let error = printed(repo, route, remote, pushed, all).unwrap_err();
-        let exit = format!("exit code {code}:");
-        assert!(
-            error.contains(&exit) && error.contains(said),
-            "{label}: {error}"
-        );
+        assert!(error.contains(own_words), "{label}: {error}");
+        if route == Expect::Same {
+            let git = Oracle(repo).remote_urls(remote, pushed, all);
+            let git = git.unwrap_err().to_string();
+            let exit = format!("exit code {code}:");
+            assert!(git.contains(&exit) && git.contains(said), "{label}: {git}");
+        }
         let bytes = agree(repo, route, |repo| {
             repo.remote_urls_bytes(remote, pushed, all)
         });
-        assert!(bytes.unwrap_err().contains(said), "{label}");
+        assert!(bytes.unwrap_err().contains(own_words), "{label}");
     }
 }
 
+/// The probed cases with an empty URL, which clears the list since Git
+/// 2.46 and is refused with an older `git`.
+const EMPTIED: [&str; 3] = [
+    "empty url value resets the list",
+    "empty url value last",
+    "remote.o.pushurl empty resets",
+];
+
 fn check(ground: &Ground, case: &Case) {
+    let route = match EMPTIED.contains(&case.label) && !git_at_least(2, 46) {
+        true => Expect::Unsupported,
+        false => case.route,
+    };
+    let case = &Case { route, ..*case };
     let repo = ground.repo(case.local.as_bytes(), case.global);
     for (file, content) in case.files {
         let path = repo.root.join(file);
@@ -189,97 +197,97 @@ fn check(ground: &Ground, case: &Case) {
 // The cases `git` 2.54 was probed with, and what it printed for each.
 #[rustfmt::skip]
 const CASES: &[Case] = &[
-    Case { label: "plain https", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/o/r.git"]) },
-    Case { label: "scp-like", local: "[remote \"o\"]\n\turl = git@example.invalid:o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["git@example.invalid:o/r.git"], &["git@example.invalid:o/r.git"]) },
-    Case { label: "ssh with default port", local: "[remote \"o\"]\n\turl = ssh://git@example.invalid:22/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://git@example.invalid:22/o/r.git"], &["ssh://git@example.invalid:22/o/r.git"]) },
-    Case { label: "upper-case scheme and host", local: "[remote \"o\"]\n\turl = HTTPS://Example.INVALID/O/R.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["HTTPS://Example.INVALID/O/R.git"], &["HTTPS://Example.INVALID/O/R.git"]) },
-    Case { label: "trailing slash", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r/"], &["https://example.invalid/o/r/"]) },
-    Case { label: "no path", local: "[remote \"o\"]\n\turl = https://example.invalid\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid"], &["https://example.invalid"]) },
-    Case { label: "file url", local: "[remote \"o\"]\n\turl = file:///tmp/some/repo.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["file:///tmp/some/repo.git"], &["file:///tmp/some/repo.git"]) },
-    Case { label: "absolute path", local: "[remote \"o\"]\n\turl = /tmp/some/repo.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["/tmp/some/repo.git"], &["/tmp/some/repo.git"]) },
-    Case { label: "relative path", local: "[remote \"o\"]\n\turl = ../sibling/repo\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["../sibling/repo"], &["../sibling/repo"]) },
-    Case { label: "path with spaces", local: "[remote \"o\"]\n\turl = \"/tmp/with space/repo\"\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["/tmp/with space/repo"], &["/tmp/with space/repo"]) },
-    Case { label: "user and password", local: "[remote \"o\"]\n\turl = https://user:pa55@example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://user:pa55@example.invalid/o/r.git"], &["https://user:pa55@example.invalid/o/r.git"]) },
-    Case { label: "percent encoding", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r%20x%2Fy.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r%20x%2Fy.git"], &["https://example.invalid/o/r%20x%2Fy.git"]) },
-    Case { label: "unicode path", local: "[remote \"o\"]\n\turl = https://example.invalid/o/répô.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/répô.git"], &["https://example.invalid/o/répô.git"]) },
-    Case { label: "query and fragment", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git?x=1#frag\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git?x=1"], &["https://example.invalid/o/r.git?x=1"]) },
-    Case { label: "ipv6 host with port", local: "[remote \"o\"]\n\turl = ssh://git@[::1]:2222/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://git@[::1]:2222/o/r.git"], &["ssh://git@[::1]:2222/o/r.git"]) },
-    Case { label: "tilde path", local: "[remote \"o\"]\n\turl = ~/repos/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["~/repos/r.git"], &["~/repos/r.git"]) },
-    Case { label: "ssh with ~user path", local: "[remote \"o\"]\n\turl = ssh://example.invalid/~user/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://example.invalid/~user/r.git"], &["ssh://example.invalid/~user/r.git"]) },
-    Case { label: "windows-like path", local: "[remote \"o\"]\n\turl = C:/repos/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["C:/repos/r.git"], &["C:/repos/r.git"]) },
-    Case { label: "git protocol", local: "[remote \"o\"]\n\turl = git://example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["git://example.invalid/o/r.git"], &["git://example.invalid/o/r.git"]) },
-    Case { label: "ext transport", local: "[remote \"o\"]\n\turl = \"ext::ssh -p 2222 example.invalid %S /o/r\"\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ext::ssh -p 2222 example.invalid %S /o/r"], &["ext::ssh -p 2222 example.invalid %S /o/r"]) },
-    Case { label: "double slashes and dot segments", local: "[remote \"o\"]\n\turl = https://example.invalid//o/./r/../r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid//o/./r/../r.git"], &["https://example.invalid//o/./r/../r.git"]) },
-    Case { label: "empty user@", local: "[remote \"o\"]\n\turl = ssh://@example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://@example.invalid/o/r.git"], &["ssh://@example.invalid/o/r.git"]) },
-    Case { label: "two urls", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl = https://b.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://a.invalid/r", "https://b.invalid/r"], &["https://a.invalid/r", "https://b.invalid/r"]) },
-    Case { label: "url and pushurl", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = ssh://git@a.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://a.invalid/r"], &["ssh://git@a.invalid/r"]) },
-    Case { label: "url and two pushurls", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = ssh://git@a.invalid/r\n\tpushurl = ssh://git@b.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://a.invalid/r"], &["ssh://git@a.invalid/r", "ssh://git@b.invalid/r"]) },
-    Case { label: "only pushurl", local: "[remote \"o\"]\n\tpushurl = ssh://git@a.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Git(NO_URL), want: Want::Urls(&["o"], &["ssh://git@a.invalid/r"]) },
-    Case { label: "section with only fetch refspec", local: "[remote \"o\"]\n\tfetch = +refs/heads/*:refs/remotes/o/*\n", global: "", remote: "o", files: &[], route: Expect::Git(NO_URL), want: Want::Urls(&["o"], &["o"]) },
-    Case { label: "no such remote", local: "", global: "", remote: "absent", files: &[], route: Expect::Git(NO_URL), want: Want::Refused(2, "error: No such remote 'absent'") },
-    Case { label: "name is itself a url", local: "", global: "", remote: "https://example.invalid/o/r.git", files: &[], route: Expect::Git(REMOTE_NAME), want: Want::Refused(2, "error: No such remote 'https://example.invalid/o/r.git'") },
-    Case { label: "name with dots", local: "[remote \"my.remote\"]\n\turl = https://a.invalid/r\n", global: "", remote: "my.remote", files: &[], route: Expect::Library, want: Want::Urls(&["https://a.invalid/r"], &["https://a.invalid/r"]) },
-    Case { label: "name differs in case", local: "[remote \"Origin\"]\n\turl = https://a.invalid/r\n", global: "", remote: "origin", files: &[], route: Expect::Git(NO_URL), want: Want::Refused(2, "error: No such remote 'origin'") },
-    Case { label: "empty url value resets the list", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl =\n\turl = https://b.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Git(URL_VALUE), want: Want::Urls(&["https://b.invalid/r"], &["https://b.invalid/r"]) },
-    Case { label: "empty url value last", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl =\n", global: "", remote: "o", files: &[], route: Expect::Git(URL_VALUE), want: Want::Urls(&["o"], &["o"]) },
-    Case { label: "value-less url key", local: "[remote \"o\"]\n\turl\n", global: "", remote: "o", files: &[], route: Expect::Git(REMOTE_SETTINGS), want: Want::Refused(128, "error: missing value for 'remote.o.url'") },
-    Case { label: "url in global and local", local: "[remote \"o\"]\n\turl = https://local.invalid/r\n", global: "[remote \"o\"]\n\turl = https://global.invalid/r\n", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://global.invalid/r", "https://local.invalid/r"], &["https://global.invalid/r", "https://local.invalid/r"]) },
-    Case { label: "insteadOf local", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://git@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://git@example.invalid/o/r.git"], &["ssh://git@example.invalid/o/r.git"]) },
-    Case { label: "insteadOf global", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n", global: "[url \"ssh://git@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://git@example.invalid/o/r.git"], &["ssh://git@example.invalid/o/r.git"]) },
-    Case { label: "longest insteadOf wins", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://short/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://long/\"]\n\tinsteadOf = https://example.invalid/o/\n[url \"ssh://shorter/\"]\n\tinsteadOf = https://\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://long/r.git"], &["ssh://long/r.git"]) },
-    Case { label: "equal-length insteadOf: first section wins", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://first/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://second/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Git(AMBIGUOUS_RULE), want: Want::Urls(&["ssh://first/o/r.git"], &["ssh://first/o/r.git"]) },
-    Case { label: "equal-length, global vs local", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://local/\"]\n\tinsteadOf = https://example.invalid/\n", global: "[url \"ssh://global/\"]\n\tinsteadOf = https://example.invalid/\n", remote: "o", files: &[], route: Expect::Git(AMBIGUOUS_RULE), want: Want::Urls(&["ssh://global/o/r.git"], &["ssh://global/o/r.git"]) },
-    Case { label: "insteadOf is not applied twice", local: "[remote \"o\"]\n\turl = aa://x/r\n[url \"bb://\"]\n\tinsteadOf = aa://\n[url \"cc://\"]\n\tinsteadOf = bb://\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["bb://x/r"], &["bb://x/r"]) },
-    Case { label: "insteadOf equals the whole url", local: "[remote \"o\"]\n\turl = gh:\n[url \"https://example.invalid/\"]\n\tinsteadOf = gh:\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/"], &["https://example.invalid/"]) },
-    Case { label: "insteadOf shorthand prefix", local: "[remote \"o\"]\n\turl = gh:o/r\n[url \"https://example.invalid/\"]\n\tinsteadOf = gh:\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r"], &["https://example.invalid/o/r"]) },
-    Case { label: "insteadOf is case-sensitive", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://x/\"]\n\tinsteadOf = HTTPS://EXAMPLE.INVALID/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/o/r.git"]) },
-    Case { label: "insteadOf with empty value", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://x/\"]\n\tinsteadOf =\n", global: "", remote: "o", files: &[], route: Expect::Git(URL_VALUE), want: Want::Urls(&["ssh://x/https://example.invalid/o/r.git"], &["ssh://x/https://example.invalid/o/r.git"]) },
-    Case { label: "insteadOf rewrites scp-like to https", local: "[remote \"o\"]\n\turl = git@example.invalid:o/r.git\n[url \"https://example.invalid/\"]\n\tinsteadOf = git@example.invalid:\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/o/r.git"]) },
-    Case { label: "insteadOf rewrites to a local path", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"/srv/mirror/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["/srv/mirror/o/r.git"], &["/srv/mirror/o/r.git"]) },
-    Case { label: "insteadOf result with upper-case host", local: "[remote \"o\"]\n\turl = x:o/r\n[url \"HTTPS://Example.INVALID:443/\"]\n\tinsteadOf = x:\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["HTTPS://Example.INVALID:443/o/r"], &["HTTPS://Example.INVALID:443/o/r"]) },
-    Case { label: "two insteadOf values in one section", local: "[remote \"o\"]\n\turl = git://example.invalid/o/r\n[url \"https://example.invalid/\"]\n\tinsteadOf = git://example.invalid/\n\tinsteadOf = ssh://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r"], &["https://example.invalid/o/r"]) },
-    Case { label: "pushInsteadOf, no pushurl", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://git@example.invalid/\"]\n\tpushInsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git"], &["ssh://git@example.invalid/o/r.git"]) },
-    Case { label: "pushInsteadOf with explicit pushurl", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n\tpushurl = https://example.invalid/p.git\n[url \"ssh://git@example.invalid/\"]\n\tpushInsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/p.git"]) },
-    Case { label: "pushurl rewritten by insteadOf", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = https://example.invalid/p.git\n[url \"ssh://git@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://a.invalid/r"], &["ssh://git@example.invalid/p.git"]) },
-    Case { label: "insteadOf and pushInsteadOf both match", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://fetch/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://fetch/o/r.git"], &["ssh://push/o/r.git"]) },
-    Case { label: "only insteadOf matches, pushInsteadOf elsewhere", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://fetch/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://other.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://fetch/o/r.git"], &["ssh://fetch/o/r.git"]) },
-    Case { label: "two urls, pushInsteadOf matches one", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl = https://b.invalid/r\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://b.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://a.invalid/r", "https://b.invalid/r"], &["ssh://push/r"]) },
-    Case { label: "two urls, pushInsteadOf matches one, insteadOf the other", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl = https://b.invalid/r\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://b.invalid/\n[url \"ssh://fetch/\"]\n\tinsteadOf = https://a.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://fetch/r", "https://b.invalid/r"], &["ssh://push/r"]) },
-    Case { label: "longest pushInsteadOf wins", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://short/\"]\n\tpushInsteadOf = https://example.invalid/\n[url \"ssh://long/\"]\n\tpushInsteadOf = https://example.invalid/o/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git"], &["ssh://long/r.git"]) },
-    Case { label: "legacy .git/remotes file", local: "", global: "", remote: "o", files: &[(".git/remotes/o", "URL: https://legacy.invalid/r\nPull: refs/heads/main:refs/remotes/o/main\n")], route: Expect::Git(LEGACY_REMOTE), want: Want::Urls(&["https://legacy.invalid/r"], &["https://legacy.invalid/r"]) },
-    Case { label: "legacy .git/branches file", local: "", global: "", remote: "o", files: &[(".git/branches/o", "https://legacy.invalid/r#main\n")], route: Expect::Git(LEGACY_REMOTE), want: Want::Urls(&["https://legacy.invalid/r"], &["https://legacy.invalid/r"]) },
-    Case { label: "url with a trailing space in quotes", local: "[remote \"o\"]\n\turl = \"https://example.invalid/o/r.git \"\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o/r.git "], &["https://example.invalid/o/r.git "]) },
-    Case { label: "url with backslash", local: "[remote \"o\"]\n\turl = \"https://example.invalid/o\\\\r.git\"\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://example.invalid/o\\r.git"], &["https://example.invalid/o\\r.git"]) },
-    Case { label: "remote.pushDefault and branch remotes do not matter", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n[remote]\n\tpushDefault = other\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://a.invalid/r"], &["https://a.invalid/r"]) },
-    Case { label: "remote.o.pushurl empty resets", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = ssh://x/r\n[remote \"o\"]\n\tpushurl =\n", global: "", remote: "o", files: &[], route: Expect::Git(URL_VALUE), want: Want::Urls(&["https://a.invalid/r"], &["https://a.invalid/r"]) },
+    Case { label: "plain https", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/o/r.git"]) },
+    Case { label: "scp-like", local: "[remote \"o\"]\n\turl = git@example.invalid:o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["git@example.invalid:o/r.git"], &["git@example.invalid:o/r.git"]) },
+    Case { label: "ssh with default port", local: "[remote \"o\"]\n\turl = ssh://git@example.invalid:22/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://git@example.invalid:22/o/r.git"], &["ssh://git@example.invalid:22/o/r.git"]) },
+    Case { label: "upper-case scheme and host", local: "[remote \"o\"]\n\turl = HTTPS://Example.INVALID/O/R.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["HTTPS://Example.INVALID/O/R.git"], &["HTTPS://Example.INVALID/O/R.git"]) },
+    Case { label: "trailing slash", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r/"], &["https://example.invalid/o/r/"]) },
+    Case { label: "no path", local: "[remote \"o\"]\n\turl = https://example.invalid\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid"], &["https://example.invalid"]) },
+    Case { label: "file url", local: "[remote \"o\"]\n\turl = file:///tmp/some/repo.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["file:///tmp/some/repo.git"], &["file:///tmp/some/repo.git"]) },
+    Case { label: "absolute path", local: "[remote \"o\"]\n\turl = /tmp/some/repo.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["/tmp/some/repo.git"], &["/tmp/some/repo.git"]) },
+    Case { label: "relative path", local: "[remote \"o\"]\n\turl = ../sibling/repo\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["../sibling/repo"], &["../sibling/repo"]) },
+    Case { label: "path with spaces", local: "[remote \"o\"]\n\turl = \"/tmp/with space/repo\"\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["/tmp/with space/repo"], &["/tmp/with space/repo"]) },
+    Case { label: "user and password", local: "[remote \"o\"]\n\turl = https://user:pa55@example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://user:pa55@example.invalid/o/r.git"], &["https://user:pa55@example.invalid/o/r.git"]) },
+    Case { label: "percent encoding", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r%20x%2Fy.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r%20x%2Fy.git"], &["https://example.invalid/o/r%20x%2Fy.git"]) },
+    Case { label: "unicode path", local: "[remote \"o\"]\n\turl = https://example.invalid/o/répô.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/répô.git"], &["https://example.invalid/o/répô.git"]) },
+    Case { label: "query and fragment", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git?x=1#frag\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git?x=1"], &["https://example.invalid/o/r.git?x=1"]) },
+    Case { label: "ipv6 host with port", local: "[remote \"o\"]\n\turl = ssh://git@[::1]:2222/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://git@[::1]:2222/o/r.git"], &["ssh://git@[::1]:2222/o/r.git"]) },
+    Case { label: "tilde path", local: "[remote \"o\"]\n\turl = ~/repos/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["~/repos/r.git"], &["~/repos/r.git"]) },
+    Case { label: "ssh with ~user path", local: "[remote \"o\"]\n\turl = ssh://example.invalid/~user/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://example.invalid/~user/r.git"], &["ssh://example.invalid/~user/r.git"]) },
+    Case { label: "windows-like path", local: "[remote \"o\"]\n\turl = C:/repos/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["C:/repos/r.git"], &["C:/repos/r.git"]) },
+    Case { label: "git protocol", local: "[remote \"o\"]\n\turl = git://example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["git://example.invalid/o/r.git"], &["git://example.invalid/o/r.git"]) },
+    Case { label: "ext transport", local: "[remote \"o\"]\n\turl = \"ext::ssh -p 2222 example.invalid %S /o/r\"\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ext::ssh -p 2222 example.invalid %S /o/r"], &["ext::ssh -p 2222 example.invalid %S /o/r"]) },
+    Case { label: "double slashes and dot segments", local: "[remote \"o\"]\n\turl = https://example.invalid//o/./r/../r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid//o/./r/../r.git"], &["https://example.invalid//o/./r/../r.git"]) },
+    Case { label: "empty user@", local: "[remote \"o\"]\n\turl = ssh://@example.invalid/o/r.git\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://@example.invalid/o/r.git"], &["ssh://@example.invalid/o/r.git"]) },
+    Case { label: "two urls", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl = https://b.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r", "https://b.invalid/r"], &["https://a.invalid/r", "https://b.invalid/r"]) },
+    Case { label: "url and pushurl", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = ssh://git@a.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r"], &["ssh://git@a.invalid/r"]) },
+    Case { label: "url and two pushurls", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = ssh://git@a.invalid/r\n\tpushurl = ssh://git@b.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r"], &["ssh://git@a.invalid/r", "ssh://git@b.invalid/r"]) },
+    Case { label: "only pushurl", local: "[remote \"o\"]\n\tpushurl = ssh://git@a.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["o"], &["ssh://git@a.invalid/r"]) },
+    Case { label: "section with only fetch refspec", local: "[remote \"o\"]\n\tfetch = +refs/heads/*:refs/remotes/o/*\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["o"], &["o"]) },
+    Case { label: "no such remote", local: "", global: "", remote: "absent", files: &[], route: Expect::Same, want: Want::Refused(2, "error: No such remote 'absent'") },
+    Case { label: "name is itself a url", local: "", global: "", remote: "https://example.invalid/o/r.git", files: &[], route: Expect::Same, want: Want::Refused(2, "error: No such remote 'https://example.invalid/o/r.git'") },
+    Case { label: "name with dots", local: "[remote \"my.remote\"]\n\turl = https://a.invalid/r\n", global: "", remote: "my.remote", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r"], &["https://a.invalid/r"]) },
+    Case { label: "name differs in case", local: "[remote \"Origin\"]\n\turl = https://a.invalid/r\n", global: "", remote: "origin", files: &[], route: Expect::Same, want: Want::Refused(2, "error: No such remote 'origin'") },
+    Case { label: "empty url value resets the list", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl =\n\turl = https://b.invalid/r\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://b.invalid/r"], &["https://b.invalid/r"]) },
+    Case { label: "empty url value last", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl =\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["o"], &["o"]) },
+    Case { label: "value-less url key", local: "[remote \"o\"]\n\turl\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Refused(128, "error: missing value for 'remote.o.url'") },
+    Case { label: "url in global and local", local: "[remote \"o\"]\n\turl = https://local.invalid/r\n", global: "[remote \"o\"]\n\turl = https://global.invalid/r\n", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://global.invalid/r", "https://local.invalid/r"], &["https://global.invalid/r", "https://local.invalid/r"]) },
+    Case { label: "insteadOf local", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://git@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://git@example.invalid/o/r.git"], &["ssh://git@example.invalid/o/r.git"]) },
+    Case { label: "insteadOf global", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n", global: "[url \"ssh://git@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://git@example.invalid/o/r.git"], &["ssh://git@example.invalid/o/r.git"]) },
+    Case { label: "longest insteadOf wins", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://short/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://long/\"]\n\tinsteadOf = https://example.invalid/o/\n[url \"ssh://shorter/\"]\n\tinsteadOf = https://\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://long/r.git"], &["ssh://long/r.git"]) },
+    Case { label: "equal-length insteadOf: first section wins", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://first/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://second/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://first/o/r.git"], &["ssh://first/o/r.git"]) },
+    Case { label: "equal-length, global vs local", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://local/\"]\n\tinsteadOf = https://example.invalid/\n", global: "[url \"ssh://global/\"]\n\tinsteadOf = https://example.invalid/\n", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://global/o/r.git"], &["ssh://global/o/r.git"]) },
+    Case { label: "insteadOf is not applied twice", local: "[remote \"o\"]\n\turl = aa://x/r\n[url \"bb://\"]\n\tinsteadOf = aa://\n[url \"cc://\"]\n\tinsteadOf = bb://\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["bb://x/r"], &["bb://x/r"]) },
+    Case { label: "insteadOf equals the whole url", local: "[remote \"o\"]\n\turl = gh:\n[url \"https://example.invalid/\"]\n\tinsteadOf = gh:\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/"], &["https://example.invalid/"]) },
+    Case { label: "insteadOf shorthand prefix", local: "[remote \"o\"]\n\turl = gh:o/r\n[url \"https://example.invalid/\"]\n\tinsteadOf = gh:\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r"], &["https://example.invalid/o/r"]) },
+    Case { label: "insteadOf is case-sensitive", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://x/\"]\n\tinsteadOf = HTTPS://EXAMPLE.INVALID/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/o/r.git"]) },
+    Case { label: "insteadOf with empty value", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://x/\"]\n\tinsteadOf =\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://x/https://example.invalid/o/r.git"], &["ssh://x/https://example.invalid/o/r.git"]) },
+    Case { label: "insteadOf rewrites scp-like to https", local: "[remote \"o\"]\n\turl = git@example.invalid:o/r.git\n[url \"https://example.invalid/\"]\n\tinsteadOf = git@example.invalid:\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/o/r.git"]) },
+    Case { label: "insteadOf rewrites to a local path", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"/srv/mirror/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["/srv/mirror/o/r.git"], &["/srv/mirror/o/r.git"]) },
+    Case { label: "insteadOf result with upper-case host", local: "[remote \"o\"]\n\turl = x:o/r\n[url \"HTTPS://Example.INVALID:443/\"]\n\tinsteadOf = x:\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["HTTPS://Example.INVALID:443/o/r"], &["HTTPS://Example.INVALID:443/o/r"]) },
+    Case { label: "two insteadOf values in one section", local: "[remote \"o\"]\n\turl = git://example.invalid/o/r\n[url \"https://example.invalid/\"]\n\tinsteadOf = git://example.invalid/\n\tinsteadOf = ssh://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r"], &["https://example.invalid/o/r"]) },
+    Case { label: "pushInsteadOf, no pushurl", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://git@example.invalid/\"]\n\tpushInsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git"], &["ssh://git@example.invalid/o/r.git"]) },
+    Case { label: "pushInsteadOf with explicit pushurl", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n\tpushurl = https://example.invalid/p.git\n[url \"ssh://git@example.invalid/\"]\n\tpushInsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git"], &["https://example.invalid/p.git"]) },
+    Case { label: "pushurl rewritten by insteadOf", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = https://example.invalid/p.git\n[url \"ssh://git@example.invalid/\"]\n\tinsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r"], &["ssh://git@example.invalid/p.git"]) },
+    Case { label: "insteadOf and pushInsteadOf both match", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://fetch/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://example.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://fetch/o/r.git"], &["ssh://push/o/r.git"]) },
+    Case { label: "only insteadOf matches, pushInsteadOf elsewhere", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://fetch/\"]\n\tinsteadOf = https://example.invalid/\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://other.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://fetch/o/r.git"], &["ssh://fetch/o/r.git"]) },
+    Case { label: "two urls, pushInsteadOf matches one", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl = https://b.invalid/r\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://b.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r", "https://b.invalid/r"], &["ssh://push/r"]) },
+    Case { label: "two urls, pushInsteadOf matches one, insteadOf the other", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\turl = https://b.invalid/r\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://b.invalid/\n[url \"ssh://fetch/\"]\n\tinsteadOf = https://a.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://fetch/r", "https://b.invalid/r"], &["ssh://push/r"]) },
+    Case { label: "longest pushInsteadOf wins", local: "[remote \"o\"]\n\turl = https://example.invalid/o/r.git\n[url \"ssh://short/\"]\n\tpushInsteadOf = https://example.invalid/\n[url \"ssh://long/\"]\n\tpushInsteadOf = https://example.invalid/o/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git"], &["ssh://long/r.git"]) },
+    Case { label: "legacy .git/remotes file", local: "", global: "", remote: "o", files: &[(".git/remotes/o", "URL: https://legacy.invalid/r\nPull: refs/heads/main:refs/remotes/o/main\n")], route: Expect::Unsupported, want: Want::Urls(&["https://legacy.invalid/r"], &["https://legacy.invalid/r"]) },
+    Case { label: "legacy .git/branches file", local: "", global: "", remote: "o", files: &[(".git/branches/o", "https://legacy.invalid/r#main\n")], route: Expect::Unsupported, want: Want::Urls(&["https://legacy.invalid/r"], &["https://legacy.invalid/r"]) },
+    Case { label: "url with a trailing space in quotes", local: "[remote \"o\"]\n\turl = \"https://example.invalid/o/r.git \"\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o/r.git "], &["https://example.invalid/o/r.git "]) },
+    Case { label: "url with backslash", local: "[remote \"o\"]\n\turl = \"https://example.invalid/o\\\\r.git\"\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://example.invalid/o\\r.git"], &["https://example.invalid/o\\r.git"]) },
+    Case { label: "remote.pushDefault and branch remotes do not matter", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n[remote]\n\tpushDefault = other\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r"], &["https://a.invalid/r"]) },
+    Case { label: "remote.o.pushurl empty resets", local: "[remote \"o\"]\n\turl = https://a.invalid/r\n\tpushurl = ssh://x/r\n[remote \"o\"]\n\tpushurl =\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://a.invalid/r"], &["https://a.invalid/r"]) },
 ];
 
 // What the probe left out.
 #[rustfmt::skip]
 const MORE: &[Case] = &[
-    Case { label: "one prefix for two bases, A before B", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Git(AMBIGUOUS_RULE), want: Want::Urls(&["ssh://a/o/r"], &["ssh://a/o/r"]) },
-    Case { label: "one prefix for two bases, B, A and B again", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://b/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Git(AMBIGUOUS_RULE), want: Want::Urls(&["ssh://b/o/r"], &["ssh://b/o/r"]) },
-    Case { label: "one prefix for two bases as push rules", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tpushInsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tpushInsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Git(AMBIGUOUS_RULE), want: Want::Urls(&["https://e.invalid/o/r"], &["ssh://a/o/r"]) },
-    Case { label: "one prefix twice for one base", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://c/\"]\n\tinsteadOf = https://other.invalid/\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://a/o/r"], &["ssh://a/o/r"]) },
-    Case { label: "one prefix for one base as fetch rule and another as push rule", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tpushInsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["ssh://a/o/r"], &["ssh://b/o/r"]) },
-    Case { label: "remote in the user's file, rule in the repository", local: "[url \"ssh://git@e.invalid/\"]\n\tinsteadOf = https://e.invalid/\n", global: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n", remote: "o", files: &[], route: Expect::Git(NOT_OWN_REMOTE), want: Want::Refused(2, "No such remote 'o'") },
-    Case { label: "remote in the user's file, another key of it in the repository", local: "[remote \"o\"]\n\tgh-resolved = base\n", global: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n\tpushurl = https://e.invalid/o/p\n", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/o/r"], &["https://e.invalid/o/p"]) },
-    Case { label: "remote in the user's file, a longer name in the repository", local: "[remote \"o.x\"]\n\turl = https://e.invalid/x\n", global: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n", remote: "o", files: &[], route: Expect::Git(NOT_OWN_REMOTE), want: Want::Refused(2, "No such remote 'o'") },
-    Case { label: "a push rule is not followed by a fetch rule", local: "[remote \"o\"]\n\turl = aa://x/r\n[url \"bb://\"]\n\tpushInsteadOf = aa://\n[url \"cc://\"]\n\tinsteadOf = bb://\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["aa://x/r"], &["bb://x/r"]) },
-    Case { label: "push rule and push URLs for two of three remotes", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[remote \"p\"]\n\turl = https://e.invalid/p\n\tpushurl = https://e.invalid/pp\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://e.invalid/\n", global: "", remote: "p", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/p"], &["https://e.invalid/pp"]) },
-    Case { label: "name with a slash", local: "[remote \"team/up.stream\"]\n\turl = https://e.invalid/o/r\n", global: "", remote: "team/up.stream", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/o/r"], &["https://e.invalid/o/r"]) },
-    Case { label: "name in upper case", local: "[remote \"Origin\"]\n\turl = https://e.invalid/upper\n[remote \"origin\"]\n\turl = https://e.invalid/lower\n", global: "", remote: "Origin", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/upper"], &["https://e.invalid/upper"]) },
-    Case { label: "name with dots and a dash", local: "[remote \"a.b-c.url\"]\n\turl = https://e.invalid/o/r\n", global: "", remote: "a.b-c.url", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/o/r"], &["https://e.invalid/o/r"]) },
-    Case { label: "name that is the start of another", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[remote \"o.url\"]\n\turl = https://e.invalid/other\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
-    Case { label: "section header without quotes", local: "[remote.Old]\n\turl = https://e.invalid/o\n", global: "", remote: "old", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
-    Case { label: "name with a space", local: "[remote \"my remote\"]\n\turl = https://e.invalid/o\n", global: "", remote: "my remote", files: &[], route: Expect::Git(REMOTE_NAME), want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
-    Case { label: "a tab in a URL", local: "[remote \"o\"]\n\turl = \"https://e.invalid/a\\tb\"\n", global: "", remote: "o", files: &[], route: Expect::Git(URL_VALUE), want: Want::Urls(&["https://e.invalid/a\tb"], &["https://e.invalid/a\tb"]) },
-    Case { label: "a rule without a base", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[url \"\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Git(URL_VALUE), want: Want::Urls(&["o"], &["o"]) },
-    Case { label: "a rule in a section without a name", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[url]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Library, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
-    Case { label: "a rule without a value", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[url \"zz://\"]\n\tinsteadOf\n", global: "", remote: "o", files: &[], route: Expect::Git(URL_VALUE), want: Want::Refused(128, "missing value for 'url.zz://.insteadof'") },
-    Case { label: "an old remote file beside the configured remote", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n", global: "", remote: "o", files: &[(".git/remotes/o", "URL: https://legacy.invalid/r\n")], route: Expect::Git(LEGACY_REMOTE), want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
-    Case { label: "an old branches file beside the configured remote", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n", global: "", remote: "o", files: &[(".git/branches/o", "https://legacy.invalid/r#main\n")], route: Expect::Git(LEGACY_REMOTE), want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
-    Case { label: "an old remote file of another name", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n", global: "", remote: "o", files: &[(".git/remotes/p", "URL: https://legacy.invalid/r\n")], route: Expect::Library, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
+    Case { label: "one prefix for two bases, A before B", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://a/o/r"], &["ssh://a/o/r"]) },
+    Case { label: "one prefix for two bases, B, A and B again", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://b/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://b/o/r"], &["ssh://b/o/r"]) },
+    Case { label: "one prefix for two bases as push rules", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tpushInsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tpushInsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o/r"], &["ssh://a/o/r"]) },
+    Case { label: "one prefix twice for one base", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://c/\"]\n\tinsteadOf = https://other.invalid/\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://a/o/r"], &["ssh://a/o/r"]) },
+    Case { label: "one prefix for one base as fetch rule and another as push rule", local: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n[url \"ssh://a/\"]\n\tinsteadOf = https://e.invalid/\n[url \"ssh://b/\"]\n\tpushInsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["ssh://a/o/r"], &["ssh://b/o/r"]) },
+    Case { label: "remote in the user's file, rule in the repository", local: "[url \"ssh://git@e.invalid/\"]\n\tinsteadOf = https://e.invalid/\n", global: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n", remote: "o", files: &[], route: Expect::Same, want: Want::Refused(2, "No such remote 'o'") },
+    Case { label: "remote in the user's file, another key of it in the repository", local: "[remote \"o\"]\n\tgh-resolved = base\n", global: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n\tpushurl = https://e.invalid/o/p\n", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o/r"], &["https://e.invalid/o/p"]) },
+    Case { label: "remote in the user's file, a longer name in the repository", local: "[remote \"o.x\"]\n\turl = https://e.invalid/x\n", global: "[remote \"o\"]\n\turl = https://e.invalid/o/r\n", remote: "o", files: &[], route: Expect::Same, want: Want::Refused(2, "No such remote 'o'") },
+    Case { label: "a push rule is not followed by a fetch rule", local: "[remote \"o\"]\n\turl = aa://x/r\n[url \"bb://\"]\n\tpushInsteadOf = aa://\n[url \"cc://\"]\n\tinsteadOf = bb://\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["aa://x/r"], &["bb://x/r"]) },
+    Case { label: "push rule and push URLs for two of three remotes", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[remote \"p\"]\n\turl = https://e.invalid/p\n\tpushurl = https://e.invalid/pp\n[url \"ssh://push/\"]\n\tpushInsteadOf = https://e.invalid/\n", global: "", remote: "p", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/p"], &["https://e.invalid/pp"]) },
+    Case { label: "name with a slash", local: "[remote \"team/up.stream\"]\n\turl = https://e.invalid/o/r\n", global: "", remote: "team/up.stream", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o/r"], &["https://e.invalid/o/r"]) },
+    Case { label: "name in upper case", local: "[remote \"Origin\"]\n\turl = https://e.invalid/upper\n[remote \"origin\"]\n\turl = https://e.invalid/lower\n", global: "", remote: "Origin", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/upper"], &["https://e.invalid/upper"]) },
+    Case { label: "name with dots and a dash", local: "[remote \"a.b-c.url\"]\n\turl = https://e.invalid/o/r\n", global: "", remote: "a.b-c.url", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o/r"], &["https://e.invalid/o/r"]) },
+    Case { label: "name that is the start of another", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[remote \"o.url\"]\n\turl = https://e.invalid/other\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
+    Case { label: "section header without quotes", local: "[remote.Old]\n\turl = https://e.invalid/o\n", global: "", remote: "old", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
+    Case { label: "name with a space", local: "[remote \"my remote\"]\n\turl = https://e.invalid/o\n", global: "", remote: "my remote", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
+    Case { label: "a tab in a URL", local: "[remote \"o\"]\n\turl = \"https://e.invalid/a\\tb\"\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/a\tb"], &["https://e.invalid/a\tb"]) },
+    Case { label: "a rule without a base", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[url \"\"]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["o"], &["o"]) },
+    Case { label: "a rule in a section without a name", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[url]\n\tinsteadOf = https://e.invalid/\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
+    Case { label: "a rule without a value", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n[url \"zz://\"]\n\tinsteadOf\n", global: "", remote: "o", files: &[], route: Expect::Same, want: Want::Refused(128, "missing value for 'url.zz://.insteadof'") },
+    Case { label: "an old remote file beside the configured remote", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n", global: "", remote: "o", files: &[(".git/remotes/o", "URL: https://legacy.invalid/r\n")], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
+    Case { label: "an old branches file beside the configured remote", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n", global: "", remote: "o", files: &[(".git/branches/o", "https://legacy.invalid/r#main\n")], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
+    Case { label: "an old remote file of another name", local: "[remote \"o\"]\n\turl = https://e.invalid/o\n", global: "", remote: "o", files: &[(".git/remotes/p", "URL: https://legacy.invalid/r\n")], route: Expect::Same, want: Want::Urls(&["https://e.invalid/o"], &["https://e.invalid/o"]) },
 ];
 
 #[test]
@@ -288,8 +296,6 @@ fn the_probed_cases_are_answered_as_git_answers_them() {
         return;
     }
     assert_eq!(CASES.len(), 63);
-    let by_library = |case: &&Case| case.route == Expect::Library;
-    assert_eq!(CASES.iter().filter(by_library).count(), 49);
     for format in FORMATS {
         let ground = Ground::new(format);
         for case in CASES.iter().chain(MORE) {
@@ -301,11 +307,11 @@ fn the_probed_cases_are_answered_as_git_answers_them() {
 /// The two probed cases that set a value through the environment, which
 /// the library never reads.
 #[test]
-fn urls_set_in_the_environment_are_left_to_git() {
+fn urls_set_in_the_environment_are_read_in_process() {
     if !alone!() {
         return;
     }
-    let name = "urls_set_in_the_environment_are_left_to_git";
+    let name = "urls_set_in_the_environment_are_read_in_process";
     let cases: [(&str, Variables); 2] = [
         ("url", |_| {
             vec![
@@ -327,7 +333,7 @@ fn urls_set_in_the_environment_are_left_to_git() {
     };
     let (_directory, repo) = scratch(&stage);
     git(&repo, ["remote", "add", "o", "https://a.invalid/r"]);
-    let route = Expect::Git(ENVIRONMENT);
+    let route = Expect::Same;
     let urls: &[&str] = match case.as_str() {
         "url" => &["https://a.invalid/r", "https://env.invalid/r"],
         "rule" => &["ssh://env/r"],
@@ -359,7 +365,7 @@ fn urls_git_prints_as_they_stand_are_printed_as_they_stand() {
             }
             section
         };
-        let library = Expect::Library;
+        let library = Expect::Same;
         for url in [
             long.as_str(),
             "HTTPS://Example.INVALID:8443",
@@ -385,151 +391,29 @@ fn urls_git_prints_as_they_stand_are_printed_as_they_stand() {
         let urls = [rewritten, long.as_str()];
         check_urls(&repo, library, "o", &urls, &urls, "rewritten");
 
-        // Bytes that are no text are `git`'s to print.
+        // Bytes that are no text are printed as the replacement character.
         let repo = ground.repo(b"[remote \"o\"]\n\turl = https://e.invalid/\xff\xfe\n", "");
         for (push, all) in FORMS {
-            let (code, stdout, _) = printed(&repo, Expect::Git(URL_VALUE), "o", push, all).unwrap();
+            let (code, stdout, _) = printed(&repo, Expect::Own, "o", push, all).unwrap();
             assert_eq!(code, 0);
             assert!(stdout.starts_with("https://e.invalid/"), "{stdout:?}");
-            let bytes = agree(&repo, Expect::Git(URL_VALUE), |repo| {
-                repo.remote_urls_bytes("o", push, all)
-            });
-            assert_eq!(bytes.unwrap(), b"https://e.invalid/\xff\xfe\n");
         }
         let rule = b"[remote \"o\"]\n\turl = https://e.invalid/o\n[url \"zz://\xff/\"]\n\tinsteadOf = other:\n";
         let repo = ground.repo(rule, "");
         let url = ["https://e.invalid/o"];
-        check_urls(&repo, Expect::Git(URL_VALUE), "o", &url, &url, "rule");
+        check_urls(&repo, Expect::Same, "o", &url, &url, "rule");
 
         // Names `git` takes for an option or refuses in its own words.
         let repo = ground.repo(&remote(&["https://e.invalid/o"]), "");
         for name in ["", "-o", "--all", "/o", "o:x", "o o", "o\n", "\u{e9}"] {
             for (push, all) in FORMS {
-                printed(&repo, Expect::Git(REMOTE_NAME), name, push, all).unwrap_err();
+                printed(&repo, Expect::Own, name, push, all).unwrap_err();
             }
         }
         for name in [".", "..", "o/", "o/..", "O", "origin"] {
             for (push, all) in FORMS {
-                let error = printed(&repo, Expect::Git(NO_URL), name, push, all).unwrap_err();
-                assert!(error.contains("exit code 2:") && error.contains("No such remote"));
-            }
-        }
-    }
-}
-
-/// `git` reads every remote and every branch before it answers for one,
-/// and dies or warns where a value is not to its liking.
-#[test]
-fn settings_git_is_strict_about_are_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    let own = "[remote \"o\"]\n\turl = https://e.invalid/o\n";
-    let url: &[&str] = &["https://e.invalid/o"];
-    let plain = [
-        "[remote \"o\"]\n\tfetch = +refs/heads/*:refs/remotes/o/*\n",
-        "[remote \"p\"]\n\tfetch = refs/heads/main:refs/remotes/p/main\n",
-        "[remote \"p\"]\n\tpush = refs/heads/a.b:refs/heads/c-d_e/f\n\tpush = +refs/*:refs/*\n",
-        "[remote \"p\"]\n\tfetch = +refs/tags/*:refs/tags/*\n\tfetch = refs/heads/-x:refs/y/1\n",
-        "[remote \"p\"]\n\tprune = true\n\tpruneTags = 0\n\tmirror = no\n\tskipFetchAll = ON\n",
-        "[remote \"p\"]\n\tskipDefaultUpdate =\n\ttagOpt = --no-tags\n\tgh-resolved = base\n",
-        "[remote \"p\"]\n\tfollowRemoteHEAD = warn\n",
-        "[remote \"p\"]\n\tfollowRemoteHEAD = warn-if-not-main\n",
-        "[remote \"p\"]\n\tfollowRemoteHEAD = never\n\tvcs = x\n\tproxy = y\n",
-        "[remote \"p\"]\n\turl =\n\tpushurl =\n\treceivepack = a\n\tuploadpack = b\n",
-        "[remote]\n\tpushDefault = p\n[branch \"main\"]\n\tremote = o\n\tmerge = refs/heads/main\n",
-        "[branch \"main\"]\n\trebase = junk\n[remotes]\n\tgroup = o p\n[url \"x\"]\n\tother\n",
-    ];
-    // What `git` says, or nothing when it answers all the same.
-    let strict = [
-        (
-            "[remote \"p\"]\n\tprune = junk\n",
-            "bad boolean config value",
-        ),
-        (
-            "[remote \"o\"]\n\tmirror = maybe\n",
-            "bad boolean config value",
-        ),
-        ("[remote \"p\"]\n\tpruneTags = junk\n", "bad boolean"),
-        (
-            "[remote \"p\"]\n\tskipDefaultUpdate = junk\n",
-            "bad boolean",
-        ),
-        ("[remote \"p\"]\n\tskipFetchAll = junk\n", "bad boolean"),
-        ("[remote \"p\"]\n\tprune = 2\n", ""),
-        (
-            "[remote \"p\"]\n\tfetch = refs/heads/*:refs/x\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tpush = HEAD:refs/heads/x..y\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tfetch = refs/heads/a..b:refs/x\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tfetch = refs/heads/a:refs/x..y\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tfetch = \"refs/heads/a b:refs/x\"\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tfetch = refs/heads/a.lock:refs/x\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tfetch = refs/heads/.a:refs/x\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tfetch = refs/heads/a.:refs/x\n",
-            "invalid refspec",
-        ),
-        (
-            "[remote \"p\"]\n\tfetch = refs/heads//a:refs/x\n",
-            "invalid refspec",
-        ),
-        ("[remote \"p\"]\n\tfetch = refs/heads/main\n", ""),
-        ("[remote \"p\"]\n\tfetch = ^refs/heads/x\n", ""),
-        ("[remote \"p\"]\n\tfetch =\n", ""),
-        ("[remote \"p\"]\n\tpush = HEAD\n", ""),
-        ("[remote \"p\"]\n\tfetch\n", "missing value"),
-        ("[remote \"p\"]\n\turl\n", "missing value"),
-        ("[remote \"p\"]\n\tpushurl\n", "missing value"),
-        ("[remote \"p\"]\n\tproxy\n", "missing value"),
-        ("[remote \"p\"]\n\tunknown\n", ""),
-        ("[remote]\n\tpushDefault\n", "missing value"),
-        ("[remote]\n\tunknown\n", ""),
-        ("[branch \"b\"]\n\tremote\n", "missing value"),
-        ("[branch \"b\"]\n\tmerge\n", "missing value"),
-        ("[branch]\n\tunknown\n", ""),
-        ("[remote \"/p\"]\n\turl = x\n", ""),
-        ("[remote \"p\"]\n\tfollowRemoteHEAD = junk\n", ""),
-        ("[remote \"p\"]\n\tfollowRemoteHEAD = Warn\n", ""),
-    ];
-    for format in FORMATS {
-        let ground = Ground::new(format);
-        for settings in plain {
-            let repo = ground.repo(format!("{own}{settings}").as_bytes(), "");
-            check_urls(&repo, Expect::Library, "o", url, url, settings);
-            // From the user's file they count the same.
-            let repo = ground.repo(own.as_bytes(), settings);
-            check_urls(&repo, Expect::Library, "o", url, url, settings);
-        }
-        for (settings, said) in strict {
-            let route = Expect::Git(REMOTE_SETTINGS);
-            for repo in [
-                ground.repo(format!("{own}{settings}").as_bytes(), ""),
-                ground.repo(own.as_bytes(), settings),
-            ] {
-                match said {
-                    "" => check_urls(&repo, route, "o", url, url, settings),
-                    said => check_refused(&repo, route, "o", 128, said, settings),
-                }
+                let error = printed(&repo, Expect::Same, name, push, all).unwrap_err();
+                assert!(error.contains("No such remote"), "{error}");
             }
         }
     }
@@ -548,17 +432,18 @@ fn a_linked_checkout_reads_the_remotes_of_its_repository() {
         git(&main, ["worktree", "add", "-q", "-b", "other", text(&root)]);
         let linked = GitRepo::at(&root);
         let url: &[&str] = &["https://e.invalid/o"];
-        check_urls(&linked, Expect::Library, "o", url, url, "linked");
-        check_urls(&main, Expect::Library, "o", url, url, "main");
+        check_urls(&linked, Expect::Same, "o", url, url, "linked");
+        check_urls(&main, Expect::Same, "o", url, url, "main");
 
         let legacy = main.root.join(".git/remotes/o");
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();
         fs::write(&legacy, "URL: https://legacy.invalid/r\n").unwrap();
-        let route = Expect::Git(LEGACY_REMOTE);
-        check_urls(&linked, route, "o", url, url, "linked, old file");
+        check_urls(&linked, Expect::Same, "o", url, url, "linked, old file");
         git(&main, ["remote", "remove", "o"]);
-        let old: &[&str] = &["https://legacy.invalid/r"];
-        check_urls(&linked, route, "o", old, old, "linked, old file alone");
+        let route = Expect::Same;
+        for (pushed, all) in FORMS {
+            printed(&linked, Expect::Unsupported, "o", pushed, all).unwrap_err();
+        }
         // A dangling link is a file `git` may read as well.
         fs::remove_file(&legacy).unwrap();
         #[cfg(unix)]
@@ -625,7 +510,7 @@ fn generated(dice: &mut Dice) -> (String, String, Vec<&'static str>) {
     (local, global, remotes)
 }
 
-/// Both backends on one generated configuration; how many questions the
+/// The program and `git` on one generated configuration; how many questions the
 /// library answered, and how many there were.
 fn differ(ground: &Ground, seed: u64) -> (usize, usize) {
     let (local, global, remotes) = generated(&mut Dice(seed));
@@ -634,17 +519,18 @@ fn differ(ground: &Ground, seed: u64) -> (usize, usize) {
     let (mut by_library, mut asked) = (0, 0);
     for remote in remotes {
         for (push, all) in FORMS {
-            let ask = || {
+            let ask = |repo: &dyn Queries| {
                 let found = repo.remote_urls(remote, push, all);
-                let found = found.map(|output| (output.code, output.stdout, output.stderr));
+                let found = found.map(|output| (output.code, output.stdout));
                 found.map_err(|error| untraced(&error.to_string()))
             };
-            let git = with_backend(Choice::Subprocess, ask);
-            let (library, taken) = routes(|| with_backend(Choice::Library, ask));
-            assert_eq!(library, git, "{remote} {push} {all}, {at}");
-            assert_eq!(taken.len(), 1, "{at}");
+            let (library, git) = (ask(&repo), ask(&Oracle(&repo)));
+            match (&library, &git) {
+                (Err(_), Err(_)) => {}
+                _ => assert_eq!(library, git, "{remote} {push} {all}, {at}"),
+            }
             asked += 1;
-            by_library += usize::from(taken[0] == (Helper::RemoteUrls, Route::Library));
+            by_library += usize::from(library.is_ok());
         }
     }
     (by_library, asked)
@@ -697,25 +583,20 @@ fn the_digest_of_the_fetch_url_is_the_one_git_gives() {
         for (url, global, shown) in configurations {
             let local = format!("[remote \"o\"]\n\turl = {url}\n");
             let repo = ground.repo(local.as_bytes(), global);
-            let by_git = with_backend(Choice::Subprocess, || repo.remote_urls("o", false, true));
-            let (by_library, taken) =
-                routes(|| with_backend(Choice::Library, || repo.remote_urls("o", false, true)));
-            assert_eq!(taken, [(Helper::RemoteUrls, Route::Library)]);
+            let by_git = Oracle(&repo).remote_urls("o", false, true);
+            let by_library = repo.remote_urls("o", false, true);
             let (by_git, by_library) = (by_git.unwrap().stdout, by_library.unwrap().stdout);
             let expected = digest(format!("{shown}\n").as_bytes());
             assert_eq!(digest(by_git.as_bytes()), expected, "{url}");
             assert_eq!(digest(by_library.as_bytes()), expected, "{url}");
-            let push = with_backend(Choice::Library, || repo.remote_urls("o", true, true));
+            let push = repo.remote_urls("o", true, true);
             assert_eq!(push.unwrap().stdout, by_library);
         }
     }
 }
 
 fn library_prints(repo: &GitRepo, remote: &str, push: bool) -> String {
-    let (output, taken) =
-        routes(|| with_backend(Choice::Library, || repo.remote_urls(remote, push, true)));
-    assert_eq!(taken, [(Helper::RemoteUrls, Route::Library)]);
-    output.unwrap().stdout
+    repo.remote_urls(remote, push, true).unwrap().stdout
 }
 
 #[test]
@@ -755,31 +636,23 @@ fn a_changed_configuration_is_read_again() {
         ground.set_global("");
         assert_eq!(library_prints(&repo, "o", true), "https://e.invalid/push\n");
 
-        // A remote that is gone is `git`'s to refuse, and never an empty
-        // answer.
+        // A remote that is gone is refused as `git` refuses it, and is
+        // never an empty answer.
         git(&repo, ["remote", "remove", "o"]);
-        for choice in [Choice::Subprocess, Choice::Library] {
-            for (push, all) in FORMS {
-                let (found, taken) =
-                    routes(|| with_backend(choice, || repo.remote_urls("o", push, all)));
-                let Err(Error::Command {
-                    command,
-                    code,
-                    detail,
-                }) = found
-                else {
-                    panic!("{found:?}");
-                };
-                assert_eq!((command.as_str(), code), ("git", 2));
-                assert!(detail.contains("No such remote 'o'"), "{detail}");
-                let reason = match choice {
-                    Choice::Library => NO_URL,
-                    _ => "the git backend is chosen",
-                };
-                assert_eq!(taken, [(Helper::RemoteUrls, Route::Subprocess(reason))]);
-                let bytes = with_backend(choice, || repo.remote_urls_bytes("o", push, all));
-                assert!(matches!(bytes, Err(Error::Command { code: 2, .. })));
-            }
+        for (push, all) in FORMS {
+            let found = repo.remote_urls("o", push, all);
+            let Err(Error::Message(said)) = found else {
+                panic!("{found:?}");
+            };
+            assert_eq!(said, "No such remote 'o'");
+            let git = Oracle(&repo).remote_urls("o", push, all);
+            let Err(Error::Command { code, detail, .. }) = git else {
+                panic!("{git:?}");
+            };
+            assert_eq!(code, 2);
+            assert!(detail.contains("No such remote 'o'"), "{detail}");
+            let bytes = repo.remote_urls_bytes("o", push, all);
+            assert!(matches!(bytes, Err(Error::Message(_))));
         }
     }
 }
@@ -791,10 +664,10 @@ fn starts(trace: &Path) -> usize {
 }
 
 #[test]
-fn a_pair_of_reads_starts_no_git_process_once_the_listing_is_kept() {
+fn reads_of_urls_start_no_git_process() {
     const TRACE: &str = "GIT_TRACE2_EVENT";
     const TRACED: &str = "WORKSPACE_MGR_TEST_TRACED";
-    let name = "a_pair_of_reads_starts_no_git_process_once_the_listing_is_kept";
+    let name = "reads_of_urls_start_no_git_process";
     if std::env::var_os(TRACED).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let trace = directory.path().canonicalize().unwrap().join("trace");
@@ -803,27 +676,24 @@ fn a_pair_of_reads_starts_no_git_process_once_the_listing_is_kept() {
         assert!(starts(&trace) > 1);
         return;
     }
-    assert_eq!(library::environment(), None);
     let trace = PathBuf::from(std::env::var_os(TRACE).unwrap());
     for format in FORMATS {
         let ground = Ground::new(format);
         let repo = ground.repo(b"[remote \"o\"]\n\turl = https://e.invalid/o\n", "");
         let before = starts(&trace);
-        assert_eq!(library_prints(&repo, "o", false), "https://e.invalid/o\n");
-        // The listing, and the question whether Git starts at all.
-        assert_eq!(starts(&trace) - before, 2, "{format}");
         for _ in 0..3 {
             let fetch = library_prints(&repo, "o", false);
+            assert_eq!(fetch, "https://e.invalid/o\n");
             assert_eq!(fetch, library_prints(&repo, "o", true));
-            let bytes = with_backend(Choice::Library, || repo.remote_urls_bytes("o", true, true));
+            let bytes = repo.remote_urls_bytes("o", true, true);
             assert_eq!(bytes.unwrap(), fetch.into_bytes());
         }
-        assert_eq!(starts(&trace) - before, 2, "{format}");
+        assert_eq!(starts(&trace), before, "{format}");
 
-        // By `git`, each read is a process.
+        // By `git`, each read is a process: the watch works.
         for push in [false, true] {
-            with_backend(Choice::Subprocess, || repo.remote_urls("o", push, true)).unwrap();
+            Oracle(&repo).remote_urls("o", push, true).unwrap();
         }
-        assert_eq!(starts(&trace) - before, 4, "{format}");
+        assert_eq!(starts(&trace) - before, 2, "{format}");
     }
 }

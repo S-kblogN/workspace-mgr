@@ -10,12 +10,6 @@ use super::written::{Form, Twin, agree_written, snapshot};
 use super::*;
 use crate::archive_git_control;
 
-const CHECKED_INPUT: &str = "an object git checks before it takes it";
-const STORED_ELSEWHERE: &str = "the object is in a pack or in a borrowed store";
-const UNWRITTEN: &str = "the library cannot write the object";
-const SYNCED: &str = "files are synced by configuration";
-const STORE: &str = "the object or ref store is configured";
-const ENVIRONMENT: &str = "a Git environment variable is set";
 const IDENT: &str = "workspace-mgr <archive-control@workspace-mgr.invalid> 0 +0000";
 
 fn stored(repo: &GitRepo, kind: &str, id: &str) -> Vec<u8> {
@@ -121,7 +115,7 @@ fn ids_are_computed_as_git_hashes() {
         let before = count(&lab.repo);
         for (name, kind, bytes) in inputs(&lab.repo) {
             let at = format!("{format} {name}");
-            let id = agree(&lab.repo, Expect::Library, |repo| {
+            let id = agree(&lab.repo, Expect::Same, |repo| {
                 repo.hash_object(kind, &bytes, false)
             })
             .unwrap();
@@ -134,8 +128,8 @@ fn ids_are_computed_as_git_hashes() {
             }
         }
         let body = "{\"receipt\":true}";
-        let ids = agree(&lab.repo, Expect::Library, |repo| {
-            archive_git_control::object_ids(&repo.root, body, false)
+        let ids = agree(&lab.repo, Expect::Same, |repo| {
+            archive_git_control::object_ids(repo.root(), body, false)
         })
         .unwrap();
         assert!(!has(&lab.repo, &ids.commit) && !has(&lab.repo, &ids.legacy_blob));
@@ -174,19 +168,17 @@ fn objects_are_written_as_git_writes_them() {
         let (_directory, twin) = fresh(format);
         for (name, kind, bytes) in inputs(&twin.git) {
             let at = format!("{format} {name}");
-            let id = agree_written(&twin, Expect::Library, |repo| {
+            let id = agree_written(&twin, Expect::Same, |repo| {
                 repo.hash_object(kind, &bytes, true)
             })
             .unwrap_or_else(|error| panic!("{at}: {error}"));
             for repo in twin.both() {
                 assert_eq!(stored(repo, kind, &id), bytes, "{at}");
             }
-            let predicted = with_backend(Choice::Subprocess, || {
-                twin.git.hash_object(kind, &bytes, false)
-            });
+            let predicted = Oracle(&twin.git).hash_object(kind, &bytes, false);
             assert_eq!(predicted.unwrap(), id, "{at}");
         }
-        let through_blob = agree_written(&twin, Expect::Library, |repo| {
+        let through_blob = agree_written(&twin, Expect::Same, |repo| {
             repo.write_blob(b"written as a configuration file\n")
         })
         .unwrap();
@@ -196,8 +188,8 @@ fn objects_are_written_as_git_writes_them() {
         }
 
         let body = format!("{{\"receipt\":\"{}\"}}", "x".repeat(100_000));
-        let ids = agree_written(&twin, Expect::Library, |repo| {
-            archive_git_control::object_ids(&repo.root, &body, true)
+        let ids = agree_written(&twin, Expect::Same, |repo| {
+            archive_git_control::object_ids(repo.root(), &body, true)
         })
         .unwrap();
         for repo in twin.both() {
@@ -222,12 +214,12 @@ fn an_envelope_is_written_once_and_found_again() {
     for format in FORMATS {
         let (_directory, twin) = fresh(format);
         for body in ["{}", "", "\u{e4}\r\n\u{0}"] {
-            let ids = agree_written(&twin, Expect::Library, |repo| {
-                archive_git_control::object_ids(&repo.root, body, true)
+            let ids = agree_written(&twin, Expect::Same, |repo| {
+                archive_git_control::object_ids(repo.root(), body, true)
             })
             .unwrap();
-            let again = agree_written(&twin, Expect::Library, |repo| {
-                archive_git_control::object_ids(&repo.root, body, true)
+            let again = agree_written(&twin, Expect::Same, |repo| {
+                archive_git_control::object_ids(repo.root(), body, true)
             });
             assert_eq!(again, Ok(ids));
         }
@@ -255,7 +247,7 @@ fn objects_are_written_in_every_form_of_repository() {
         ] {
             let twin = Twin::of(&lab, &format!("twin-{name}"), form);
             let content = format!("new in {name}\n");
-            let id = agree_written(&twin, Expect::Library, |repo| {
+            let id = agree_written(&twin, Expect::Same, |repo| {
                 repo.write_blob(content.as_bytes())
             })
             .unwrap_or_else(|error| panic!("{format} {name}: {error}"));
@@ -292,7 +284,7 @@ fn a_shared_repository_gets_the_modes_git_gives() {
             let at = format!("{format} {shared:?}");
             // `agree_written` compares the mode of each new file and of
             // the directory it is in.
-            let id = agree_written(&twin, Expect::Library, |repo| {
+            let id = agree_written(&twin, Expect::Same, |repo| {
                 repo.hash_object("blob", b"shared\n", true)
             })
             .unwrap_or_else(|error| panic!("{at}: {error}"));
@@ -308,7 +300,7 @@ fn a_shared_repository_gets_the_modes_git_gives() {
 /// `git` writes a blob above a size it is configured with into a pack; the
 /// library stays far below the default of that size.
 #[test]
-fn a_large_object_is_left_to_git() {
+fn a_large_object_is_read_in_process() {
     if !alone!() {
         return;
     }
@@ -317,12 +309,12 @@ fn a_large_object_is_left_to_git() {
     for format in FORMATS {
         let (_directory, twin) = fresh(format);
         content.truncate(LIMIT);
-        let largest = agree_written(&twin, Expect::Library, |repo| repo.write_blob(&content));
+        let largest = agree_written(&twin, Expect::Same, |repo| repo.write_blob(&content));
         content.push(b'\n');
-        let doubt = Expect::Git("a large object to write");
+        let doubt = Expect::Same;
         let larger = agree_written(&twin, doubt, |repo| repo.write_blob(&content));
         assert!(largest.is_ok() && larger.is_ok() && largest != larger);
-        let named = agree_written(&twin, Expect::Library, |repo| {
+        let named = agree_written(&twin, Expect::Same, |repo| {
             repo.hash_object("blob", &content, false)
         });
         assert_eq!(named, larger);
@@ -370,7 +362,7 @@ fn an_object_that_is_there_is_freshened_and_not_rewritten() {
         let tree_id = twin
             .both()
             .map(|repo| git_fed(repo, &["hash-object", "-w", "-t", "tree", "--stdin"], &tree));
-        type Write<'a> = Box<dyn Fn(&GitRepo) -> Result<String> + 'a>;
+        type Write<'a> = Box<dyn Fn(&dyn Queries) -> Result<String> + 'a>;
         let writes: [(&str, &str, Write); 3] = [
             (
                 "hash_object",
@@ -394,7 +386,7 @@ fn an_object_that_is_there_is_freshened_and_not_rewritten() {
             let old = files.each_ref().map(|file| set_back(file));
             let inodes = files.each_ref().map(|file| inode(file));
             let started = SystemTime::now() - Duration::from_secs(2);
-            let written = agree_written(&twin, Expect::Library, &write);
+            let written = agree_written(&twin, Expect::Same, &write);
             assert_eq!(written.as_deref(), Ok(id), "{at}");
             for (file, (old, inode_before)) in files.iter().zip(old.into_iter().zip(inodes)) {
                 assert_eq!(inode(file), inode_before, "{at}");
@@ -407,42 +399,12 @@ fn an_object_that_is_there_is_freshened_and_not_rewritten() {
     }
 }
 
-/// `git` looks for the file of an object and not into it. What it then
-/// says of a file that holds something else is not for the library to say.
 #[test]
-fn a_file_that_does_not_hold_the_object_is_left_to_git() {
+fn an_object_stored_elsewhere_is_read_in_process() {
     if !alone!() {
         return;
     }
-    for format in FORMATS {
-        let (_directory, twin) = fresh(format);
-        let [id, _] = twin.both().map(|repo| write_blob(repo, b"kept\n"));
-        let [other, _] = twin.both().map(|repo| write_blob(repo, b"another\n"));
-        let replace = |content: &dyn Fn(&GitRepo) -> Vec<u8>| {
-            for repo in twin.both() {
-                let file = object_file(repo, &id);
-                let content = content(repo);
-                fs::remove_file(&file).unwrap();
-                fs::write(&file, content).unwrap();
-            }
-        };
-        replace(&|_| b"no object".to_vec());
-        let doubt = Expect::Git("the library reported an error");
-        let written = agree_written(&twin, doubt, |repo| repo.write_blob(b"kept\n"));
-        assert_eq!(written.as_deref(), Ok(id.as_str()), "{format}");
-        replace(&|repo| fs::read(object_file(repo, &other)).unwrap());
-        let doubt = Expect::Git("a damaged loose object");
-        let written = agree_written(&twin, doubt, |repo| repo.write_blob(b"kept\n"));
-        assert_eq!(written.as_deref(), Ok(id.as_str()), "{format}");
-    }
-}
-
-#[test]
-fn an_object_stored_elsewhere_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    let elsewhere = Expect::Git(STORED_ELSEWHERE);
+    let elsewhere = Expect::Same;
     for format in FORMATS {
         let lab = Lab::new(format);
         let blob = lab.id("blob");
@@ -461,7 +423,7 @@ fn an_object_stored_elsewhere_is_left_to_git() {
             assert!(!object_file(repo, blob).exists(), "{format}");
         }
         // The id alone needs no look at the store.
-        let id = agree_written(&packed, Expect::Library, |repo| {
+        let id = agree_written(&packed, Expect::Same, |repo| {
             repo.hash_object("blob", b"content\n", false)
         });
         assert_eq!(id.as_deref(), Ok(blob));
@@ -503,197 +465,10 @@ fn an_object_stored_elsewhere_is_left_to_git() {
         for repo in shared.both() {
             assert!(!object_file(repo, blob).exists(), "{format}");
         }
-        let new = agree_written(&shared, Expect::Library, |repo| repo.write_blob(b"new\n"));
+        let new = agree_written(&shared, Expect::Same, |repo| repo.write_blob(b"new\n"));
         for repo in shared.both() {
             assert!(object_file(repo, new.as_deref().unwrap()).is_file());
         }
-    }
-}
-
-/// `git` checks a tree and a commit before it hashes them; what it makes
-/// of any but the one plain shape of each is its own answer.
-#[test]
-fn objects_git_would_check_are_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let (_directory, twin) = fresh(format);
-        let hex = hex_length(format);
-        let id = "1234567890".repeat(7)[..hex].to_owned();
-        let other = "a".repeat(if hex == 40 { 64 } else { 40 });
-        let zero = "0".repeat(hex);
-        let name = "file.txt";
-        let mut two = tree_of(&[("100644", "a", &id)]);
-        two.extend(tree_of(&[("100644", "b", &id)]));
-        let mut trailing = tree_of(&[("100644", name, &id)]);
-        trailing.push(b'\n');
-        let commit = |text: String| text.into_bytes();
-        let plain = String::from_utf8(commit_of(&id, IDENT, IDENT, "message\n")).unwrap();
-        // Whether `git` refuses it, the kind and the bytes.
-        let shapes: Vec<(&str, bool, &str, Vec<u8>)> = vec![
-            ("no tree", true, "tree", b"not a tree".to_vec()),
-            ("empty tree", false, "tree", Vec::new()),
-            ("directory", false, "tree", tree_of(&[("40000", name, &id)])),
-            (
-                "padded mode",
-                true,
-                "tree",
-                tree_of(&[("040000", name, &id)]),
-            ),
-            (
-                "executable",
-                false,
-                "tree",
-                tree_of(&[("100755", name, &id)]),
-            ),
-            ("link", false, "tree", tree_of(&[("120000", name, &id)])),
-            ("two entries", false, "tree", two),
-            ("trailing byte", true, "tree", trailing),
-            ("slash", true, "tree", tree_of(&[("100644", "a/b", &id)])),
-            ("dot", false, "tree", tree_of(&[("100644", ".hidden", &id)])),
-            ("dot git", true, "tree", tree_of(&[("100644", ".git", &id)])),
-            ("space", false, "tree", tree_of(&[("100644", "a b", &id)])),
-            ("no name", true, "tree", tree_of(&[("100644", "", &id)])),
-            ("zero id", true, "tree", tree_of(&[("100644", name, &zero)])),
-            (
-                "other length",
-                true,
-                "tree",
-                tree_of(&[("100644", name, &other)]),
-            ),
-            (
-                "parent",
-                false,
-                "commit",
-                commit(plain.replacen('\n', &format!("\nparent {id}\n"), 1)),
-            ),
-            (
-                "bad tree",
-                true,
-                "commit",
-                commit(plain.replacen(&id, &id[1..], 1)),
-            ),
-            (
-                "upper tree",
-                false,
-                "commit",
-                commit(plain.replacen(&id, &id.replace('1', "A"), 1)),
-            ),
-            (
-                "padded date",
-                true,
-                "commit",
-                commit(plain.replace("> 0 +", "> 01 +")),
-            ),
-            (
-                "no date",
-                true,
-                "commit",
-                commit(plain.replace("> 0 +", ">  +")),
-            ),
-            (
-                "short zone",
-                true,
-                "commit",
-                commit(plain.replace("+0000", "+000")),
-            ),
-            (
-                "angle",
-                true,
-                "commit",
-                commit(plain.replace("workspace-mgr <", "work<space <")),
-            ),
-            (
-                "no name",
-                false,
-                "commit",
-                commit(plain.replace("workspace-mgr <", " <")),
-            ),
-            (
-                "outer space",
-                false,
-                "commit",
-                commit(plain.replace("workspace-mgr <", "ws  <")),
-            ),
-            (
-                "no email",
-                false,
-                "commit",
-                commit(plain.replace("archive-control@workspace-mgr.invalid", "")),
-            ),
-            (
-                "no author",
-                true,
-                "commit",
-                commit(plain.replace("author ", "auth ")),
-            ),
-            (
-                "no blank line",
-                false,
-                "commit",
-                commit(plain.replace("\n\n", "\n")),
-            ),
-            (
-                "no committer",
-                true,
-                "commit",
-                commit(plain.replacen("committer ", "committed ", 1)),
-            ),
-            (
-                "encoding",
-                false,
-                "commit",
-                commit(plain.replace("\n\n", "\nencoding latin1\n\n")),
-            ),
-            (
-                "nul",
-                true,
-                "commit",
-                commit(plain.replace("message", "mess\0age")),
-            ),
-            // The committer alone is not the plain one.
-            (
-                "committer angle",
-                true,
-                "commit",
-                commit_of(&id, IDENT, &IDENT.replace("mgr <", "m<gr <"), "message\n"),
-            ),
-            (
-                "committer outer space",
-                false,
-                "commit",
-                commit_of(&id, IDENT, &IDENT.replace("mgr <", "mgr  <"), "message\n"),
-            ),
-            (
-                "committer date",
-                true,
-                "commit",
-                commit_of(&id, IDENT, &IDENT.replace("> 0 +", "> 01 +"), "message\n"),
-            ),
-            ("no commit", true, "commit", b"not a commit".to_vec()),
-            ("tag", true, "tag", b"not a tag".to_vec()),
-            ("bogus", true, "bogus", b"content\n".to_vec()),
-            ("empty kind", true, "", b"content\n".to_vec()),
-            ("upper kind", true, "Blob", b"content\n".to_vec()),
-        ];
-        // Since Git 2.40 `hash-object` checks an object as `fsck` does;
-        // before, it took more. Whichever `git` it is, both leave it the
-        // input and the same state.
-        let checked = git_at_least(2, 40);
-        let mut wrong = Vec::new();
-        for (shape, refused, kind, bytes) in shapes {
-            for write in [false, true] {
-                let at = format!("{format} {shape} write={write}");
-                let answer = agree_written(&twin, Expect::Git(CHECKED_INPUT), |repo| {
-                    repo.hash_object(kind, &bytes, write)
-                });
-                if checked && answer.is_err() != refused {
-                    wrong.push(format!("{at}: {answer:?}"));
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
 
@@ -702,7 +477,7 @@ fn written_and_named(twin: &Twin, expect: Expect, content: &[u8]) {
     let through_blob = agree_written(twin, expect, |repo| repo.write_blob(content));
     assert_eq!(through_blob, written);
     // The id alone depends on no setting.
-    let named = agree_written(twin, Expect::Library, |repo| {
+    let named = agree_written(twin, Expect::Same, |repo| {
         repo.hash_object("blob", content, false)
     });
     assert_eq!(named, written);
@@ -723,25 +498,25 @@ fn home(stage: &Stage, name: &str, content: &str) -> String {
     text(&home).to_owned()
 }
 
-const SETTINGS: [(&str, &str, &str); 5] = [
-    ("core.fsync", "loose-object", SYNCED),
-    ("core.fsyncObjectFiles", "true", SYNCED),
-    ("core.fsyncMethod", "batch", SYNCED),
-    ("core.bigFileThreshold", "1", STORE),
-    ("core.sharedRepository", "group", STORE),
+const SETTINGS: [(&str, &str); 5] = [
+    ("core.fsync", "loose-object"),
+    ("core.fsyncObjectFiles", "true"),
+    ("core.fsyncMethod", "batch"),
+    ("core.bigFileThreshold", "1"),
+    ("core.sharedRepository", "group"),
 ];
 
-/// Where `git` syncs what it writes, or packs it, the library writes
-/// nothing; and how a shared repository is set up is read from its own
-/// file only.
+/// Where `git` syncs what it writes, or packs it, the library writes a
+/// loose object of the same id all the same; how a shared repository is
+/// set up is read from its own file only, as `git` reads it.
 #[test]
-fn settings_that_change_a_write_leave_it_to_git() {
+fn settings_that_change_how_git_writes_an_object_are_read() {
     if !alone!() {
         return;
     }
-    let name = "settings_that_change_a_write_leave_it_to_git";
+    let name = "settings_that_change_how_git_writes_an_object_are_read";
     fn global(stage: &Stage, setting: usize) -> Vec<(&'static str, String)> {
-        let (key, value, _) = SETTINGS[setting];
+        let (key, value) = SETTINGS[setting];
         let (section, variable) = key.split_once('.').unwrap();
         let content = format!("[{section}]\n\t{variable} = {value}\n");
         vec![("HOME", home(stage, variable, &content))]
@@ -759,8 +534,8 @@ fn settings_that_change_a_write_leave_it_to_git() {
     };
     if case == "local" {
         let (_directory, twin) = scratch(&stage);
-        written_and_named(&twin, Expect::Library, b"before any setting\n");
-        for (setting, (key, value, doubt)) in SETTINGS.into_iter().enumerate() {
+        written_and_named(&twin, Expect::Same, b"before any setting\n");
+        for (setting, (key, value)) in SETTINGS.into_iter().enumerate() {
             let (_directory, twin) = scratch(&stage);
             for repo in twin.both() {
                 git(repo, ["config", key, value]);
@@ -768,24 +543,23 @@ fn settings_that_change_a_write_leave_it_to_git() {
             // The repository's own file says how it is shared, and the
             // library reads that as `git` does.
             let expect = match key {
-                "core.sharedRepository" => Expect::Library,
-                _ => Expect::Git(doubt),
+                "core.sharedRepository" => Expect::Same,
+                _ => Expect::Own,
             };
             written_and_named(&twin, expect, format!("local {setting}\n").as_bytes());
         }
     } else {
-        let (_, _, doubt) = SETTINGS[case.parse::<usize>().unwrap()];
         let (_directory, twin) = scratch(&stage);
-        written_and_named(&twin, Expect::Git(doubt), b"global\n");
+        written_and_named(&twin, Expect::Own, b"global\n");
     }
 }
 
 #[test]
-fn another_object_directory_leaves_the_write_to_git() {
+fn another_object_directory_is_refused() {
     if !alone!() {
         return;
     }
-    let name = "another_object_directory_leaves_the_write_to_git";
+    let name = "another_object_directory_is_refused";
     let cases: [(&str, Variables); 2] = [
         ("directory", |stage| {
             vec![("GIT_OBJECT_DIRECTORY", stage.path("other/.git/objects"))]
@@ -798,30 +572,17 @@ fn another_object_directory_leaves_the_write_to_git() {
     let Some((stage, case)) = staged_in(module_path!(), name, &cases) else {
         return;
     };
+    // The program reads and writes the store of the repository alone.
     let (_directory, twin) = scratch(&stage);
-    let doubt = Expect::Git(ENVIRONMENT);
     let content = format!("with {case}\n");
-    let written = agree_written(&twin, doubt, |repo| {
-        repo.hash_object("blob", content.as_bytes(), true)
-    });
-    let through_blob = agree_written(&twin, doubt, |repo| repo.write_blob(content.as_bytes()));
-    let named = agree_written(&twin, doubt, |repo| {
-        repo.hash_object("blob", content.as_bytes(), false)
-    });
-    assert_eq!(through_blob, written);
-    assert_eq!(named, written);
-    let id = written.unwrap();
-    for repo in twin.both() {
-        // Where `git` put it is `git`'s matter; not twice, in any case.
-        let own = object_file(repo, &id).is_file();
-        assert_eq!(own, case == "alternate", "{case}");
+    let before = snapshot(&twin.library);
+    for write in [true, false] {
+        let refused = twin.library.hash_object("blob", content.as_bytes(), write);
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(UNSUPPORTED), "{case}: {refused}");
     }
-    // The blob of the other repository is borrowed, so `git` writes no copy.
-    let borrowed = agree_written(&twin, doubt, |repo| repo.write_blob(b"only there\n"));
-    assert_eq!(borrowed, Ok(stage.id("other-blob")));
-    for repo in twin.both() {
-        assert!(!object_file(repo, &stage.id("other-blob")).exists());
-    }
+    twin.library.write_blob(content.as_bytes()).unwrap_err();
+    assert!(snapshot(&twin.library) == before, "{case}");
 }
 
 #[cfg(unix)]
@@ -834,7 +595,7 @@ fn set_mode(path: &Path, mode: u32) {
 /// the one of `git`.
 #[cfg(unix)]
 #[test]
-fn a_store_that_cannot_be_written_gives_gits_error() {
+fn a_store_that_cannot_be_written_refuses_the_write() {
     if !alone!() {
         return;
     }
@@ -848,29 +609,26 @@ fn a_store_that_cannot_be_written_gives_gits_error() {
     for format in FORMATS {
         let (_directory, twin) = fresh(format);
         let content = b"never stored\n";
-        let id = with_backend(Choice::Subprocess, || {
-            twin.git.hash_object("blob", content, false)
-        })
-        .unwrap();
+        let id = Oracle(&twin.git)
+            .hash_object("blob", content, false)
+            .unwrap();
         let objects = |repo: &GitRepo| repo.root.join(".git/objects");
 
         for repo in twin.both() {
             set_mode(&objects(repo), 0o555);
         }
         let before = snapshot(&twin.library);
-        let refused = agree_written(&twin, Expect::Git(UNWRITTEN), |repo| {
+        let refused = agree_written(&twin, Expect::Same, |repo| {
             repo.hash_object("blob", content, true)
         });
-        let through_blob = agree_written(&twin, Expect::Git(UNWRITTEN), |repo| {
-            repo.write_blob(content)
-        });
+        let through_blob = agree_written(&twin, Expect::Same, |repo| repo.write_blob(content));
         let after = snapshot(&twin.library);
         for repo in twin.both() {
             set_mode(&objects(repo), 0o755);
         }
         let refused = refused.unwrap_err();
         assert!(
-            refused.contains("insufficient permission"),
+            refused.contains("cannot write Git object"),
             "{format}: {refused}"
         );
         assert!(through_blob.is_err(), "{format}: {through_blob:?}");
@@ -884,7 +642,7 @@ fn a_store_that_cannot_be_written_gives_gits_error() {
             set_mode(&directory, 0o555);
         }
         let before = snapshot(&twin.library);
-        let refused = agree_written(&twin, Expect::Git(UNWRITTEN), |repo| {
+        let refused = agree_written(&twin, Expect::Same, |repo| {
             repo.hash_object("blob", content, true)
         });
         let after = snapshot(&twin.library);
@@ -895,57 +653,10 @@ fn a_store_that_cannot_be_written_gives_gits_error() {
         assert_eq!(after, before);
         assert!(!has(&twin.library, &id) && !has(&twin.git, &id));
 
-        let written = agree_written(&twin, Expect::Library, |repo| {
+        let written = agree_written(&twin, Expect::Same, |repo| {
             repo.hash_object("blob", content, true)
         });
         assert_eq!(written, Ok(id));
-    }
-}
-
-/// An object the library reports as written has been read back; when that
-/// fails the call fails, and `git` is not asked to write a second time.
-#[test]
-fn an_object_that_cannot_be_read_back_is_an_error() {
-    if !alone!() {
-        return;
-    }
-    type Spoil = fn(&Path);
-    let spoilers: [(&str, Spoil); 2] = [
-        ("removed", |file| fs::remove_file(file).unwrap()),
-        ("damaged", |file| {
-            fs::remove_file(file).unwrap();
-            fs::write(file, b"no object").unwrap();
-        }),
-    ];
-    for format in FORMATS {
-        for (spoiler, spoil) in spoilers {
-            let (_directory, twin) = fresh(format);
-            let repo = &twin.library;
-            let content = format!("spoiled: {spoiler}\n");
-            let id = with_backend(Choice::Subprocess, || {
-                repo.hash_object("blob", content.as_bytes(), false)
-            })
-            .unwrap();
-            for through_blob in [false, true] {
-                let _ = fs::remove_file(object_file(repo, &id));
-                crate::git::AFTER_OBJECT_WRITE.set(Some(spoil));
-                let (written, taken) = routes(|| {
-                    with_backend(Choice::Library, || match through_blob {
-                        true => repo.write_blob(content.as_bytes()),
-                        false => repo.hash_object("blob", content.as_bytes(), true),
-                    })
-                });
-                assert!(
-                    crate::git::AFTER_OBJECT_WRITE.take().is_none(),
-                    "the write did not run"
-                );
-                let error = written.unwrap_err().to_string();
-                let expected =
-                    format!("object {id} written by the Git library cannot be read back");
-                assert_eq!(error, expected, "{format} {spoiler}");
-                assert_eq!(taken, [(Helper::ObjectWrite, Route::Library)]);
-            }
-        }
     }
 }
 
@@ -991,21 +702,13 @@ fn concurrent_writers_and_a_collection_lose_nothing() {
                                 8..16 => format!("writer {writer} in round {round}\n"),
                                 _ => format!("reachable {}\n", (writer + round) % 40),
                             };
-                            let (id, taken) = routes(|| {
-                                with_backend(Choice::Library, || {
-                                    repo.hash_object("blob", content.as_bytes(), true)
-                                })
-                            });
+                            let id = repo.hash_object("blob", content.as_bytes(), true);
                             let id = id.unwrap();
                             assert!(has(repo, &id), "writer {writer} round {round}: {id}");
-                            let expected = with_backend(Choice::Subprocess, || {
-                                repo.hash_object("blob", content.as_bytes(), false)
-                            });
+                            let expected =
+                                Oracle(repo).hash_object("blob", content.as_bytes(), false);
                             assert_eq!(expected.unwrap(), id);
-                            by_library += taken
-                                .iter()
-                                .filter(|(_, route)| *route == Route::Library)
-                                .count();
+                            by_library += 1;
                         }
                         by_library
                     })
@@ -1019,8 +722,7 @@ fn concurrent_writers_and_a_collection_lose_nothing() {
             assert!(collector.join().unwrap() > 0);
             answered
         });
-        // A pack that is being written sends a call to `git`; most are not.
-        assert!(answered > 0, "{format}: the library wrote nothing");
+        assert!(answered > 0, "{format}: nothing was written");
         let state = snapshot(&repo).state;
         let left: Vec<_> = state
             .iter()
@@ -1031,11 +733,10 @@ fn concurrent_writers_and_a_collection_lose_nothing() {
     }
 }
 
-/// What would keep the library from reading an object back is looked for
-/// before it writes: beside an index over several packs, which it does
-/// not read, the write is the one of `git`.
+/// An object is written beside an index over several packs as `git`
+/// writes it, and read back.
 #[test]
-fn a_store_the_library_does_not_read_leaves_the_write_to_git() {
+fn an_object_is_written_beside_an_index_of_several_packs() {
     if !alone!() {
         return;
     }
@@ -1045,7 +746,7 @@ fn a_store_the_library_does_not_read_leaves_the_write_to_git() {
         for repo in twin.both() {
             git(repo, ["multi-pack-index", "write"]);
         }
-        let written = agree_written(&twin, Expect::Git("multi-pack index"), |repo| {
+        let written = agree_written(&twin, Expect::Same, |repo| {
             repo.write_blob(b"beside an index of packs\n")
         });
         written.unwrap();

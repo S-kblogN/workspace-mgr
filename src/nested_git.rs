@@ -67,8 +67,6 @@ pub(crate) fn validate_move(repo: &GitRepo, source: &str, destination: &str) -> 
         path: std::env::temp_dir(),
         source,
     })?;
-    let git_dir = repo.git_dir()?;
-    let git_dir = git_dir.canonicalize().at(&git_dir)?;
     let mut future_roots = Vec::new();
     let mut copied_rules = BTreeSet::new();
     for root in &roots {
@@ -101,8 +99,7 @@ pub(crate) fn validate_move(repo: &GitRepo, source: &str, destination: &str) -> 
         }
         future_roots.push(crate::path::to_slash(&future_root));
     }
-    let shadow_repo = GitRepo::at(shadow.path().to_path_buf());
-    let rules = shared_ignore_rules(&shadow_repo, &future_roots, Some(&git_dir))?;
+    let rules = shared_ignore_rules(repo, &future_roots, Some(shadow.path()))?;
     for (root, future_root) in roots.iter().zip(&future_roots) {
         let (source, pattern) = &rules[future_root];
         validate_shared_ignore_rule(future_root, source, pattern).map_err(|error| {
@@ -216,41 +213,13 @@ fn opaque_ignored_directories(repo: &GitRepo, source: &str) -> Result<BTreeSet<V
     if candidates.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let mut request = Vec::new();
-    for path in &candidates {
-        request.extend_from_slice(path);
-        request.push(0);
-    }
-    let output = crate::process::run_bytes(
-        "git",
-        [
-            "-C",
-            &repo.root.to_string_lossy(),
-            "check-ignore",
-            "-v",
-            "-z",
-            "--no-index",
-            "--stdin",
-        ],
-        &repo.root,
-        &BTreeMap::new(),
-        Some(&request),
-        false,
-    )?;
-    if !matches!(output.code, 0 | 1) {
-        return Err(Error::message(format!(
-            "cannot inspect outer Git ignore boundaries: {}",
-            output.stderr.trim()
-        )));
-    }
-    let fields = output
-        .stdout
-        .split(|byte| *byte == b'\0')
-        .collect::<Vec<_>>();
+    let candidates = candidates.into_iter().collect::<Vec<_>>();
+    let queried = candidates.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let rules = repo.ignore_rules(&queried, "cannot inspect outer Git ignore boundaries")?;
     let mut opaque = BTreeSet::new();
-    for fields in fields.as_chunks::<4>().0 {
-        if candidates.contains(fields[3]) && !fields[0].is_empty() && !fields[2].starts_with(b"!") {
-            opaque.insert(fields[3].to_vec());
+    for (candidate, rule) in candidates.iter().zip(rules) {
+        if rule.is_some_and(|rule| !rule.negated()) {
+            opaque.insert(candidate.clone());
         }
     }
     Ok(opaque)
@@ -338,66 +307,32 @@ fn repository_marker(directory: &Path) -> Result<bool> {
     )
 }
 
+/// The source and pattern of the rule that decides each root, both empty
+/// when no rule does. With a `shadow`, the roots are asked about in that
+/// directory standing in for the work tree.
 fn shared_ignore_rules(
     repo: &GitRepo,
     roots: &[String],
-    git_dir: Option<&Path>,
+    shadow: Option<&Path>,
 ) -> Result<BTreeMap<String, (String, String)>> {
-    let mut input = Vec::new();
-    for root in roots {
-        input.extend_from_slice(root.as_bytes());
-        input.push(0);
-    }
-    let mut args = vec!["-C".to_owned(), repo.root.to_string_lossy().into_owned()];
-    if let Some(git_dir) = git_dir {
-        args.extend([
-            "--git-dir".to_owned(),
-            git_dir.to_string_lossy().into_owned(),
-            "--work-tree".to_owned(),
-            repo.root.to_string_lossy().into_owned(),
-        ]);
-    }
-    args.extend(
-        [
-            "check-ignore",
-            "-v",
-            "-z",
-            "--non-matching",
-            "--no-index",
-            "--stdin",
-        ]
-        .map(str::to_owned),
-    );
-    let result = crate::process::run_bytes(
-        "git",
-        args,
-        &repo.root,
-        &BTreeMap::new(),
-        Some(&input),
-        false,
-    )?;
-    if result.code != 0 && result.code != 1 {
-        return Err(Error::message(format!(
-            "cannot verify the Git ignore boundaries for nested repositories {roots:?}: {}",
-            result.stderr.trim()
-        )));
-    }
-    let raw = std::str::from_utf8(&result.stdout)
-        .map_err(|_| Error::message("nested Git ignore rules must be UTF-8"))?;
-    let fields = raw.split_terminator('\0').collect::<Vec<_>>();
-    if fields.len() != roots.len() * 4 {
-        return Err(Error::message(
-            "Git returned an incomplete nested ignore inventory",
-        ));
-    }
+    let queried = roots.iter().map(String::as_bytes).collect::<Vec<_>>();
+    let failure =
+        format!("cannot verify the Git ignore boundaries for nested repositories {roots:?}");
+    let decided = match shadow {
+        Some(shadow) => repo.shadow_ignore_rules(shadow, &queried, &failure)?,
+        None => repo.ignore_rules(&queried, &failure)?,
+    };
+    let text = |bytes: Vec<u8>| {
+        String::from_utf8(bytes)
+            .map_err(|_| Error::message("nested Git ignore rules must be UTF-8"))
+    };
     let mut rules = BTreeMap::new();
-    for (root, fields) in roots.iter().zip(fields.as_chunks::<4>().0) {
-        if fields[3] != root {
-            return Err(Error::message(
-                "Git returned a mismatched nested ignore path",
-            ));
-        }
-        rules.insert(root.clone(), (fields[0].to_owned(), fields[2].to_owned()));
+    for (root, rule) in roots.iter().zip(decided) {
+        let rule = match rule {
+            Some(rule) => (text(rule.source)?, text(rule.pattern)?),
+            None => (String::new(), String::new()),
+        };
+        rules.insert(root.clone(), rule);
     }
     Ok(rules)
 }
@@ -866,5 +801,257 @@ mod tests {
         plan.restore().unwrap();
         assert_eq!(fs::read(source.join("vendor/.git")).unwrap(), pointer);
         assert_eq!(fs::read(&backlink_path).unwrap(), backlink);
+    }
+}
+
+/// The boundaries of nested repositories, found and judged by the ignore
+/// rules read in the process and by `git check-ignore` for a stand-in
+/// work tree.
+#[cfg(all(test, unix))]
+mod ignore_query_tests {
+    use super::*;
+    use crate::git::twin;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    /// How a setup the program does not handle is refused.
+    const UNSUPPORTED: &str = "unsupported Git setup: ";
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        repo: GitRepo,
+        /// The file `core.excludesFile` names in the repository's own
+        /// configuration.
+        user: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(format: &str, fold: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().canonicalize().unwrap();
+            let root = directory.join("outer");
+            fs::create_dir(&root).unwrap();
+            let repo = GitRepo::at(root);
+            let object_format = format!("--object-format={format}");
+            repo.run(["init", "-q", "-b", "main", &object_format])
+                .unwrap();
+            let user = directory.join("user.ignore");
+            fs::write(&user, "").unwrap();
+            for (key, value) in [
+                ("user.name", "Nested Git Test"),
+                ("user.email", "test@example.invalid"),
+                ("commit.gpgsign", "false"),
+                ("core.ignoreCase", if fold { "true" } else { "false" }),
+                ("core.excludesFile", user.to_str().unwrap()),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            let fixture = Self {
+                _temp: temp,
+                repo,
+                user,
+            };
+            fixture.write("README.md", "fixture\n");
+            fixture.repo.run(["add", "README.md"]).unwrap();
+            fixture.repo.run(["commit", "-q", "-m", "Initial"]).unwrap();
+            fixture
+        }
+
+        fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
+            let absolute = self.repo.root.join(path);
+            fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+            fs::write(absolute, bytes).unwrap();
+        }
+
+        fn marker(&self, directory: &str) {
+            fs::create_dir_all(self.repo.root.join(directory).join(".git")).unwrap();
+        }
+
+        /// What `query` gives, an error as its text.
+        fn ask<T>(&self, query: impl Fn(&GitRepo) -> Result<T>) -> std::result::Result<T, String> {
+            query(&self.repo).map_err(|error| error.to_string())
+        }
+    }
+
+    fn each(body: impl Fn(&Fixture, bool)) {
+        for format in ["sha1", "sha256"] {
+            for fold in [false, true] {
+                body(&Fixture::new(format, fold), fold);
+            }
+        }
+    }
+
+    fn set(directories: &[&str]) -> BTreeSet<Vec<u8>> {
+        (directories.iter())
+            .map(|directory| directory.as_bytes().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn ignored_directories_are_opaque() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, _| {
+            fixture.write(
+                "task/.gitignore",
+                "/cache/\n/vendor/\n*.log\n!kept/\n/twice/\n!/twice/\n",
+            );
+            fixture.write(".gitignore", "/task/deep/\n");
+            // A repository below an ignored directory is not looked for.
+            fixture.marker("task/cache/inner");
+            fixture.write("task/cache/inner/file", "payload\n");
+            fixture.marker("task/vendor");
+            fixture.write("task/vendor/file", "payload\n");
+            // Listed as ignored, but decided by a negated rule or by none.
+            fixture.write("task/kept/a.log", "log\n");
+            fixture.write("task/logs/b.log", "log\n");
+            fixture.write("task/twice/file", "included again\n");
+            fixture.write("task/deep/below/file", "below an ignored directory\n");
+            fixture.write("task/plain/file", "content\n");
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "task"));
+            assert_eq!(
+                opaque.unwrap(),
+                set(&["task/cache", "task/deep", "task/vendor"])
+            );
+            // Asked below an ignored directory, `git` lists that one.
+            let below = fixture.ask(|repo| opaque_ignored_directories(repo, "task/deep/below"));
+            assert_eq!(below.unwrap(), set(&["task/deep"]));
+            let found = fixture.ask(|repo| roots(repo, "task"));
+            assert_eq!(found.unwrap(), ["task/vendor"]);
+            fixture.ask(|repo| validate(repo, "task")).unwrap();
+        });
+    }
+
+    #[test]
+    fn names_that_are_not_text_or_look_like_patterns_are_judged_alike() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, fold| {
+            for root in ["task/[literal]", "task/back\\slash", "task/with space"] {
+                fixture.marker(root);
+            }
+            fixture.write("task/.gitignore", "/[[]literal]/\n/with space/\n");
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "task"));
+            assert_eq!(opaque.unwrap(), set(&["task/[literal]", "task/with space"]));
+            let refusal = fixture.ask(|repo| validate(repo, "task"));
+            assert_eq!(
+                refusal.unwrap_err(),
+                "nested Git repository \"task/back\\\\slash\" must be ignored as an entire directory by a shared .gitignore before archiving"
+            );
+            // An escaped byte that is no capital letter is the library's
+            // to read whether case is folded or not.
+            fixture.write("task/.gitignore", "/back\\\\slash/\n/with space/\n");
+            let refusal = fixture.ask(|repo| validate(repo, "task"));
+            assert!(refusal.unwrap_err().contains("task/[literal]"));
+            fixture.write(
+                "task/.gitignore",
+                "/[[]literal]/\n/back\\\\slash/\n/with space/\n",
+            );
+            fixture.ask(|repo| validate(repo, "task")).unwrap();
+            let found = fixture.ask(|repo| roots(repo, "task"));
+            assert_eq!(
+                found.unwrap(),
+                ["task/[literal]", "task/back\\slash", "task/with space"]
+            );
+            // So is a class that holds a letter in both cases. An escaped
+            // capital or a class with a capital alone, which `git` does
+            // not fold, is refused where case is folded.
+            fixture.marker("both/desktop");
+            fixture.marker("both/Desktop.d");
+            fixture.write("both/.gitignore", "/[Dd]esktop/\n/[Dd]esktop.[!Dd]/\n");
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "both"));
+            assert_eq!(opaque.unwrap(), set(&["both/desktop"]));
+            fixture.write("both/.gitignore", "/[Dd]esktop/\n/\\Desktop.d/\n");
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "both"));
+            match fold {
+                true => assert!(opaque.unwrap_err().contains(UNSUPPORTED)),
+                false => assert_eq!(opaque.unwrap(), set(&["both/Desktop.d", "both/desktop"])),
+            }
+            fixture.marker("classes/desktop");
+            fixture.marker("classes/Other");
+            fixture.write("classes/.gitignore", "/[Dd]esktop/\n/[O]ther/\n");
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "classes"));
+            let judged = fixture.ask(|repo| validate(repo, "classes"));
+            if fold {
+                assert!(opaque.unwrap_err().contains(UNSUPPORTED));
+                assert!(judged.unwrap_err().contains(UNSUPPORTED));
+            } else {
+                assert_eq!(opaque.unwrap(), set(&["classes/Other", "classes/desktop"]));
+                judged.unwrap();
+            }
+
+            // A directory name that is not UTF-8, where the file system
+            // takes one.
+            let odd = fixture
+                .repo
+                .root
+                .join("other")
+                .join(Path::new(std::ffi::OsStr::from_bytes(b"cach\xe9")));
+            if fs::create_dir_all(&odd).is_ok() {
+                fs::write(odd.join("file"), "payload\n").unwrap();
+                fixture.write("other/tmp/file", "payload\n");
+                fixture.write("other/.gitignore", b"/cach\xe9/\n/tmp/\n");
+                let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "other"));
+                let mut expected = set(&["other/tmp"]);
+                expected.insert(b"other/cach\xe9".to_vec());
+                assert_eq!(opaque.unwrap(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn a_nested_repository_is_judged_by_the_rule_that_hides_it_alike() {
+        if !twin::alone!() {
+            return;
+        }
+        each(|fixture, fold| {
+            let user = fixture.user.to_str().unwrap();
+            fixture.write(".gitignore", "shared/\nback/\n/task/deep/\n");
+            fixture.write("task/.gitignore", "/own/\n!back/\n");
+            fixture.write(".git/info/exclude", "/task/local/\n");
+            fs::write(&fixture.user, "/task/user/\n/task/Upper/\n").unwrap();
+            let judged = |root: &str| {
+                fixture.marker(root);
+                let roots = [root.to_owned()];
+                fixture.ask(|repo| validate_roots(repo, &roots))
+            };
+            let unignored = |root: &str| {
+                format!(
+                    "nested Git repository {root:?} must be ignored as an entire directory by a shared .gitignore before archiving"
+                )
+            };
+            let local = |root: &str, source: &str| {
+                format!(
+                    "nested Git repository {root:?} is excluded only by a machine-local ignore rule in {source}; carry the rule in a repository or task .gitignore before archiving"
+                )
+            };
+            assert_eq!(judged("task/shared"), Ok(()));
+            assert_eq!(judged("task/own"), Ok(()));
+            // Through the rule that hides a parent.
+            assert_eq!(judged("task/deep/below"), Ok(()));
+            assert_eq!(
+                judged("task/local"),
+                Err(local("task/local", ".git/info/exclude"))
+            );
+            assert_eq!(judged("task/user"), Err(local("task/user", user)));
+            assert_eq!(judged("task/none"), Err(unignored("task/none")));
+            assert_eq!(judged("task/back"), Err(unignored("task/back")));
+            // The rule of the user is spelled otherwise than the directory.
+            assert_eq!(
+                judged("task/upper"),
+                match fold {
+                    true => Err(local("task/upper", user)),
+                    false => Err(unignored("task/upper")),
+                }
+            );
+            // All of them at once: the first that fails is named.
+            let all = ["task/shared", "task/own", "task/user", "task/local"].map(str::to_owned);
+            assert_eq!(
+                fixture.ask(|repo| validate_roots(repo, &all)),
+                Err(local("task/user", user))
+            );
+        });
     }
 }

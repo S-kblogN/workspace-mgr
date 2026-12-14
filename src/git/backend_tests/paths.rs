@@ -8,11 +8,10 @@ const NO_ENTRY: &str = "no .git entry in the root";
 const UNOPENED: &str = "the library cannot open the repository";
 const ODD_GIT_FILE: &str = "a .git file the library does not vouch for";
 const ELSEWHERE: &str = "the work tree is not the root";
-const ENVIRONMENT: &str = "a Git environment variable is set";
 
 type Found<T> = std::result::Result<T, String>;
 
-/// The Git directory and the common directory, each through both backends.
+/// The Git directory and the common directory, each through the program and `git`.
 fn directories(repo: &GitRepo, expect: Expect) -> Found<(PathBuf, PathBuf)> {
     agree(repo, expect, |repo| {
         Ok((repo.git_dir()?, repo.common_dir()?))
@@ -20,9 +19,7 @@ fn directories(repo: &GitRepo, expect: Expect) -> Found<(PathBuf, PathBuf)> {
 }
 
 fn discover(path: &Path, expect: Expect) -> Found<PathBuf> {
-    agree(&GitRepo::at(path), expect, |repo| {
-        GitRepo::discover(&repo.root).map(|found| found.root)
-    })
+    agree(&GitRepo::at(path), expect, |repo| repo.top_level())
 }
 
 /// A temporary directory under its real path.
@@ -64,7 +61,7 @@ fn main_and_linked_checkouts_name_their_directories() {
     }
     for format in FORMATS {
         let (_guard, base) = base();
-        let route = Expect::Library;
+        let route = Expect::Same;
         let main = seeded(&base.join("main"), format);
         let store = main.root.join(".git");
         assert_eq!(directories(&main, route), Ok(both(store.clone())));
@@ -80,8 +77,9 @@ fn main_and_linked_checkouts_name_their_directories() {
         fs::create_dir_all(&below).unwrap();
         let absent = or_doubt(route, NO_ENTRY);
         assert_eq!(discover(&below, absent), Ok(main.root.clone()));
-        let found = directories(&GitRepo::at(&below), absent).unwrap();
-        assert_eq!(found, (store.clone(), below.join("../../.git")));
+        // A handle is made at a top level; one of a directory below is
+        // refused.
+        directories(&GitRepo::at(&below), Expect::Refused).unwrap_err();
         let below = other.root.join("a");
         fs::create_dir(&below).unwrap();
         assert_eq!(discover(&below, absent), Ok(other.root.clone()));
@@ -101,7 +99,7 @@ fn a_separate_git_directory_is_named_by_its_real_path() {
         return;
     }
     let (_guard, base) = base();
-    let route = Expect::Library;
+    let route = Expect::Same;
     let root = base.join("checkout");
     let store = base.join("store.git");
     fs::create_dir(&root).unwrap();
@@ -144,7 +142,7 @@ fn symbolic_links_on_the_way_are_resolved_as_git_resolves_them() {
         return;
     }
     let (_guard, base) = base();
-    let route = Expect::Library;
+    let route = Expect::Same;
     let main = seeded(&base.join("main"), "sha1");
     let store = main.root.join(".git");
     let other = linked(&main, &base.join("other"));
@@ -192,20 +190,19 @@ fn symbolic_links_on_the_way_are_resolved_as_git_resolves_them() {
     let own = store.join("worktrees/third");
     fs::remove_file(third.root.join(".git")).unwrap();
     symlink(&own, &third.root.join(".git"));
-    let (found, taken) = same(&third, "link to a linked checkout", |repo| {
+    let found = same(&third, "link to a linked checkout", |repo| {
         Ok((repo.git_dir()?, repo.common_dir()?))
     });
     assert!(found.is_ok(), "{found:?}");
-    assert!(!taken.contains(&Route::Library), "{taken:?}");
 }
 
 #[test]
-fn a_checkout_git_places_or_refuses_is_left_to_git() {
+fn a_checkout_git_places_or_refuses_is_placed_or_refused() {
     if !alone!() {
         return;
     }
     let (_guard, base) = base();
-    let route = Expect::Library;
+    let route = Expect::Same;
 
     let plain = base.join("plain");
     fs::create_dir(&plain).unwrap();
@@ -273,17 +270,14 @@ fn a_checkout_git_places_or_refuses_is_left_to_git() {
     let reftable = GitRepo::at(reftable);
     let init = ["init", "-q", "-b", "main", "--ref-format=reftable"];
     if reftable.run_unchecked(init).unwrap().success() {
-        let extension = or_doubt(route, "repository extension");
-        let store = reftable.root.join(".git");
-        assert_eq!(directories(&reftable, extension), Ok(both(store)));
-        let found = discover(&reftable.root, extension);
-        assert_eq!(found, Ok(reftable.root.clone()));
+        directories(&reftable, Expect::Unsupported).unwrap_err();
+        discover(&reftable.root, Expect::Unsupported).unwrap_err();
     }
 }
 
 /// Git prints a path as the file system stores it, with composed
 /// characters on macOS, and the callers cut white space off what it
-/// prints. Whatever the spelling, both backends have to name the same
+/// prints. Whatever the spelling, the program and `git` have to name the same
 /// directory.
 #[test]
 fn paths_spelled_in_another_way_are_found_alike() {
@@ -301,19 +295,17 @@ fn paths_spelled_in_another_way_are_found_alike() {
         let root = base.join(name);
         let repo = seeded(&root, "sha1");
         let at = format!("{name:?}");
-        let (found, taken) = same(&repo, &at, |repo| {
-            GitRepo::discover(&repo.root).map(|found| found.root)
-        });
-        if name == "with space" {
-            assert_eq!(found, Ok(root.clone()));
-            assert_eq!(taken, [Route::Library]);
-        }
-        if name == "end " {
-            assert!(!taken.contains(&Route::Library), "{at}");
-        }
+        // The old `git` body trimmed what `git` printed, and with it a
+        // space at the end of the name.
+        let expect = match name {
+            "end " => Expect::Own,
+            _ => Expect::Same,
+        };
+        let found = agree(&repo, expect, |repo| repo.top_level());
+        assert_eq!(found, Ok(root.clone()), "{at}");
         let other = linked(&repo, &base.join(format!("{name}-linked")));
         for checkout in [&repo, &other] {
-            let (found, _) = same(checkout, &at, |repo| {
+            let found = same(checkout, &at, |repo| {
                 Ok((repo.git_dir()?, repo.common_dir()?))
             });
             assert!(found.is_ok(), "{at}: {found:?}");
@@ -328,56 +320,19 @@ fn paths_spelled_in_another_way_are_found_alike() {
     }
     for (spelled, real) in [("cased", &repo.root), ("LINKED", &other.root)] {
         let spelled = base.join(spelled);
-        let (found, _) = same(&GitRepo::at(&spelled), "case", |repo| {
-            GitRepo::discover(&repo.root).map(|found| found.root)
-        });
+        let found = same(&GitRepo::at(&spelled), "case", |repo| repo.top_level());
         assert_eq!(found.as_ref(), Ok(real));
-        let (found, _) = same(&GitRepo::at(&spelled), "case", |repo| {
+        // The directories are named as the file system spells them;
+        // `git` keeps the spelling of a `.git` file for some.
+        let found = agree(&GitRepo::at(&spelled), Expect::Own, |repo| {
             Ok((repo.git_dir()?, repo.common_dir()?))
         });
         assert!(found.is_ok(), "{found:?}");
     }
     let pointer = fs::read_to_string(other.root.join(".git")).unwrap();
     fs::write(other.root.join(".git"), pointer.replace("Cased", "CASED")).unwrap();
-    let (found, taken) = same(&other, "case in the .git file", |repo| {
+    let found = agree(&other, Expect::Own, |repo| {
         Ok((repo.git_dir()?, repo.common_dir()?))
     });
     assert!(found.is_ok(), "{found:?}");
-    assert!(!taken.contains(&Route::Library), "{taken:?}");
-}
-
-/// The variables that move a repository are read by Git alone.
-#[test]
-fn variables_that_place_the_repository_send_the_question_to_git() {
-    const FIXTURE: &str = "WORKSPACE_MGR_TEST_PATHS";
-    let Some(base) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
-        let (_guard, base) = base();
-        let main = seeded(&base.join("main"), "sha1");
-        linked(&main, &base.join("other"));
-        fs::create_dir(main.root.join("below")).unwrap();
-        fs::create_dir(base.join("plain")).unwrap();
-        let store = main.root.join(".git");
-        let (store, main, plain) = (text(&store), text(&main.root), base.join("plain"));
-        let fixture = (FIXTURE, text(&base));
-        let environments: [&[(&str, &str)]; 6] = [
-            &[fixture, ("GIT_DIR", store)],
-            &[fixture, ("GIT_DIR", ".git")],
-            &[fixture, ("GIT_DIR", store), ("GIT_WORK_TREE", text(&plain))],
-            &[fixture, ("GIT_WORK_TREE", text(&plain))],
-            &[fixture, ("GIT_COMMON_DIR", store)],
-            &[fixture, ("GIT_CEILING_DIRECTORIES", main)],
-        ];
-        let name = "variables_that_place_the_repository_send_the_question_to_git";
-        assert!(!rerun_apart_with(module_path!(), name, &environments));
-        return;
-    };
-    assert_eq!(library::environment(), Some(ENVIRONMENT));
-    let doubt = Expect::Git(ENVIRONMENT);
-    let mut answers = 0;
-    for name in ["main", "other", "main/below", "plain"] {
-        let root = base.join(name);
-        answers += usize::from(directories(&GitRepo::at(&root), doubt).is_ok());
-        answers += usize::from(discover(&root, doubt).is_ok());
-    }
-    assert!(answers > 0);
 }

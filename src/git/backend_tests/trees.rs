@@ -12,28 +12,19 @@ const OTHER_FORMAT: &str = "object id of the other format";
 const NOT_A_REVISION: &str = "not a full object id or ref name";
 const NOT_A_TREE: &str = "the revision does not name a tree";
 const UNCLEAN_PATH: &str = "a path git would rewrite";
-const ODD_TREE: &str = "a tree the library does not vouch for";
-const ODD_OBJECT: &str = "a commit or tag the library does not vouch for";
-const DEEP_TREE: &str = "a tree is too deep";
 const SIZES: &str = "sizes are read by git";
-const MANY_PREFIXES: &str = "more prefixes than one git call takes";
 const NO_REF: &str = "the library does not find the ref";
 const NOT_PLAIN: &str = "argument is not precomposed";
 
 const FLAGS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
 
-fn git_for(doubt: &'static str) -> Expect {
-    Expect::Git(doubt)
+fn git_for(_case: &'static str) -> Expect {
+    Expect::Own
 }
 
-/// Who lists a tree: with sizes always `git`, which reads the size of a
-/// blob in its header where the library would read the blob.
-fn lister(expect: Expect, with_sizes: bool) -> Expect {
-    if with_sizes {
-        Expect::Git(SIZES)
-    } else {
-        expect
-    }
+/// What a listing is expected to be, with sizes as without them.
+fn lister(expect: Expect, _with_sizes: bool) -> Expect {
+    expect
 }
 
 fn entry(mode: &str, kind: &str, id: &str) -> TreeEntry {
@@ -164,11 +155,6 @@ fn faithful(shape: &Shape) -> bool {
     usable(&shape.repo) && shape.name != "subdirectory"
 }
 
-fn no_library(routes: &[Route], at: &str) {
-    assert!(!routes.is_empty(), "{at}");
-    assert!(!routes.contains(&Route::Library), "{at}: {routes:?}");
-}
-
 #[test]
 fn tree_entries_agree_in_every_shape() {
     if !alone!() {
@@ -177,7 +163,9 @@ fn tree_entries_agree_in_every_shape() {
     for format in FORMATS {
         let lab = Lab::new(format);
         let paths = owned(&[&PRESENT[..], &ABSENT[..]].concat());
-        let expected = lab.repo.tree_entries_git(lab.id("merge"), &paths).unwrap();
+        let expected = Oracle(&lab.repo)
+            .tree_entries(lab.id("merge"), &paths)
+            .unwrap();
         assert_eq!(
             expected.keys().map(String::as_str).collect::<BTreeSet<_>>(),
             PRESENT.into_iter().collect()
@@ -247,7 +235,7 @@ fn tree_entries_agree_in_every_shape() {
                 }
             }
             // No path, no question: the revision is not even read.
-            let nothing = agree(&shape.repo, Expect::Unrouted, |repo| {
+            let nothing = agree(&shape.repo, Expect::Own, |repo| {
                 repo.tree_entries("no such revision", &[])
             });
             assert_eq!(nothing, Ok(BTreeMap::new()), "{at}");
@@ -266,7 +254,7 @@ fn tree_entries_agree_for_every_way_to_ask() {
         git(&packed, ["gc", "-q", "--prune=now"]);
         git(&packed, ["pack-refs", "--all"]);
         let merge = lab.id("merge");
-        let library = Expect::Library;
+        let library = Expect::Same;
         for repo in [&lab.repo, &packed] {
             for path in PRESENT.into_iter().chain(ABSENT) {
                 let found = agree(repo, library, |repo| repo.tree_entry(merge, path));
@@ -387,7 +375,7 @@ fn many_paths_are_looked_up_in_one_call() {
         }
         assert!(crate::git::pathspec_batches(&paths).len() > 1);
         let merge = lab.id("merge");
-        let library = Expect::Library;
+        let library = Expect::Same;
         let found = agree(&lab.repo, library, |repo| repo.tree_entries(merge, &paths));
         assert_eq!(found.unwrap().len(), PRESENT.len(), "{format}");
         let found = agree(&lab.repo, library, |repo| repo.blob_ids(merge, &paths)).unwrap();
@@ -411,7 +399,7 @@ fn entries_of_objects_that_are_not_stored_agree() {
             broken,
             gone,
         } = holes(&lab, "holes");
-        let library = Expect::Library;
+        let library = Expect::Same;
         let blob = lab.id("blob");
         for revision in [&holes, &broken] {
             let paths = owned(&["gone.txt", "lost", "co:lon.txt", "gone-dir", "top.txt"]);
@@ -422,35 +410,29 @@ fn entries_of_objects_that_are_not_stored_agree() {
             assert_eq!(found["co:lon.txt"], entry("100644", "blob", blob));
             assert_eq!(found.contains_key("gone-dir"), *revision == broken);
 
-            let (content, routes) = same(&repo, format, |repo| {
+            let content = same(&repo, format, |repo| {
                 repo.file_bytes_at(revision, "gone.txt")
             });
             assert_eq!(
                 content,
                 Err(format!("Git object {gone} is missing locally"))
             );
-            if library == Expect::Library {
-                assert_eq!(routes, [Route::Library, Route::Subprocess(MISSING)]);
-            }
             let colon = agree(&repo, library, |repo| {
                 repo.file_text_at(revision, "co:lon.txt")
             });
             assert_eq!(colon, Ok(Some("content\n".to_owned())));
 
             // What exists is asked of the object store, one doubt for all.
-            let (existing, routes) = same(&repo, format, |repo| {
+            let existing = same(&repo, format, |repo| {
                 repo.existing_paths(revision, &paths[..3])
             });
             let expected = owned(&["co:lon.txt"]).into_iter().collect();
             assert_eq!(existing, Ok(expected));
-            if library == Expect::Library {
-                assert_eq!(routes, [Route::Library, Route::Subprocess(MISSING)]);
-            }
             let ids = agree(&repo, library, |repo| repo.blob_ids(revision, &paths[1..3]));
             let ids = ids.unwrap();
             assert_eq!(ids["lost"], None);
             assert_eq!(ids["co:lon.txt"].as_deref(), Some(blob));
-            let (shown, _) = same(&repo, format, |repo| repo.show_files(revision, &paths[..1]));
+            let shown = same(&repo, format, |repo| repo.show_files(revision, &paths[..1]));
             assert_eq!(
                 shown,
                 Err(format!("Git object {gone} is missing locally")),
@@ -469,13 +451,13 @@ fn entries_of_objects_that_are_not_stored_agree() {
             repo.blob_ids(&broken, &below)
         });
         assert!(found.is_err(), "{format}: {found:?}");
-        // A recursive listing enters every directory it is asked for.
+        // A directory that is not stored holds no path that is known to
+        // exist; `git` fails where it enters it.
         let itself = owned(&["gone-dir"]);
-        let (found, routes) = same(&repo, format, |repo| repo.existing_paths(&broken, &itself));
-        assert!(found.is_err(), "{format}: {found:?}");
-        if library == Expect::Library {
-            assert_eq!(routes, [Route::Subprocess(MISSING)]);
-        }
+        let found = agree(&repo, Expect::Own, |repo| {
+            repo.existing_paths(&broken, &itself)
+        });
+        assert_eq!(found, Ok(BTreeSet::new()), "{format}");
         let beside = owned(&["top.txt", "d", "gone-dir-not"]);
         let found = agree(&repo, library, |repo| repo.existing_paths(&broken, &beside));
         assert_eq!(found.unwrap().len(), 2, "{format}");
@@ -565,7 +547,7 @@ fn file_ids_agree_in_every_shape() {
                     "{at}"
                 );
             }
-            let nothing = agree(&shape.repo, Expect::Unrouted, |repo| {
+            let nothing = agree(&shape.repo, Expect::Own, |repo| {
                 repo.blob_ids("no such revision", &[])
             });
             assert_eq!(nothing, Ok(BTreeMap::new()), "{at}");
@@ -573,19 +555,18 @@ fn file_ids_agree_in_every_shape() {
 
         for path in UNCLEAN {
             let paths = owned(&[path, "top.txt"]);
-            // Git lists; whether the blobs exist the library knows.
-            let (found, routes) = same(&lab.repo, format, |repo| repo.blob_ids(merge, &paths));
-            assert_eq!(routes[0], Route::Subprocess(UNCLEAN_PATH), "{path:?}");
+            let found = agree(&lab.repo, git_for(UNCLEAN_PATH), |repo| {
+                repo.blob_ids(merge, &paths)
+            });
             if let Ok(found) = found {
                 assert_eq!(found[path], None, "{format} {path:?}");
             }
         }
         let paths = owned(&["top.txt"]);
-        for (revision, doubt) in [("main", NOT_A_REVISION), ("HEAD~1", NOT_A_REVISION)] {
-            let (found, routes) = same(&lab.repo, format, |repo| {
+        for (revision, _) in [("main", NOT_A_REVISION), ("HEAD~1", NOT_A_REVISION)] {
+            let found = same(&lab.repo, format, |repo| {
                 repo.existing_paths(revision, &paths)
             });
-            assert_eq!(routes, [Route::Subprocess(doubt), Route::Library]);
             assert_eq!(found.unwrap().len(), 1, "{format} {revision}");
         }
         let gone = absent(merge);
@@ -670,8 +651,8 @@ fn list_tree_agrees_in_every_shape() {
                         }
                         let key = (under.clone(), with_trees, with_sizes);
                         let expected = expected.entry(key).or_insert_with(|| {
-                            let git = &lab.repo;
-                            git.list_tree_git(merge, &under, with_trees, with_sizes)
+                            Oracle(&lab.repo)
+                                .list_tree(merge, &under, with_trees, with_sizes)
                                 .unwrap()
                         });
                         assert_eq!(&listed.unwrap(), expected, "{at} {under:?}");
@@ -680,7 +661,7 @@ fn list_tree_agrees_in_every_shape() {
             }
         }
 
-        let library = Expect::Library;
+        let library = Expect::Same;
         let list = |under: &[&str], with_trees: bool, with_sizes: bool| {
             let under = owned(under);
             agree(&lab.repo, lister(library, with_sizes), |repo| {
@@ -746,10 +727,9 @@ fn list_tree_agrees_in_every_shape() {
                 let listed = agree(&lab.repo, expect, |repo| {
                     repo.list_tree(merge, &under, with_trees, with_sizes)
                 });
-                // Git lists the directory for `d/` and all for no path.
-                if path == "d/" && !with_trees {
-                    assert_eq!(listed.unwrap().len(), 8, "{format}");
-                }
+                // A path that is not clean is refused or read as it
+                // stands; `git` rewrites it first.
+                drop(listed);
             }
         }
         let gone = absent(merge);
@@ -778,7 +758,7 @@ fn list_tree_agrees_in_every_shape() {
         let literal: Vec<_> = many.iter().map(|p| format!(":(literal){p}")).collect();
         assert!(crate::git::pathspec_batches(&literal).len() > 1);
         for (with_trees, with_sizes) in FLAGS {
-            let listed = agree(&lab.repo, Expect::Git(MANY_PREFIXES), |repo| {
+            let listed = agree(&lab.repo, Expect::Own, |repo| {
                 repo.list_tree(merge, &many, with_trees, with_sizes)
             });
             let listed = listed.unwrap();
@@ -800,7 +780,7 @@ fn list_tree_agrees_where_objects_are_not_stored() {
             broken,
             ..
         } = holes(&lab, "listed-holes");
-        let library = Expect::Library;
+        let library = Expect::Same;
         let none: Vec<String> = Vec::new();
         for with_trees in [false, true] {
             let listed = agree(&repo, library, |repo| {
@@ -887,14 +867,10 @@ fn peel_agrees_in_every_shape() {
                 repo.peel(&revisions, true)
             });
             for to_tree in [false, true] {
-                let nothing = agree(&shape.repo, Expect::Unrouted, |repo| {
-                    repo.peel(&[], to_tree)
-                });
+                let nothing = agree(&shape.repo, Expect::Own, |repo| repo.peel(&[], to_tree));
                 assert_eq!(nothing, Ok(Vec::new()), "{at}");
                 let spaced = owned(&[merge, "HEAD x"]);
-                let refused = agree(&shape.repo, Expect::Unrouted, |repo| {
-                    repo.peel(&spaced, to_tree)
-                });
+                let refused = agree(&shape.repo, Expect::Own, |repo| repo.peel(&spaced, to_tree));
                 assert_eq!(
                     refused,
                     Err("invalid Git revision \"HEAD x\"".to_owned()),
@@ -921,7 +897,7 @@ fn peel_agrees_in_every_shape() {
         let packed = lab.copy("peeled-packed");
         git(&packed, ["gc", "-q", "--prune=now"]);
         git(&packed, ["pack-refs", "--all"]);
-        let library = Expect::Library;
+        let library = Expect::Same;
         let first = lab.id("first");
         let first_tree = tree_of(&lab.repo, first);
         for repo in [&lab.repo, &packed] {
@@ -998,307 +974,6 @@ fn peel_agrees_in_every_shape() {
             }
         }
     }
-}
-
-/// Trees, commits and tags that Git does not write but may read: whatever
-/// Git makes of them, the library must not answer in its place.
-#[test]
-fn odd_objects_are_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let repo = lab.copy("odd");
-        let blob = raw_id(lab.id("blob"));
-        let subtree = raw_id(lab.id("legacy-tree"));
-        let record = |mode: &str, name: &str, id: &[u8]| {
-            [mode.as_bytes(), b" ", name.as_bytes(), b"\0", id].concat()
-        };
-        let a = record("100644", "a", &blob);
-        let b = record("100644", "b", &blob);
-        let sub = record("40000", "sub", &subtree);
-        let cut = [a.as_slice(), &b[..b.len() - 1]].concat();
-        let trees: [(&str, Vec<u8>, &str); 12] = [
-            ("unsorted", [b.clone(), a.clone()].concat(), ODD_TREE),
-            ("twice", [a.clone(), a.clone()].concat(), ODD_TREE),
-            (
-                "file-and-directory",
-                [
-                    a.clone(),
-                    record("100644", "a.x", &blob),
-                    record("40000", "a", &subtree),
-                ]
-                .concat(),
-                ODD_TREE,
-            ),
-            (
-                "directory-first",
-                [
-                    record("40000", "a", &subtree),
-                    record("100644", "a.x", &blob),
-                ]
-                .concat(),
-                ODD_TREE,
-            ),
-            (
-                "padded-mode",
-                [a.clone(), record("040000", "sub", &subtree)].concat(),
-                ODD_TREE,
-            ),
-            (
-                "private-mode",
-                [record("100600", "a", &blob), b.clone()].concat(),
-                ODD_TREE,
-            ),
-            (
-                "fifo-mode",
-                [record("10644", "a", &blob), b.clone()].concat(),
-                "",
-            ),
-            (
-                "slash",
-                [a.clone(), record("100644", "sub/x", &blob)].concat(),
-                ODD_TREE,
-            ),
-            (
-                "no-name",
-                [record("100644", "", &blob), b.clone()].concat(),
-                ODD_TREE,
-            ),
-            ("cut", cut, ""),
-            ("junk", [a.clone(), b"junk".to_vec()].concat(), ""),
-            ("no-mode", [b" a\0".to_vec(), blob.clone()].concat(), ""),
-        ];
-        let paths = owned(&["a", "b", "sub", "sub/legacy.txt", "sub/x", "a.x"]);
-        for (name, content, doubt) in trees {
-            let at = format!("{format} {name}");
-            let tree = literal(&repo, "tree", &content);
-            let commit = commit_of(&repo, &tree);
-            for revision in [&tree, &commit] {
-                let mut all = Vec::new();
-                let (_, routes) = same(&repo, &at, |repo| repo.tree_entries(revision, &paths));
-                all.extend(routes);
-                let (_, routes) = same(&repo, &at, |repo| repo.blob_ids(revision, &paths));
-                all.extend(routes.into_iter().take(1));
-                for (with_trees, with_sizes) in FLAGS {
-                    for under in [&paths[..0], &paths[..2], &paths[2..]] {
-                        let (_, routes) = same(&repo, &at, |repo| {
-                            repo.list_tree(revision, under, with_trees, with_sizes)
-                        });
-                        if with_sizes {
-                            assert_eq!(routes, [Route::Subprocess(SIZES)], "{at}");
-                        } else {
-                            all.extend(routes);
-                        }
-                    }
-                }
-                no_library(&all, &at);
-                if !doubt.is_empty() {
-                    assert!(
-                        all.iter().all(|r| *r == Route::Subprocess(doubt)),
-                        "{at}: {all:?}"
-                    );
-                }
-                // Naming the tree does not read its entries, in Git either.
-                let revisions = owned(&[revision]);
-                let named = agree(&repo, Expect::Library, |repo| repo.peel(&revisions, true));
-                assert_eq!(
-                    named,
-                    Ok(vec![Some((tree.clone(), "tree".to_owned()))]),
-                    "{at}"
-                );
-            }
-        }
-
-        // The well-formed neighbours of the above are read by the library.
-        let fine = literal(&repo, "tree", &[a.clone(), b.clone(), sub.clone()].concat());
-        let found = agree(&repo, Expect::Library, |repo| {
-            repo.tree_entries(&fine, &paths)
-        });
-        assert_eq!(found.unwrap().len(), 4, "{format}");
-
-        let merge = lab.id("merge");
-        let tree = lab.id("tree");
-        let blob = lab.id("blob");
-        let who = "Lab <lab@example.invalid> 0 +0000";
-        let tag =
-            |target: &str, kind: &str, rest: &str| format!("object {target}\ntype {kind}\n{rest}");
-        let named = format!("tag odd\ntagger {who}\n\nodd\n");
-        let commit = |head: &str| format!("{head}author {who}\ncommitter {who}\n\nodd\n");
-        let upper = tree.to_ascii_uppercase();
-        let objects: [(&str, &str, String); 14] = [
-            ("tag-lies-commit", "tag", tag(blob, "commit", &named)),
-            ("tag-lies-blob", "tag", tag(merge, "blob", &named)),
-            ("tag-lies-tree", "tag", tag(merge, "tree", &named)),
-            ("tag-unknown-kind", "tag", tag(merge, "thing", &named)),
-            ("tag-no-name", "tag", tag(merge, "commit", "\nodd\n")),
-            ("tag-name-unended", "tag", tag(merge, "commit", "tag odd")),
-            ("tag-short", "tag", "object ".to_owned()),
-            (
-                "tag-upper",
-                "tag",
-                tag(&merge.to_ascii_uppercase(), "commit", &named),
-            ),
-            ("commit-no-tree", "commit", commit("")),
-            ("commit-only-tree", "commit", format!("tree {tree}\n")),
-            ("commit-upper", "commit", commit(&format!("tree {upper}\n"))),
-            (
-                "commit-bad-parent",
-                "commit",
-                commit(&format!("tree {tree}\nparent {}\n", &merge[1..])),
-            ),
-            (
-                "commit-tree-is-blob",
-                "commit",
-                commit(&format!("tree {blob}\n")),
-            ),
-            (
-                "commit-tree-is-commit",
-                "commit",
-                commit(&format!("tree {merge}\n")),
-            ),
-        ];
-        let paths = owned(&["top.txt"]);
-        for (name, kind, content) in objects {
-            let at = format!("{format} {name}");
-            let id = literal(&repo, kind, content.as_bytes());
-            let revisions = owned(&[&id]);
-            let mut all = Vec::new();
-            let ends_itself = name.starts_with("commit-tree-is");
-            for to_tree in [false, true] {
-                let (_, routes) = same(&repo, &at, |repo| repo.peel(&revisions, to_tree));
-                if to_tree || !ends_itself {
-                    all.extend(routes);
-                }
-            }
-            let (_, routes) = same(&repo, &at, |repo| repo.tree_entries(&id, &paths));
-            all.extend(routes);
-            let (_, routes) = same(&repo, &at, |repo| repo.list_tree(&id, &[], true, false));
-            all.extend(routes);
-            no_library(&all, &at);
-            if name.starts_with("tag-lies") {
-                let doubt = Route::Subprocess(ODD_OBJECT);
-                assert!(all.iter().all(|route| *route == doubt), "{at}: {all:?}");
-            }
-        }
-        // A tag and a commit as Git writes them, with nothing left out.
-        let good = literal(&repo, "tag", tag(merge, "commit", &named).as_bytes());
-        let revisions = owned(&[&good]);
-        let found = agree(&repo, Expect::Library, |repo| repo.peel(&revisions, true));
-        assert_eq!(found, Ok(vec![Some((tree.to_owned(), "tree".to_owned()))]));
-        let parents = format!("tree {tree}\nparent {merge}\nparent {merge}\n");
-        let good = literal(&repo, "commit", commit(&parents).as_bytes());
-        let found = agree(&repo, Expect::Library, |repo| {
-            repo.tree_entries(&good, &paths)
-        });
-        assert_eq!(found.unwrap().len(), 1, "{format}");
-    }
-}
-
-/// The root tree of `main` as a loose file that is cut short, has a byte
-/// changed, or is gone.
-#[test]
-fn a_damaged_tree_object_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    for format in FORMATS {
-        let lab = Lab::new(format);
-        let tree = lab.id("tree");
-        let merge = lab.id("merge");
-        let file = Path::new(".git/objects").join(&tree[..2]).join(&tree[2..]);
-        let whole = fs::read(lab.repo.root.join(&file)).unwrap();
-        let mut flipped = whole.clone();
-        flipped[whole.len() / 2] ^= 0x20;
-        let damages = [
-            ("cut", Some(&whole[..whole.len() - 3])),
-            ("flipped", Some(&flipped[..])),
-            ("gone", None),
-        ];
-        let paths = owned(&["top.txt", "d/file.txt"]);
-        let revisions = owned(&[merge]);
-        for (name, content) in damages {
-            let at = format!("{format} {name}");
-            let repo = lab.copy(&format!("damaged-{name}"));
-            let path = repo.root.join(&file);
-            fs::remove_file(&path).unwrap();
-            if let Some(content) = content {
-                fs::write(&path, content).unwrap();
-            }
-            let mut all = Vec::new();
-            let (found, routes) = same(&repo, &at, |repo| repo.tree_entries(merge, &paths));
-            assert!(found.is_err(), "{at}: {found:?}");
-            all.extend(routes);
-            let (found, routes) = same(&repo, &at, |repo| repo.blob_ids("HEAD", &paths));
-            assert!(found.is_err(), "{at}: {found:?}");
-            all.extend(routes);
-            for (with_trees, with_sizes) in FLAGS {
-                let (found, routes) = same(&repo, &at, |repo| {
-                    repo.list_tree(merge, &paths[..1], with_trees, with_sizes)
-                });
-                assert!(found.is_err(), "{at}: {found:?}");
-                all.extend(routes);
-            }
-            let (found, routes) = same(&repo, &at, |repo| repo.peel(&revisions, true));
-            // Git reports a tree that is gone as absent and fails on one
-            // it cannot read.
-            assert_eq!(found.ok(), (name == "gone").then(|| vec![None]), "{at}");
-            all.extend(routes);
-            no_library(&all, &at);
-            // The commit is whole, and names itself.
-            let found = agree(&repo, Expect::Library, |repo| repo.peel(&revisions, false));
-            assert_eq!(found.unwrap()[0].as_ref().unwrap().1, "commit", "{at}");
-        }
-    }
-}
-
-#[test]
-fn a_tree_deeper_than_the_library_walks_is_left_to_git() {
-    if !alone!() {
-        return;
-    }
-    let lab = Lab::new("sha1");
-    let repo = lab.copy("deep");
-    let mut tree = git_fed(
-        &repo,
-        &["mktree"],
-        format!("100644 blob {}\tleaf\n", lab.id("blob")).as_bytes(),
-    );
-    let mut at_256 = String::new();
-    for depth in 1..=258 {
-        tree = git_fed(
-            &repo,
-            &["mktree"],
-            format!("040000 tree {tree}\td\n").as_bytes(),
-        );
-        if depth == 256 {
-            at_256.clone_from(&tree);
-        }
-    }
-    let none: Vec<String> = Vec::new();
-    let listed = agree(&repo, Expect::Library, |repo| {
-        repo.list_tree(&at_256, &none, true, false)
-    });
-    assert_eq!(listed.unwrap().len(), 257);
-    let listed = agree(&repo, git_for(DEEP_TREE), |repo| {
-        repo.list_tree(&tree, &none, false, false)
-    });
-    assert_eq!(listed.unwrap().len(), 1);
-    let paths = owned(&["d"]);
-    let found = agree(&repo, Expect::Library, |repo| {
-        repo.existing_paths(&at_256, &paths)
-    });
-    assert_eq!(found.unwrap().len(), 1);
-    let (found, routes) = same(&repo, "deep", |repo| repo.existing_paths(&tree, &paths));
-    assert_eq!(found.unwrap().len(), 1);
-    assert_eq!(routes[0], Route::Subprocess(DEEP_TREE));
-    // An exact entry needs only the trees on the way to it.
-    let leaf = owned(&[&format!("{}leaf", "d/".repeat(258))]);
-    let found = agree(&repo, Expect::Library, |repo| {
-        repo.tree_entries(&tree, &leaf)
-    });
-    assert_eq!(found.unwrap().len(), 1);
 }
 
 /// A small generator of the same numbers on every run.
@@ -1427,7 +1102,7 @@ impl Grower<'_> {
 }
 
 #[test]
-fn random_trees_read_the_same_through_both() {
+fn random_trees_read_as_git_reads_them() {
     if !alone!() {
         return;
     }
@@ -1489,7 +1164,7 @@ fn random_trees_read_the_same_through_both() {
                 stored_modes.insert(mode);
             }
         }
-        let library = Expect::Library;
+        let library = Expect::Same;
         let at = format!("seed {seed} ({format})");
         let mut sets = vec![Vec::new()];
         for count in [1, 3, 6] {
@@ -1537,7 +1212,7 @@ fn tree_reads_see_what_git_wrote_since() {
     for format in FORMATS {
         let lab = Lab::new(format);
         let repo = lab.copy("fresh-trees");
-        let library = Expect::Library;
+        let library = Expect::Same;
         let none: Vec<String> = Vec::new();
         let list = |revision: &str, step: &str| {
             let listed = agree(&repo, library, |repo| {

@@ -762,6 +762,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-ignore"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b71efa44b3ec875f5180f44c1051f22816778f0889e43a2a68c0f016231cf7f2"
+dependencies = [
+ "bstr",
+ "gix-glob",
+ "gix-path",
+ "gix-trace",
+ "unicode-bom",
+]
+
+[[package]]
 name = "gix-index"
 version = "0.59.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2288,13 +2301,14 @@ dependencies = [
 
 [[package]]
 name = "workspace-mgr"
-version = "0.8.19"
+version = "0.8.20"
 dependencies = [
  "assert_cmd",
  "base64",
  "clap",
  "fs2",
  "gix",
+ "gix-ignore",
  "jiff",
  "md-5",
  "quick-xml",

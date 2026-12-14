@@ -9,13 +9,6 @@ use crate::git::{Changed, Expected, ListedObject, Start, TreeChange, TreeEntry, 
 
 pub(super) const STAGE: &str = "WORKSPACE_MGR_TEST_STAGE";
 const CASE: &str = "WORKSPACE_MGR_TEST_CASE";
-const ENVIRONMENT: &str = "a Git environment variable is set";
-const NO_ENTRY: &str = "no .git entry in the root";
-const GIT_REFUSES: &str = "git does not start with this configuration";
-const REPLACE_REFS: &str = "replace refs";
-const READ_BY_COMMAND: &str = "configuration the command reads";
-const UNREAD_INDEX: &str = "git has not read this index";
-const UNLISTED: &str = "git does not list its configuration";
 
 type Found<T> = std::result::Result<T, String>;
 
@@ -100,6 +93,8 @@ impl Stage {
         write("home/order-file/.gitconfig", &order);
         write("home/tree-depth/.gitconfig", "[core]\n\tmaxTreeDepth = 2\n");
         write("damaged-index", "no index\n");
+        #[cfg(unix)]
+        super::ignore_sources::furnish(lab, &base);
 
         let listed: String = ids
             .iter()
@@ -208,22 +203,17 @@ impl Who {
     }
 }
 
-/// With `alone`, the library is asked and has to answer: no `git` runs.
+/// With `alone`, only the program is asked: no `git` runs.
 fn ask<T: PartialEq + Debug>(
     alone: bool,
     repo: &GitRepo,
     expect: Expect,
-    query: impl Fn(&GitRepo) -> Result<T>,
+    query: impl Fn(&dyn Queries) -> Result<T>,
 ) -> Found<T> {
     if !alone {
         return agree(repo, expect, query);
     }
-    let (answer, taken) = routes(|| with_backend(Choice::Library, || query(repo)));
-    assert!(
-        !taken.is_empty() && taken.iter().all(|(_, route)| *route == Route::Library),
-        "{taken:?}"
-    );
-    answer.map_err(|error| error.to_string())
+    query(repo).map_err(|error| error.to_string())
 }
 
 /// One answer of every kind of query the library has a body for.
@@ -241,7 +231,7 @@ struct Answers {
     listing: Found<Vec<TreeRecord>>,
     peeled: Found<Vec<Option<(String, String)>>>,
     descends: Found<bool>,
-    base: Found<Option<String>>,
+    base: Found<Vec<String>>,
     directories: Found<(PathBuf, PathBuf)>,
     top: Found<PathBuf>,
 }
@@ -255,7 +245,7 @@ fn every_query(alone: bool, repo: &GitRepo, id: &dyn Fn(&str) -> String, who: Wh
     let under = owned(&["d/nested", "bin"]);
     Answers {
         // A name is judged without a repository, whatever the environment.
-        valid: ask(alone, repo, Expect::Library, |repo| {
+        valid: ask(alone, repo, Expect::Same, |repo| {
             repo.is_valid_branch("feature/x")
         }),
         kinds: ask(alone, repo, replaced, |repo| repo.object_types(&objects)),
@@ -267,7 +257,7 @@ fn every_query(alone: bool, repo: &GitRepo, id: &dyn Fn(&str) -> String, who: Wh
         target: ask(alone, repo, replaced, |repo| {
             repo.symbolic_target("refs/heads/sym2")
         }),
-        branch: ask(alone, repo, replaced, GitRepo::current_branch),
+        branch: ask(alone, repo, replaced, |repo| repo.current_branch()),
         entries: ask(alone, repo, replaced, |repo| {
             repo.tree_entries("refs/heads/main", &paths)
         }),
@@ -283,14 +273,14 @@ fn every_query(alone: bool, repo: &GitRepo, id: &dyn Fn(&str) -> String, who: Wh
         descends: ask(alone, repo, replaced, |repo| {
             repo.is_ancestor(&second, &third)
         }),
-        base: ask(alone, repo, replaced, |repo| repo.merge_base(&third, &side)),
+        base: ask(alone, repo, replaced, |repo| {
+            repo.merge_bases(&third, &side)
+        }),
         directories: ask(alone, repo, stored, |repo| {
             Ok((repo.git_dir()?, repo.common_dir()?))
         }),
-        top: ask(alone, repo, stored, |repo| {
-            GitRepo::discover(&repo.root).map(|found| found.root)
-        })
-        .inspect(|_| assert!(!first.is_empty())),
+        top: ask(alone, repo, stored, |repo| repo.top_level())
+            .inspect(|_| assert!(!first.is_empty())),
     }
 }
 
@@ -319,7 +309,7 @@ impl Walkers {
     }
 }
 
-/// How a query is asked: of both backends, which have to agree; of the
+/// How a query is asked: of the program and of `git`, which have to agree; of the
 /// library, which has to answer; or of `git`.
 #[derive(Clone, Copy)]
 enum Asking {
@@ -333,14 +323,12 @@ impl Asking {
         self,
         repo: &GitRepo,
         expect: Expect,
-        query: impl Fn(&GitRepo) -> Result<T>,
+        query: impl Fn(&dyn Queries) -> Result<T>,
     ) -> Found<T> {
         match self {
             Self::Both => agree(repo, expect, query),
             Self::Library => ask(true, repo, expect, query),
-            Self::Git => {
-                with_backend(Choice::Subprocess, || query(repo)).map_err(|error| error.to_string())
-            }
+            Self::Git => query(&Oracle(repo)).map_err(|error| error.to_string()),
         }
     }
 }
@@ -399,18 +387,8 @@ fn every_walk(asking: Asking, repo: &GitRepo, id: &dyn Fn(&str) -> String, who: 
     }
 }
 
-/// `git` makes the first comparison of trees in a process, whoever is
-/// asked; where the library is not asked at all this changes nothing.
-fn prime(repo: &GitRepo, empty: &str) {
-    let first = with_backend(Choice::Library, || {
-        repo.tree_changes(empty, empty, Changed::All)
-    });
-    drop(first);
-}
-
 fn walked(stage: &Stage, repo: &str, who: Walkers) -> Walks {
     let repo = stage.repo(repo);
-    prime(&repo, &stage.id("empty-tree"));
     every_walk(Asking::Both, &repo, &|name| stage.id(name), who)
 }
 
@@ -485,28 +463,34 @@ fn assert_undisturbed(stage: &Stage, answers: &Answers) {
     let tree = (stage.id("tree"), "tree".to_owned());
     assert_eq!(answers.peeled, Ok(vec![Some(tree)]), "{at}");
     assert_eq!(answers.descends, Ok(true), "{at}");
-    assert_eq!(answers.base, Ok(Some(stage.id("first"))), "{at}");
+    assert_eq!(answers.base, Ok(vec![stage.id("first")]), "{at}");
     let store = stage.base.join("loose/.git");
     assert_eq!(answers.directories, Ok((store.clone(), store)), "{at}");
     assert_eq!(answers.top, Ok(stage.base.join("loose")), "{at}");
 }
 
-fn git_for_the_environment() -> Who {
-    assert_eq!(library::environment(), Some(ENVIRONMENT));
-    Who::all(Expect::Git(ENVIRONMENT))
-}
-
-fn git_for_the_environment_walks() -> Walkers {
-    assert_eq!(library::environment(), Some(ENVIRONMENT));
-    Walkers::all(Expect::Git(ENVIRONMENT))
+/// Every answer and every walk is refused for a setup that is not read.
+fn assert_unsupported(stage: &Stage, repo: &str, case: &str) {
+    let answers = compared(stage, repo, Who::all(Expect::Own));
+    let walks = walked(stage, repo, Walkers::all(Expect::Own));
+    for refused in [
+        answers.main.unwrap_err(),
+        answers.kinds.unwrap_err(),
+        answers.blobs.unwrap_err(),
+        answers.directories.unwrap_err(),
+        walks.changes.unwrap_err(),
+        walks.history.unwrap_err(),
+    ] {
+        assert!(refused.contains(UNSUPPORTED), "{case}: {refused}");
+    }
 }
 
 #[test]
-fn variables_that_place_the_repository_are_git_s_to_read() {
+fn variables_that_place_the_repository_elsewhere_are_refused() {
     if !alone!() {
         return;
     }
-    let name = "variables_that_place_the_repository_are_git_s_to_read";
+    let name = "variables_that_place_the_repository_elsewhere_are_refused";
     let cases: [(&str, Variables); 9] = [
         ("dir", |stage| vec![("GIT_DIR", stage.path("other/.git"))]),
         ("dir-and-tree", |stage| {
@@ -534,22 +518,11 @@ fn variables_that_place_the_repository_are_git_s_to_read() {
     let Some((stage, case)) = staged(name, &cases) else {
         return;
     };
-    let answers = compared(&stage, "loose", git_for_the_environment());
-    let walks = walked(&stage, "loose", git_for_the_environment_walks());
-    let elsewhere = Ok(Some(stage.id("other-main")));
     match case.as_str() {
-        // The refs are those of the repository the variable names, and
-        // the objects of this one are not there.
-        "dir" | "dir-and-tree" => {
-            assert_eq!(answers.main, elsewhere, "{case}");
-            walks.changes.unwrap_err();
-            walks.published.unwrap_err();
-            walks.history.unwrap_err();
-        }
-        // Whether Git reads this one without `GIT_DIR` is Git's matter.
-        "common" => {}
-        "tree" => assert_eq!(answers.main, Ok(Some(stage.id("merge"))), "{case}"),
+        "dir" | "dir-and-tree" | "tree" | "common" => assert_unsupported(&stage, "loose", &case),
         _ => {
+            let answers = compared(&stage, "loose", Who::all(Expect::Same));
+            let walks = walked(&stage, "loose", Walkers::all(Expect::Same));
             assert_undisturbed(&stage, &answers);
             assert_undisturbed_walks(&|name| stage.id(name), &walks);
         }
@@ -557,11 +530,11 @@ fn variables_that_place_the_repository_are_git_s_to_read() {
 }
 
 #[test]
-fn variables_that_place_the_objects_are_git_s_to_read() {
+fn variables_that_place_the_objects_elsewhere_are_refused() {
     if !alone!() {
         return;
     }
-    let name = "variables_that_place_the_objects_are_git_s_to_read";
+    let name = "variables_that_place_the_objects_elsewhere_are_refused";
     let cases: [(&str, Variables); 2] = [
         ("objects", |stage| {
             vec![("GIT_OBJECT_DIRECTORY", stage.path("other/.git/objects"))]
@@ -574,34 +547,7 @@ fn variables_that_place_the_objects_are_git_s_to_read() {
     let Some((stage, case)) = staged(name, &cases) else {
         return;
     };
-    let who = git_for_the_environment();
-    let answers = compared(&stage, "loose", who);
-    let blob = [stage.id("other-blob")];
-    // In the repository itself there is no such object.
-    let there = agree(&stage.repo("loose"), who.replaced, |repo| {
-        repo.object_types(&blob)
-    });
-    let kind = there.unwrap().remove(&blob[0]).unwrap();
-    assert_eq!(kind.as_deref(), Some("blob"), "{case}");
-    let read = agree(&stage.repo("loose"), who.replaced, |repo| {
-        repo.blob_text(&blob[0])
-    });
-    assert_eq!(read.as_deref(), Ok("only there\n"), "{case}");
-    let walks = walked(&stage, "loose", git_for_the_environment_walks());
-    if case == "alternates" {
-        assert_undisturbed(&stage, &answers);
-        assert_undisturbed_walks(&|name| stage.id(name), &walks);
-    } else {
-        walks.changes.unwrap_err();
-        walks.paths.unwrap_err();
-        walks.projected.unwrap_err();
-        walks.history.unwrap_err();
-        // The refs stay; the objects they name are in the other directory.
-        assert_eq!(answers.main, Ok(Some(stage.id("merge"))));
-        let kinds = answers.kinds.unwrap();
-        assert!(kinds.values().all(Option::is_none), "{kinds:?}");
-        answers.blobs.unwrap_err();
-    }
+    assert_unsupported(&stage, "loose", &case);
 }
 
 /// `third` stands replaced by `second` unless the configuration, wherever
@@ -625,11 +571,11 @@ fn assert_replaced_walks(stage: &Stage, who: Walkers, replaced: bool) {
 }
 
 #[test]
-fn configuration_from_the_environment_is_git_s_to_read() {
+fn configuration_from_the_environment_is_read() {
     if !alone!() {
         return;
     }
-    let name = "configuration_from_the_environment_is_git_s_to_read";
+    let name = "configuration_from_the_environment_is_read";
     let cases: [(&str, Variables); 8] = [
         ("count", |_| {
             vec![
@@ -664,8 +610,8 @@ fn configuration_from_the_environment_is_git_s_to_read() {
     let Some((stage, case)) = staged(name, &cases) else {
         return;
     };
-    let who = git_for_the_environment();
-    let walkers = git_for_the_environment_walks();
+    let who = Who::all(Expect::Same);
+    let walkers = Walkers::all(Expect::Same);
     match case.as_str() {
         "no-system-plain" => {
             assert_undisturbed(&stage, &compared(&stage, "loose", who));
@@ -684,11 +630,11 @@ fn configuration_from_the_environment_is_git_s_to_read() {
 }
 
 #[test]
-fn files_that_cut_the_history_are_git_s_to_read() {
+fn files_that_cut_the_history_are_read_or_refused() {
     if !alone!() {
         return;
     }
-    let name = "files_that_cut_the_history_are_git_s_to_read";
+    let name = "files_that_cut_the_history_are_read_or_refused";
     let cases: [(&str, Variables); 2] = [
         ("grafts", |stage| {
             vec![("GIT_GRAFT_FILE", stage.path("grafts"))]
@@ -697,15 +643,30 @@ fn files_that_cut_the_history_are_git_s_to_read() {
             vec![("GIT_SHALLOW_FILE", stage.path("shallow"))]
         }),
     ];
-    let Some((stage, _)) = staged(name, &cases) else {
+    let Some((stage, case)) = staged(name, &cases) else {
         return;
     };
-    let answers = compared(&stage, "loose", git_for_the_environment());
+    if case == "grafts" {
+        // What does not walk the history is answered; a walk is refused.
+        let answers = compared(&stage, "loose", Who::all(Expect::Own));
+        assert_eq!(answers.main, Ok(Some(stage.id("merge"))));
+        let walks = walked(&stage, "loose", Walkers::all(Expect::Own));
+        for refused in [
+            answers.descends.unwrap_err(),
+            answers.base.unwrap_err(),
+            walks.published.unwrap_err(),
+            walks.history.unwrap_err(),
+        ] {
+            assert!(refused.contains(UNSUPPORTED), "{refused}");
+        }
+        return;
+    }
+    let answers = compared(&stage, "loose", Who::all(Expect::Same));
     // `third` has no parent any more.
     assert_eq!(answers.descends, Ok(false), "{answers:?}");
     assert_eq!(answers.main, Ok(Some(stage.id("merge"))));
     // So `second` is in no range above `first`, and `third` is a root.
-    let walks = walked(&stage, "loose", git_for_the_environment_walks());
+    let walks = walked(&stage, "loose", Walkers::all(Expect::Same));
     let published = walks.published.unwrap();
     let commits = published.iter().filter(|object| object.name.is_none());
     assert_eq!(commits.count(), 3, "{published:?}");
@@ -720,11 +681,11 @@ fn files_that_cut_the_history_are_git_s_to_read() {
 }
 
 #[test]
-fn variables_that_change_no_read_keep_the_library() {
+fn variables_that_change_no_read_change_no_answer() {
     if !alone!() {
         return;
     }
-    let name = "variables_that_change_no_read_keep_the_library";
+    let name = "variables_that_change_no_read_change_no_answer";
     let cases: [(&str, Variables); 6] = [
         ("trace", |_| vec![("GIT_TRACE", "1".to_owned())]),
         ("trace-file", |stage| {
@@ -745,23 +706,22 @@ fn variables_that_change_no_read_keep_the_library() {
     let Some((stage, _)) = staged(name, &cases) else {
         return;
     };
-    assert_eq!(library::environment(), None);
-    let answers = compared(&stage, "loose", Who::all(Expect::Library));
+    let answers = compared(&stage, "loose", Who::all(Expect::Same));
     assert_undisturbed(&stage, &answers);
-    let walks = walked(&stage, "loose", Walkers::all(Expect::Library));
+    let walks = walked(&stage, "loose", Walkers::all(Expect::Same));
     assert_undisturbed_walks(&|name| stage.id(name), &walks);
 }
 
-/// Variables `git` reads for a comparison. No `git` this program starts
-/// sees the four that change what a pathspec selects, so the answers are
-/// the plain ones; the library stands back all the same.
+/// Variables `git` reads for a comparison, and settings of a user for the
+/// commands `git` would run: the program reads none of them, and answers
+/// as if they were not there.
 #[test]
-fn variables_that_change_a_comparison_are_git_s_to_read() {
+fn what_only_a_git_command_reads_changes_no_answer() {
     if !alone!() {
         return;
     }
-    let name = "variables_that_change_a_comparison_are_git_s_to_read";
-    let cases: [(&str, Variables); 7] = [
+    let name = "what_only_a_git_command_reads_changes_no_answer";
+    let cases: [(&str, Variables); 12] = [
         ("literal", |_| {
             vec![("GIT_LITERAL_PATHSPECS", "1".to_owned())]
         }),
@@ -777,36 +737,6 @@ fn variables_that_change_a_comparison_are_git_s_to_read() {
         ("damaged-index", |stage| {
             vec![("GIT_INDEX_FILE", stage.path("damaged-index"))]
         }),
-    ];
-    let Some((stage, case)) = staged(name, &cases) else {
-        return;
-    };
-    let walks = walked(&stage, "loose", git_for_the_environment_walks());
-    if case != "damaged-index" {
-        assert_undisturbed_walks(&|name| stage.id(name), &walks);
-        return;
-    }
-    // Only the comparison that reads the index fails.
-    let at = format!("{walks:?}");
-    for records in [&walks.changes, &walks.texts, &walks.leaves] {
-        let refused = records.as_ref().unwrap_err();
-        assert!(refused.contains("index file"), "{at}");
-    }
-    assert_eq!(walks.paths.map(|paths| paths.len()), Ok(PATHS), "{at}");
-    assert_eq!(walks.history.map(|history| history.len()), Ok(4), "{at}");
-    assert_eq!(walks.projected.map(|objects| objects.len()), Ok(2), "{at}");
-}
-
-/// Settings of a user for the commands behind the comparisons and the
-/// walks: the library reads none of them, so a command that reads one is
-/// `git`'s, and a command that does not stays with the library.
-#[test]
-fn a_user_s_settings_for_a_command_send_only_that_command_to_git() {
-    if !alone!() {
-        return;
-    }
-    let name = "a_user_s_settings_for_a_command_send_only_that_command_to_git";
-    let cases: [(&str, Variables); 5] = [
         ("histogram", |stage| {
             vec![("HOME", stage.path("home/histogram"))]
         }),
@@ -824,63 +754,24 @@ fn a_user_s_settings_for_a_command_send_only_that_command_to_git() {
     let Some((stage, case)) = staged(name, &cases) else {
         return;
     };
-    assert_eq!(library::environment(), None);
-    let (library, git) = (Expect::Library, Expect::Git(READ_BY_COMMAND));
-    let who = match case.as_str() {
-        "histogram" | "order-file" => Walkers {
-            diff_tree: git,
-            diff: git,
-            rev_list: library,
-            log: git,
-        },
-        "colour" => Walkers::all(library),
-        "log-date" => Walkers {
-            log: git,
-            ..Walkers::all(library)
-        },
-        "tree-depth" => Walkers::all(git),
-        other => panic!("{other}"),
+    // `git` orders by the file, refuses a damaged index and a tree below
+    // the depth of the user; where it reads nothing of the kind the two
+    // agree.
+    let expect = match case.as_str() {
+        "damaged-index" | "order-file" | "tree-depth" => Expect::Own,
+        _ => Expect::Same,
     };
-    let walks = walked(&stage, "loose", who);
-    let at = format!("{case}: {walks:?}");
-    match case.as_str() {
-        // `git log` prints the records in the order of the file, with
-        // what the file does not name last; `git diff-tree` does not.
-        "order-file" => {
-            let texts = told(&walks.texts.unwrap());
-            assert_eq!(texts.len(), 8, "{at}");
-            assert_eq!(texts[0], "A d.txt", "{at}");
-            let history = walks.history.unwrap();
-            assert_eq!(history.len(), 4, "{at}");
-            assert_eq!(told(&history[0].1).last().unwrap(), "A d.txt", "{at}");
-            assert_eq!(walks.paths.map(|paths| paths.len()), Ok(PATHS), "{at}");
-            assert_eq!(walks.projected.map(|objects| objects.len()), Ok(2), "{at}");
-        }
-        // `git` refuses the trees below the second level, if it knows
-        // the key.
-        "tree-depth" if git_at_least(2, 43) => {
-            let refused = walks.texts.unwrap_err();
-            assert!(
-                refused.contains("exceeded maximum allowed tree depth"),
-                "{at}"
-            );
-            walks.published.unwrap_err();
-            walks.history.unwrap_err();
-            assert_eq!(walks.paths.map(|paths| paths.len()), Ok(PATHS));
-        }
-        _ => assert_undisturbed_walks(&|name| stage.id(name), &walks),
-    }
+    let walks = walked(&stage, "loose", Walkers::all(expect));
+    assert_undisturbed_walks(&|name| stage.id(name), &walks);
 }
 
-/// No variable here: `git` finds these files by itself, and the library
-/// never looks. Each is covered by something the library sees in the
-/// repository or in the question.
+/// No variable here: files `git` finds by itself.
 #[test]
-fn configuration_outside_the_repository_is_git_s_to_read() {
+fn configuration_outside_the_repository_is_read() {
     if !alone!() {
         return;
     }
-    let name = "configuration_outside_the_repository_is_git_s_to_read";
+    let name = "configuration_outside_the_repository_is_read";
     let cases: [(&str, Variables); 5] = [
         ("none", |_| Vec::new()),
         ("unreplaced", |stage| {
@@ -897,115 +788,49 @@ fn configuration_outside_the_repository_is_git_s_to_read() {
     let Some((stage, case)) = staged(name, &cases) else {
         return;
     };
-    assert_eq!(library::environment(), None);
-    let replace_refs = Who {
-        replaced: Expect::Git(REPLACE_REFS),
-        stored: Expect::Library,
-    };
-    let replaced_walks = Walkers::all(Expect::Git(REPLACE_REFS));
+    let who = Who::all(Expect::Same);
+    let walkers = Walkers::all(Expect::Same);
     match case.as_str() {
         "none" => {
-            let who = Who::all(Expect::Library);
             assert_undisturbed(&stage, &compared(&stage, "loose", who));
-            let walks = walked(&stage, "loose", Walkers::all(Expect::Library));
+            let walks = walked(&stage, "loose", walkers);
             assert_undisturbed_walks(&|name| stage.id(name), &walks);
-            assert_replacement(&stage, &compared(&stage, "replaced", replace_refs), true);
-            assert_replaced_walks(&stage, replaced_walks, true);
+            assert_replacement(&stage, &compared(&stage, "replaced", who), true);
+            assert_replaced_walks(&stage, walkers, true);
         }
         "unreplaced" => {
-            assert_replacement(&stage, &compared(&stage, "replaced", replace_refs), false);
-            assert_replaced_walks(&stage, replaced_walks, false);
+            assert_replacement(&stage, &compared(&stage, "replaced", who), false);
+            assert_replaced_walks(&stage, walkers, false);
         }
         "decomposed" => {
             let repo = stage.repo("composed");
-            let doubt = Expect::Git("argument is not precomposed");
-            // Whether Git finds the ref is the file system's matter.
-            let _ = agree(&repo, doubt, |repo| {
+            // Whether the other spelling finds the loose ref is the file
+            // system's matter, for the two alike.
+            agree(&repo, Expect::Same, |repo| {
                 repo.optional_oid("refs/heads/a\u{308}")
-            });
-            let stored = agree(&repo, Expect::Library, |repo| {
+            })
+            .unwrap();
+            let stored = agree(&repo, Expect::Same, |repo| {
                 repo.optional_oid("refs/heads/\u{e4}")
             });
             assert_eq!(stored, Ok(Some(stage.id("first"))));
         }
+        // `git` refuses a bare repository it was not sent to; the
+        // program was sent to it.
         "explicit" => {
-            let answers = compared(&stage, "bare", Who::all(Expect::Git(NO_ENTRY)));
-            // Git before 2.38 does not know the setting and answers.
-            let walks = walked(&stage, "bare", Walkers::all(Expect::Git(NO_ENTRY)));
-            if let Err(refused) = answers.main {
-                assert!(refused.contains("safe.bareRepository"), "{refused}");
-                answers.kinds.unwrap_err();
-                answers.directories.unwrap_err();
-                walks.paths.unwrap_err();
-                walks.history.unwrap_err();
-            }
+            let answers = compared(&stage, "bare", Who::all(Expect::Own));
+            assert_eq!(answers.main, Ok(Some(stage.id("merge"))));
+            let walks = walked(&stage, "bare", Walkers::all(Expect::Own));
+            assert_eq!(walks.history.map(|history| history.len()), Ok(4));
         }
         "included" => {
-            let who = Who::all(Expect::Git("config include"));
             let answers = compared(&stage, "including", who);
             assert_eq!(answers.main, Ok(Some(stage.id("merge"))));
-            let walks = walked(
-                &stage,
-                "including",
-                Walkers::all(Expect::Git("config include")),
-            );
+            let walks = walked(&stage, "including", walkers);
             assert_undisturbed_walks(&|name| stage.id(name), &walks);
         }
         other => panic!("{other}"),
     }
-}
-
-// With a file Git cannot parse in its user's configuration every `git`
-// fails. The library does not read that file, and asks Git whether it
-// starts before it answers. A name is judged without a repository: that is
-// the recorded difference between the backends.
-#[test]
-fn a_user_configuration_git_cannot_parse_stops_every_read() {
-    if !alone!() {
-        return;
-    }
-    let name = "a_user_configuration_git_cannot_parse_stops_every_read";
-    let cases: [(&str, Variables); 1] =
-        [("broken", |stage| vec![("HOME", stage.path("home/broken"))])];
-    let Some((stage, _)) = staged(name, &cases) else {
-        return;
-    };
-    let repo = stage.repo("loose");
-    let refused = Expect::Git(GIT_REFUSES);
-    let (merge, blob) = (stage.id("merge"), stage.id("blob"));
-    let ids = [merge.clone(), blob.clone()];
-    let none: Vec<String> = Vec::new();
-    let main = "refs/heads/main";
-    agree(&repo, refused, |repo| repo.optional_oid(main)).unwrap_err();
-    agree(&repo, refused, GitRepo::current_branch).unwrap_err();
-    agree(&repo, refused, |repo| repo.object_types(&ids)).unwrap_err();
-    agree(&repo, refused, |repo| repo.read_blobs(&ids[1..])).unwrap_err();
-    agree(&repo, refused, |repo| repo.unreplaced_object(&blob)).unwrap_err();
-    agree(&repo, refused, |repo| repo.is_ancestor(&merge, &merge)).unwrap_err();
-    agree(&repo, refused, |repo| {
-        repo.list_tree(main, &none, false, false)
-    })
-    .unwrap_err();
-    agree(&repo, refused, GitRepo::common_dir).unwrap_err();
-    let top = |repo: &GitRepo| GitRepo::discover(&repo.root).map(|found| found.root);
-    agree(&repo, refused, top).unwrap_err();
-    // A query the library leaves to Git fails as Git does.
-    let doubt = Expect::Git("the library does not find the ref");
-    agree(&repo, doubt, |repo| repo.optional_oid("refs/heads/absent")).unwrap_err();
-    // The comparisons and the walks are answered from `git`'s listing of
-    // its configuration, which it cannot make.
-    let walks = walked(&stage, "loose", Walkers::all(Expect::Git(UNLISTED)));
-    walks.changes.unwrap_err();
-    walks.texts.unwrap_err();
-    walks.paths.unwrap_err();
-    walks.published.unwrap_err();
-    walks.projected.unwrap_err();
-    walks.history.unwrap_err();
-    let valid = |repo: &GitRepo| repo.is_valid_branch("feature/x");
-    with_backend(Choice::Subprocess, || valid(&repo)).unwrap_err();
-    let (answer, taken) = routes(|| with_backend(Choice::Library, || valid(&repo)));
-    assert!(answer.unwrap());
-    assert_eq!(taken, [(Helper::NameValidation, Route::Library)]);
 }
 
 fn lines(path: &Path) -> usize {
@@ -1017,12 +842,12 @@ fn lines(path: &Path) -> usize {
 /// own start, for a `git` that would not trace.
 #[cfg(unix)]
 #[test]
-fn the_library_starts_no_git_process() {
+fn the_in_process_queries_start_no_git_process() {
     use std::os::unix::fs::PermissionsExt;
 
     const TRACE: &str = "GIT_TRACE2_EVENT";
     const STARTS: &str = "WORKSPACE_MGR_TEST_STARTS";
-    let name = "the_library_starts_no_git_process";
+    let name = "the_in_process_queries_start_no_git_process";
     let Some(starts) = std::env::var_os(STARTS).map(PathBuf::from) else {
         let directory = tempfile::tempdir().unwrap();
         let base = directory.path().canonicalize().unwrap();
@@ -1054,7 +879,6 @@ fn the_library_starts_no_git_process() {
         assert!(lines(&plain) > 1 && lines(&shimmed) > 1 && lines(&starts) > 1);
         return;
     };
-    assert_eq!(library::environment(), None);
     let trace = PathBuf::from(std::env::var_os(TRACE).unwrap());
     for format in FORMATS {
         let lab = Lab::new(format);
@@ -1064,41 +888,33 @@ fn the_library_starts_no_git_process() {
             if !["loose", "packed", "loose-over-packed", "alternates"].contains(&shape.name) {
                 continue;
             }
-            // Git is asked once whether it starts in the repository, and
-            // not again while its configuration files stay as they are.
-            let who = Who::all(Expect::Library);
-            let unasked = (lines(&trace), lines(&starts));
-            let first = with_backend(Choice::Library, || shape.repo.current_branch());
-            assert_eq!(first.unwrap().as_deref(), Some("main"));
+            // Not one `git`, from the first query on.
+            let who = Who::all(Expect::Same);
             let before = (lines(&trace), lines(&starts));
-            assert!(before.0 > unasked.0, "{}", shape.name);
             assert!(before.0 > 1);
             let answers = every_query(true, &shape.repo, &|name| lab.id(name).to_owned(), who);
             assert_eq!((lines(&trace), lines(&starts)), before, "{}", shape.name);
-            assert_eq!(answers.base, Ok(Some(lab.id("first").to_owned())));
+            assert_eq!(answers.base, Ok(vec![lab.id("first").to_owned()]));
+            assert_eq!(answers.branch, Ok(Some("main".to_owned())));
             let kinds = answers.kinds.unwrap();
             assert_eq!(kinds[lab.id("merge")].as_deref(), Some("commit"));
             asked += 1;
         }
         assert_eq!(asked, 4);
 
-        // The same for what the library reads from the listing of the
-        // configuration and for what it writes: `git` lists once, and no
-        // question or write after that starts it again.
+        // The same for what is read from the configuration and for what
+        // is written.
         let repo = lab.copy("written");
         git(&repo, ["remote", "add", "o", "https://e.invalid/o"]);
-        let unasked = begun(&trace);
-        let filemode = |repo: &GitRepo| {
-            let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
-            Ok(read.stdout)
-        };
-        ask(true, &repo, Expect::Library, filemode).unwrap();
         let before = (begun(&trace), lines(&starts));
-        assert!(before.0 > unasked, "{format}");
         let (second, third) = (lab.id("second").to_owned(), lab.id("third").to_owned());
         let turn = std::cell::Cell::new(false);
-        type Step<'a> = &'a dyn Fn(&GitRepo) -> Result<String>;
-        let steps: [(&str, Step<'_>); 7] = [
+        type Step<'a> = &'a dyn Fn(&dyn Queries) -> Result<String>;
+        let steps: [(&str, Step<'_>); 8] = [
+            ("filemode", &|repo| {
+                let read = repo.config_read(ConfigForm::Bool, "core.filemode")?;
+                Ok(read.stdout)
+            }),
             ("config", &|repo| {
                 let name = repo.config_read(ConfigForm::Text, "user.name")?;
                 Ok(name.stdout)
@@ -1128,53 +944,30 @@ fn the_library_starts_no_git_process() {
         ];
         let mut answers = Vec::new();
         for (step, query) in steps {
-            answers.push(ask(true, &repo, Expect::Library, query).unwrap());
+            answers.push(ask(true, &repo, Expect::Same, query).unwrap());
             let after = (begun(&trace), lines(&starts));
             assert_eq!(after, before, "{format} {step}");
         }
-        assert_eq!(answers[1], "https://e.invalid/o\n");
-        assert_eq!(git(&repo, ["rev-parse", "refs/heads/moved"]), answers[6]);
-        // By `git`, each is a process of its own.
+        assert_eq!(answers[2], "https://e.invalid/o\n");
+        assert_eq!(git(&repo, ["rev-parse", "refs/heads/moved"]), answers[7]);
+        // The oracle of the tests runs `git` for each, so the watch works.
         for (step, query) in steps {
             let before = begun(&trace);
-            with_backend(Choice::Subprocess, || query(&repo)).unwrap();
-            assert_eq!(begun(&trace) - before, 1, "{format} {step}");
+            query(&Oracle(&repo)).unwrap();
+            assert!(begun(&trace) > before, "{format} {step}");
         }
 
-        // `git` makes the first comparison of trees, with one `diff-tree`
-        // that reads the index. No comparison, listing or history after it
-        // starts `git` again.
+        // No comparison, listing or history starts `git` either.
         let id = |name: &str| lab.id(name).to_owned();
-        let empty = lab.id("empty-tree");
-        let before = (begun(&trace), lines(&starts));
-        let (first, taken) = routes(|| {
-            with_backend(Choice::Library, || {
-                repo.tree_changes(empty, empty, Changed::All)
-            })
-        });
-        assert_eq!(first.unwrap(), []);
-        let unread = Route::Subprocess(UNREAD_INDEX);
-        assert_eq!(taken, [(Helper::TreeChanges, unread)], "{format}");
-        assert_eq!(begun(&trace) - before.0, 1, "{format}");
-        assert!(last_begun(&trace).contains("\"diff-tree\""), "{format}");
         let before = (begun(&trace), lines(&starts));
         assert!(before.1 == 0 || before.1 > 1);
-        let walks = every_walk(Asking::Library, &repo, &id, Walkers::all(Expect::Library));
+        let walks = every_walk(Asking::Library, &repo, &id, Walkers::all(Expect::Same));
         assert_eq!((begun(&trace), lines(&starts)), before, "{format}");
         assert_undisturbed_walks(&id, &walks);
-        let by_git = every_walk(Asking::Git, &repo, &id, Walkers::all(Expect::Library));
-        assert_eq!(begun(&trace) - before.0, WALKS, "{format}");
+        let by_git = every_walk(Asking::Git, &repo, &id, Walkers::all(Expect::Same));
+        assert!(begun(&trace) - before.0 >= WALKS, "{format}");
         assert_undisturbed_walks(&id, &by_git);
     }
-}
-
-/// The line of the last `git` process the trace has seen begin.
-fn last_begun(trace: &Path) -> String {
-    let events = fs::read_to_string(trace).unwrap_or_default();
-    let mut begun = events
-        .lines()
-        .filter(|line| line.contains("\"event\":\"start\""));
-    begun.next_back().unwrap_or_default().to_owned()
 }
 
 /// The `git` processes the trace has seen begin.

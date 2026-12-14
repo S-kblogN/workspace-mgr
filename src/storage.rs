@@ -1369,12 +1369,7 @@ pub(crate) fn archived_lfs_entries(
             };
             let unchanged = pointer == old_pointer;
             if !unchanged {
-                let attributes = repo.run(["check-attr", "-z", "filter", "--", &path])?;
-                let filter = attributes
-                    .stdout
-                    .split('\0')
-                    .nth(2)
-                    .unwrap_or("unspecified");
+                let filter = repo.filter_attribute(&path)?;
                 let mut configured = false;
                 for kind in ["clean", "process"] {
                     let output =
@@ -1968,49 +1963,14 @@ fn validate_unignored(
             atomic_write_bytes(&resolved_under(shadow.path(), &ignore), &contents)?;
         }
     }
-    let mut input = probes.join("\0");
-    input.push('\0');
-    let git_dir = repo.git_dir()?;
-    let git_dir = git_dir.canonicalize().at(&git_dir)?;
-    let mut args = vec![
-        "--git-dir".to_owned(),
-        git_dir.to_string_lossy().into_owned(),
-        "--work-tree".to_owned(),
-        shadow.path().to_string_lossy().into_owned(),
-    ];
-    let excludes = repo.config_read(ConfigForm::Path, "core.excludesFile")?;
-    if excludes.success() && !excludes.stdout.trim().is_empty() {
-        let configured = Path::new(excludes.stdout.trim());
-        let absolute = if configured.is_absolute() {
-            configured.to_path_buf()
-        } else {
-            repo.root.join(configured)
-        };
-        args.extend([
-            "-c".to_owned(),
-            format!("core.excludesFile={}", absolute.display()),
-        ]);
+    let ignored = repo.shadow_ignored(shadow.path(), probes)?;
+    if ignored.is_empty() {
+        return Ok(());
     }
-    args.extend(["check-ignore", "--no-index", "-z", "--stdin"].map(str::to_owned));
-    let output = crate::process::run_with(
-        "git",
-        args,
-        shadow.path(),
-        &BTreeMap::new(),
-        Some(&input),
-        false,
-    )?;
-    match output.code {
-        0 => Err(Error::message(format!(
-            "{description} is still excluded by user Git ignore rules: {}; adjust those rules explicitly before retrying",
-            output.stdout.trim_end_matches('\0').replace('\0', ", ")
-        ))),
-        1 => Ok(()),
-        _ => Err(Error::message(format!(
-            "cannot validate Git ignore rules: {}",
-            output.stderr.trim()
-        ))),
-    }
+    Err(Error::message(format!(
+        "{description} is still excluded by user Git ignore rules: {}; adjust those rules explicitly before retrying",
+        ignored.join(", ")
+    )))
 }
 
 fn write_placement(repo: &GitRepo, path: &str, target: StorageTarget, reason: &str) -> Result<()> {

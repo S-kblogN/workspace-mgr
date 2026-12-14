@@ -5,6 +5,176 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.8.20] - 2026-12-14
+
+Every local Git operation now has exactly one implementation. An operation
+is either done inside the process by the `gix` library or run by the `git`
+executable; nothing chooses between the two at run time, and an operation
+done in the process never runs `git` instead. Results are the ones `git`
+gives for ordinary repositories; error texts are the program's own.
+
+### Removed
+
+- The environment variable `WORKSPACE_MGR_GIT_BACKEND` of 0.8.17 to 0.8.19
+  (`auto`, `git`, and the test-only `library`). It is no longer read;
+  setting it changes nothing.
+- The second, `git`-running body of every helper that is done in the
+  process, the list of moved helpers, the routing between the two bodies
+  and every "doubt" that sent a question back to `git`, with the bounds
+  that went with them (object size, `packed-refs` size, history length,
+  number of trees or prefixes).
+- The benchmark `bench_backends` and the test file `tests/git_backends.rs`,
+  which compared the two bodies inside one build.
+
+### Changed
+
+- Done in the process by `gix`, always: branch and remote name checks;
+  repository discovery, the Git directory and the common directory; config
+  reads and remote URLs; reads of refs, `HEAD` and the current branch; ref
+  updates and creations with their reflog entries; object kinds, blob
+  reads, unreplaced objects, peeling; `hash-object` and blob writes; tree
+  entries, listings (with sizes too) and file content at a revision;
+  ancestry and merge base; changed paths and tree comparisons; the listing
+  of new objects; the changes of the commits of a range; the ignore rule
+  that decides a path. New in the process in this release: the ignore rule
+  that decides a path, with its file and line (`ignore_rules`, was `git
+  check-ignore -v -z --non-matching --no-index --stdin`, asked by `plan`,
+  `publish` and the check of nested repositories); whether the ignore
+  rules hide one path with the index left aside (`ignores_unindexed`, was
+  `git check-ignore --no-index`); whether two trees differ below given
+  paths (`changes_within`, was `git diff --name-only`); and the listing of
+  new objects (`new_objects`, was `git rev-list --objects`, measured by
+  `plan` and `publish`). A plan or a publication now starts no `git
+  check-ignore` and no `git rev-list`.
+- `ignore_rules` is Git's own walk written over the pattern lists of the
+  `gix-ignore` crate, not the library's ignore stack, which differed from
+  `git` in a fifth of the rows of 800 random repositories. It reads the
+  root `.gitignore`, the `.gitignore` of each leading directory,
+  `info/exclude` and the file of `core.excludesFile` (or the XDG default)
+  in Git's order at each call, asks each leading directory before the
+  path, and reports the line as it stands in the file.
+- Every remaining `git check-ignore` and `git check-attr` call is a
+  function of `GitRepo` (`shadow_ignore_rules`, `shadow_ignored`,
+  `ignores_untracked`, `filter_attribute`), and the test that scans the
+  other source files for raw query commands covers both commands. The
+  texts `Git returned an incomplete nested ignore inventory` and `Git
+  returned a mismatched nested ignore path` now read `Git returned an
+  incomplete ignore inventory` and `Git returned a mismatched ignore
+  path`.
+- One dependency was added: `gix-ignore` 0.25.0 (MIT OR Apache-2.0), the
+  version the pinned `gix` 0.91.0 pairs with, without default features, no
+  C code and no network code. Its own dependencies were in `Cargo.lock`
+  already; `deny.toml` is unchanged.
+- Still run by `git`, always: fetch, push and `ls-remote`; commits; ref
+  deletions; everything that reads or writes the index or the work tree;
+  the worktree listing; the listing of refs under a prefix; on-disk object
+  sizes; clean filters and attributes; ignore questions that read the
+  index or are asked for a stand-in work tree; changed paths with rename
+  detection; the history of a manifest over all refs; commit messages.
+- `GIT_CONFIG_PARAMETERS` (what `git -c` hands to an alias or a hook) is
+  read by the operations done in the process, like the other
+  `GIT_CONFIG_*` variables.
+- A `.gitignore` that begins with a byte order mark other than the one of
+  UTF-8 is read as Git reads it: the mark is part of the first pattern. A
+  carriage return at the end of the last line of an ignore file, without
+  a line feed, is dropped as Git drops it.
+- `publish` refuses a path that Git lists as ignored where no rule read in
+  the process hides it, or only a negated one does, instead of letting it
+  pass: the two readings parting is reported, never taken for "no machine
+  rule". A directory that a negated rule re-includes is looked into, as
+  one that no rule names already was.
+- The merge base is every best common ancestor (`merge_bases`, as
+  `git merge-base --all`), no longer one picked by commit time. Where a
+  task branch and its base branch cross and share several, a publication
+  reads the configuration they hold if it is the same in all, and
+  otherwise refuses and asks for the base branch to be merged first.
+- `core.worktree` of a separate Git directory is read from that
+  directory's own configuration file only, as Git reads it during setup,
+  by one function for the local state and for the infrastructure
+  manifest; a file that one includes, or the file of the user, no longer
+  counts, and a `~` in it is not expanded, as Git does not expand it.
+- `ignore_rules` stops where `git` stops: at `info/exclude` or the file of
+  `core.excludesFile` that is a directory (they used to count as no
+  file), at `core.excludesFile` without a value or with a `~` and no
+  `HOME`, and at a `core.ignoreCase` that is no boolean. An empty `HOME`
+  is joined as Git joins it, and a configured path keeps its bytes. Given
+  `GIT_DIR` or `GIT_COMMON_DIR`, `info/exclude` is named below the
+  directory as the variable spells it, as Git names it. A path with a
+  leading `:` is refused.
+- `optional_oid` and `symbolic_target` refuse a name that is neither
+  `HEAD` nor a valid full ref name, where they used to find nothing.
+- A ref update made in the process beside `git pack-refs` or `git gc` no
+  longer fails with `cannot lock ref` where the library compared the ref
+  with a `packed-refs` that the other process had just replaced: the ref
+  is read anew under the locks and the update is tried again, five times
+  at most. An update that takes any value (the remote-tracking branch
+  after a push) names in its reflog line the value it replaced, also
+  then. A ref lock that cannot be taken is reported with its causes.
+- Remote URLs follow `git` in three more ways: an `insteadOf` or
+  `pushInsteadOf` with an empty value rewrites every URL; a `url`,
+  `pushurl`, `insteadOf` or `pushInsteadOf` key without a value is an
+  error for every remote; a remote whose name begins with `/` is no
+  remote. `No such remote` is the program's own error, no longer one that
+  poses as an exit of `git`. `doctor` checks the remote in the process.
+- A ref update made in the process that is refused is reported as
+  `cannot update the ref <name>: ...`, no longer as an exit of `git`; a
+  locked ref is still told apart from a remote that cannot be reached.
+- An object that is not found at once is looked for in the repository
+  opened anew, with the same configuration (what `git -c` hands down
+  included), at most once in a query.
+
+### Setups that are now an error
+
+These used to be handed to `git` silently. An operation done in the process
+now fails with `unsupported Git setup: ...` and names the setup:
+
+- refs stored in a reftable (`extensions.refStorage`), an unknown
+  repository extension, and a repository format version above 1 (reported
+  as a repository that cannot be opened);
+- `GIT_DIR` or `GIT_COMMON_DIR` that name another repository than the one
+  the command works in, `GIT_WORK_TREE` that names another directory than
+  its root, and `GIT_OBJECT_DIRECTORY` or
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`;
+- a grafts file (`info/grafts` or `GIT_GRAFT_FILE`), for ancestry, merge
+  base, the listing of new objects and the changes of a range;
+- an object that a partial clone has not fetched: no remote is contacted,
+  fetch the object with `git` and repeat the command;
+- a `reference-transaction` hook (a file in the hooks directory or a
+  `hook.<name>.event` setting), for ref updates, which are not made;
+- a remote that only a legacy `remotes/<name>` or `branches/<name>` file
+  defines, for remote URLs;
+- a tree nested deeper than 128 directories;
+- an ignore file the pattern parser would read otherwise than Git, with
+  the file and the line: one larger than 100 MiB (Git 2.45.3 and later
+  pass over it); a NUL byte in a line; a pattern of white space other
+  than spaces alone; 64 asterisks or more, or more groups of `**` than
+  the library follows; a bracket and a colon that name no set; with a Git
+  older than 2.52, two asterisks beside other text or more than two in a
+  row; where `core.ignoreCase` is true, an escaped letter or a backslash
+  at the end of a pattern, a class whose letters Git does not fold
+  (`[O]ther`, `[!X]`, a range from one case into the other, a named class
+  of letters) and a byte of a Latin-1 capital letter; and folded case in
+  a locale whose character set is neither UTF-8 nor the one of the C
+  locale;
+- with a Git older than 2.46, an empty URL of a remote, which those
+  releases keep as a URL where later ones clear the list;
+- a ref file that is a symbolic link to a name below `refs/`, which Git
+  reads as a symbolic ref (`core.preferSymlinkRefs`), for every read of
+  that ref;
+- a configured path in the home of another user (`~name/`), below
+  `%(prefix)/` or marked `:(optional)`, wherever it is read as a path
+  (`core.excludesFile` for ignore rules among them), where such a read
+  used to give the value as it stands or, once refused, count as a key
+  that is not set; and, for ignore rules, `core.worktree` that names
+  another work tree than the checkout.
+
+### Known differences
+
+`docs/architecture.md`, "Known differences from `git`", lists what is read
+differently from `git` and left so. The ones most likely to be met: a
+`packed-refs.lock` left behind refuses a ref update; and a ref update
+writes a reflog only where `core.logAllRefUpdates` begins one.
+
 ## [0.8.19] - 2026-12-12
 
 Comparisons of two trees and the walk that replays what a task branch
