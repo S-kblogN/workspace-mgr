@@ -22,6 +22,7 @@ const MARKED: &str = "an ignore file that may start with a byte order mark";
 const ENDS_IN_CR: &str = "a carriage return at the end of an ignore file";
 const BLANK_PATTERN: &str = "a pattern that is empty or blank";
 const ASTERISKS: &str = "two asterisks beside other text";
+const ODD_SET: &str = "a bracket and a colon that name no set";
 const FOLDED_ESCAPE: &str = "an escape while case is folded";
 const FOLDED_CLASS: &str = "a class while case is folded";
 
@@ -85,10 +86,95 @@ const TEMPLATES: &[&[u8]] = &[
     b"[a", b"~", b"+", b"[+a]", b"[a-c]", b"[b-a]", b"[z-a]",
 ];
 
-const ALPHABETS: [(&str, &[&[u8]]); 3] = [
-    ("general", GENERAL),
-    ("stars", STARS),
-    ("templates", TEMPLATES),
+/// What stands beside the classes and escapes of [`folded`].
+#[rustfmt::skip]
+const BESIDE: &[&[u8]] = &[
+    b"a", b"b", b"A", b"B", b"x", b"Z", b".", b"*", b"*", b"?", b"/", b"/", b"**/", b"/**",
+    b"/**/", b"!", b"-", b"0", b"ini", b"D", b"d",
+];
+
+/// The bytes of a class: letters in both cases next to each other and at
+/// the ends of the alphabet, digits, and what means something in a class.
+const MEMBERS: &[u8] = b"aabbccAABBCCdDxXzZmM09-_.]^!@[`{/ ,";
+
+/// Every punctuation mark of ASCII, letters in both cases, digits and a
+/// space: what a backslash may stand before.
+const ESCAPED: &[u8] = b"!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~aabcxzAABCXZ019 ";
+
+fn member(random: &mut Random) -> Vec<u8> {
+    let byte = MEMBERS[random.below(MEMBERS.len())];
+    match chance(random, 12) {
+        true => vec![b'\\', ESCAPED[random.below(ESCAPED.len())]],
+        false => vec![byte],
+    }
+}
+
+/// A class: one to four bytes or ranges, a letter often with its other
+/// case, sometimes turned around, seldom left open or with a named set.
+fn class(random: &mut Random) -> Vec<u8> {
+    let mut class = b"[".to_vec();
+    match random.below(10) {
+        0 | 1 => class.push(b'!'),
+        2 => class.push(b'^'),
+        _ => {}
+    }
+    for _ in 0..[1, 1, 2, 2, 2, 3, 4][random.below(7)] {
+        match random.below(20) {
+            0..7 => class.extend(member(random)),
+            // A letter and its other case, in either order.
+            7..11 => {
+                let letter = b"abcdxz"[random.below(6)];
+                let pair = [letter, letter.to_ascii_uppercase()];
+                let first = random.below(2);
+                class.extend([pair[first], pair[1 - first]]);
+            }
+            11..19 => {
+                class.extend(member(random));
+                class.push(b'-');
+                match chance(random, 6) {
+                    true => class.extend_from_slice(b"[:alpha:]"),
+                    false => class.extend(member(random)),
+                }
+            }
+            _ => class.extend_from_slice(pick(random, &[b"[:upper:]", b"[:lower:]", b"[:"])),
+        }
+    }
+    if !chance(random, 4) {
+        class.push(b']');
+    }
+    class
+}
+
+/// Patterns of the shapes that are read with folded case in two ways:
+/// classes with letters of both cases, ranges that cross from one case to
+/// the other, classes turned around, and a backslash before every kind of
+/// byte, beside asterisks, question marks and plain text.
+fn folded(random: &mut Random) -> Vec<u8> {
+    let mut pattern = Vec::new();
+    let pieces = [1, 1, 2, 2, 3, 3, 4, 5][random.below(8)];
+    let special = random.below(pieces);
+    for piece in 0..pieces {
+        match random.below(10) {
+            _ if piece == special && chance(random, 60) => pattern.extend(class(random)),
+            _ if piece == special => {
+                pattern.extend([b'\\', ESCAPED[random.below(ESCAPED.len())]]);
+            }
+            0 | 1 => pattern.extend(class(random)),
+            2 => pattern.extend([b'\\', ESCAPED[random.below(ESCAPED.len())]]),
+            _ => pattern.extend_from_slice(pick(random, BESIDE)),
+        }
+    }
+    pattern
+}
+
+/// Makes one pattern.
+type Maker = fn(&mut Random) -> Vec<u8>;
+
+const ALPHABETS: [(&str, Maker); 4] = [
+    ("general", |random| pattern(random, GENERAL)),
+    ("stars", |random| pattern(random, STARS)),
+    ("templates", |random| pattern(random, TEMPLATES)),
+    ("folded", folded),
 ];
 
 #[rustfmt::skip]
@@ -137,10 +223,24 @@ fn instance(random: &mut Random, pattern: &[u8]) -> Vec<u8> {
                 at += 1;
             }
             b'[' if closed().is_some() => {
+                let end = closed().unwrap();
                 let members: [&[u8]; 10] =
                     [b"a", b"b", b"c", b"A", b"B", b"x", b"0", b"]", b"-", b"Z"];
-                path.extend_from_slice(pick(random, &members));
-                at = closed().unwrap() + 1;
+                // A byte of the class itself, as it is, in its other case
+                // or the one before or after it; or any of a few.
+                let inside = pattern[at + 1 + random.below(end - at - 1)];
+                let near = match random.below(8) {
+                    0..3 => inside,
+                    3..5 if inside.is_ascii_alphabetic() => inside ^ 0x20,
+                    5 => inside.wrapping_add(1),
+                    6 => inside.wrapping_sub(1),
+                    _ => 0,
+                };
+                match near {
+                    0 | b'/' | 0x80.. => path.extend_from_slice(pick(random, &members)),
+                    near => path.push(near),
+                }
+                at = end + 1;
             }
             _ => {
                 path.push(byte);
@@ -206,13 +306,13 @@ const PER_PATTERN: usize = 8;
 fn furnish(
     root: &Path,
     random: &mut Random,
-    atoms: &[&[u8]],
+    make: Maker,
     first: usize,
 ) -> (Vec<Asked>, Vec<Vec<u8>>) {
     let mut asked = Vec::new();
     let mut paths = Vec::new();
     for number in first..first + PER_REPOSITORY {
-        let pattern = pattern(random, atoms);
+        let pattern = make(random);
         let directory = format!("p{number}").into_bytes();
         let mut file = Vec::new();
         match random.below(50) {
@@ -412,7 +512,8 @@ struct Job {
 /// The single patterns of every alphabet against `git`, with and without
 /// folded case. The counts say that the generators reach both outcomes and
 /// that most patterns are answered by the library; the rates are lower
-/// with folded case, where every escape and most classes are `git`'s.
+/// with folded case, where an escaped capital and a class that holds a
+/// capital without its small letter are `git`'s.
 fn wildmatch(format: &'static str) {
     let (seeds, own) = seeds(&WILDMATCH_SEEDS);
     for seed in seeds {
@@ -438,9 +539,9 @@ fn wildmatch(format: &'static str) {
             }
         }
         let tallies = spread(&jobs, |job| {
-            let (name, atoms) = ALPHABETS[job.alphabet];
+            let (name, make) = ALPHABETS[job.alphabet];
             let mut random = Random(job.seed);
-            let (asked, paths) = furnish(&job.repo.root, &mut random, atoms, job.first);
+            let (asked, paths) = furnish(&job.repo.root, &mut random, make, job.first);
             let at = format!("seed {seed} ({format}, {name}, fold {})", job.fold);
             compare(&job.repo, &at, job.fold, &asked, &paths)
         });
@@ -482,14 +583,26 @@ fn wildmatch(format: &'static str) {
             }
             assert!(tally.pairs >= 5 * PATTERNS, "{name} fold {fold}");
             assert!(tally.matched * 8 >= tally.pairs, "{name} fold {fold}");
-            // Under folded case half of the general alphabet is an escape
-            // or a class with a capital.
+            // The fourth alphabet is made of what folded case reads in
+            // two ways, and a third of it is read in one.
             let least = match (fold, name) {
                 (false, _) => PATTERNS / 2,
-                (true, "general") => PATTERNS / 5,
                 (true, _) => PATTERNS / 3,
             };
             assert!(tally.answered >= least, "{name} fold {fold}");
+            if name == "folded" {
+                assert!(tally.answered_pairs >= 3 * PATTERNS, "fold {fold}");
+                let needed: &[&str] = match fold {
+                    true => &[ODD_SET, FOLDED_CLASS, FOLDED_ESCAPE],
+                    false => &[ODD_SET],
+                };
+                for doubt in needed {
+                    assert!(
+                        tally.needs(doubt) > 0,
+                        "never needed: {doubt} (fold {fold})"
+                    );
+                }
+            }
         }
         eprintln!(
             "{format} in all: {} patterns, {} pairs, {} matched by git, {} patterns and {} pairs \
@@ -502,7 +615,7 @@ fn wildmatch(format: &'static str) {
         if !own {
             continue;
         }
-        assert!(all.pairs >= 30 * PATTERNS);
+        assert!(all.pairs >= 40 * PATTERNS);
         // Without the scanner the walk gives another row than `git` for
         // some pattern of each of these kinds.
         for doubt in [BLANK_PATTERN, FOLDED_CLASS, FOLDED_ESCAPE, MARKED] {
@@ -577,7 +690,7 @@ const LINES: &[&str] = &[
     "a", "b", "c", "*", "*.log", "a/", "b/", "/a", "/b/", "a/b", "a/*", "**/c", "a/**", "!a", "!b",
     "!a/", "!b/", "!*", "!a/b", "!/a", "x", "x/", "!x", "!x/", "*/", "!*/", "/x/a", "x/a/", "!x/a",
     "c.log", "!c.log", "[ab]", "![ab]/", "?", "a/b/", "!a/b/", "/*", "!/*", "**/a/", "!**/a/", "A",
-    "!B/", "#c", "", "\\!a", "b/c",
+    "!B/", "#c", "", "\\!a", "b/c", "[Aa]", "![Bb]/", "[A-C]", "\\c", "x/[!Aa]", "\\a/\\b",
 ];
 const DIRECTORIES: [&str; 9] = ["", "a", "b", "a/b", "x", "x/a", "a/a", "b/a", "a/b/c"];
 const NAMES: [&str; 8] = ["a", "b", "c", "x", "c.log", "A", "B", "!a"];

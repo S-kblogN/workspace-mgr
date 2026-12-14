@@ -3250,6 +3250,7 @@ const ENDS_IN_CR: &str = "a carriage return at the end of an ignore file";
 const BLANK_PATTERN: &str = "a pattern that is empty or blank";
 const ESCAPED_DOLLAR: &str = "a pattern that starts with an escaped dollar";
 const ASTERISKS: &str = "two asterisks beside other text";
+const ODD_SET: &str = "a bracket and a colon that name no set";
 const FOLDED_ESCAPE: &str = "an escape while case is folded";
 const FOLDED_CLASS: &str = "a class while case is folded";
 const EXCLUDE_NAME: &str = "info/exclude under a name of git's";
@@ -3360,27 +3361,133 @@ fn ignore_line_doubt(line: &[u8], fold: bool) -> Option<&'static str> {
         }
         at += run;
     }
+    // Inside a class `git` takes a bracket and a colon for the start of a
+    // named set, and the library goes on in its own way from one that names
+    // none or stands where a range ends.
+    for at in (0..core.len()).filter(|at| core[*at..].starts_with(b"[:")) {
+        let name = &core[at + 2..];
+        let length = name.iter().take_while(|byte| byte.is_ascii_lowercase());
+        let length = length.count();
+        let known = NAMED_SETS.contains(&&name[..length]) && name[length..].starts_with(b":]");
+        if !known || core[..at].ends_with(b"-") {
+            return Some(ODD_SET);
+        }
+    }
     if !fold {
         return None;
     }
-    // The library lowers pattern and text. `git` lowers the text and the
-    // literal bytes of the pattern, compares the members of a class as
-    // they are, and tries a range again with the upper-case byte.
-    if line.contains(&b'\\') {
-        return Some(FOLDED_ESCAPE);
-    }
-    if line.contains(&b'[') {
-        if line.iter().any(u8::is_ascii_uppercase) || line.windows(2).any(|pair| pair == b"[:") {
-            return Some(FOLDED_CLASS);
-        }
-        for (at, _) in line.iter().enumerate().filter(|(_, byte)| **byte == b'-') {
-            let left = at.checked_sub(1).map_or(0, |left| line[left]);
-            let right = line.get(at + 1).copied().unwrap_or(0);
-            let alike = (left.is_ascii_lowercase() && right.is_ascii_lowercase())
-                || (left.is_ascii_digit() && right.is_ascii_digit());
-            if left > right || !alike {
-                return Some(FOLDED_CLASS);
+    folded_line_doubt(core)
+}
+
+/// The sets a class can name between `[:` and `:]`.
+#[rustfmt::skip]
+const NAMED_SETS: [&[u8]; 12] = [
+    b"alnum", b"alpha", b"blank", b"cntrl", b"digit", b"graph", b"lower", b"print", b"punct",
+    b"space", b"upper", b"xdigit",
+];
+
+/// One byte of a class, or the first and the last byte of a range.
+type ClassMember = (u8, Option<u8>);
+
+/// The members of the class that starts at the bracket `class[0]` as
+/// `git` reads them, whether an exclamation mark or a caret turns the
+/// class around, and its length with both brackets. `None` for a class
+/// that does not end and for one that names a set between colons.
+fn class_members(class: &[u8]) -> Option<(Vec<ClassMember>, bool, usize)> {
+    let mut at = 1;
+    let negated = matches!(class.get(at), Some(b'!' | b'^'));
+    at += usize::from(negated);
+    let mut members = Vec::new();
+    // The byte a hyphen would start a range from.
+    let mut previous = None;
+    loop {
+        let byte = *class.get(at)?;
+        let next = class.get(at + 1).copied();
+        match byte {
+            b'\\' => {
+                let escaped = next?;
+                members.push((escaped, None));
+                previous = Some(escaped);
+                at += 2;
             }
+            b'-' if previous.is_some() && next.is_some_and(|next| next != b']') => {
+                let mut last = next?;
+                at += 2;
+                if last == b'\\' {
+                    last = *class.get(at)?;
+                    at += 1;
+                }
+                members.push((previous.take()?, Some(last)));
+            }
+            b'[' if next == Some(b':') => return None,
+            _ => {
+                members.push((byte, None));
+                previous = Some(byte);
+                at += 1;
+            }
+        }
+        if class.get(at) == Some(&b']') {
+            return Some((members, negated, at + 1));
+        }
+    }
+}
+
+/// Whether `git` and the library let the same bytes stand for the class
+/// that starts `pattern` and has these members, case being folded. `git`
+/// lowers the byte of the path and holds it against the members as they
+/// are written, and against a range once more as a capital; the library
+/// lowers the members as well. So `[Dd]` is one class to both and `[D]`,
+/// which no byte matches for `git`, is not.
+fn folded_class_agrees(
+    pattern: &[u8],
+    (members, negated, length): &(Vec<ClassMember>, bool, usize),
+) -> bool {
+    use gix::glob::wildmatch::Mode;
+    let class = &pattern[..*length];
+    let agrees = |byte: u8| {
+        let capital = byte.to_ascii_uppercase();
+        let within = |member: &ClassMember| match *member {
+            (one, None) => one == byte,
+            (first, Some(last)) => {
+                (first..=last).contains(&byte)
+                    || (byte.is_ascii_lowercase() && (first..=last).contains(&capital))
+            }
+        };
+        let git = members.iter().any(within) != *negated;
+        git == gix::glob::wildmatch(class.into(), [byte][..].into(), Mode::IGNORE_CASE)
+    };
+    // A capital never reaches the class, and a path holds no NUL.
+    (1..=u8::MAX)
+        .filter(|byte| !byte.is_ascii_uppercase())
+        .all(agrees)
+}
+
+/// Why `git` and the library may match `pattern` differently while case is
+/// folded. Both lower the path and what the pattern holds outside of
+/// classes and escapes. An escaped byte is held against the lowered path
+/// as it is by `git` and lowered by the library, so an escaped capital
+/// matches nothing for `git`. A class is admitted when both give it the
+/// same bytes.
+fn folded_line_doubt(pattern: &[u8]) -> Option<&'static str> {
+    let mut at = 0;
+    while at < pattern.len() {
+        match pattern[at] {
+            b'\\' => {
+                if pattern.get(at + 1).is_none_or(u8::is_ascii_uppercase) {
+                    return Some(FOLDED_ESCAPE);
+                }
+                at += 2;
+            }
+            b'[' => match class_members(&pattern[at..]) {
+                Some(class) if folded_class_agrees(&pattern[at..], &class) => at += class.2,
+                Some(_) => return Some(FOLDED_CLASS),
+                None if pattern[at..].windows(2).any(|pair| pair == b"[:") => {
+                    return Some(FOLDED_CLASS);
+                }
+                // A class that does not end matches nothing.
+                None => return None,
+            },
+            _ => at += 1,
         }
     }
     None
@@ -3389,7 +3496,7 @@ fn ignore_line_doubt(line: &[u8], fold: bool) -> Option<&'static str> {
 /// Why the library does not vouch for an ignore file with this content,
 /// `fold` being `core.ignoreCase`. With `None`, the patterns the library
 /// parses from it match as `git`'s do and stand on the lines `git` counts.
-fn ignore_file_doubt(bytes: &[u8], fold: bool) -> Option<&'static str> {
+pub(super) fn ignore_file_doubt(bytes: &[u8], fold: bool) -> Option<&'static str> {
     if bytes.len() as u64 > LARGEST_IGNORE {
         return Some(LARGE_IGNORE);
     }
@@ -3897,6 +4004,17 @@ mod tests {
             (b"*/*", None),
             (b"*a*", None),
             (b"# a**\n", None),
+            (b"[:", Some(ODD_SET)),
+            (b"[a[:", Some(ODD_SET)),
+            (b"[a][:", Some(ODD_SET)),
+            (b"[[:b ]", Some(ODD_SET)),
+            (b"[[:alpha]]", Some(ODD_SET)),
+            (b"[[:Alpha:]]", Some(ODD_SET)),
+            (b"[[:word:]]", Some(ODD_SET)),
+            (b"[[:alpha:][:b]", Some(ODD_SET)),
+            (b"[a-[:alpha:]]", Some(ODD_SET)),
+            (b"a[:b]", Some(ODD_SET)),
+            (b"# [[:b ]\n", None),
         ];
         for (bytes, doubt) in either {
             for fold in [false, true] {
@@ -3905,35 +4023,82 @@ mod tests {
         }
         let folded: &[(&[u8], Option<&str>)] = &[
             (b"\\", Some(FOLDED_ESCAPE)),
-            (b"a\\$", Some(FOLDED_ESCAPE)),
-            (b"/\\$", Some(FOLDED_ESCAPE)),
-            (b"a\\ ", Some(FOLDED_ESCAPE)),
-            (b"\\#a", Some(FOLDED_ESCAPE)),
+            (b"a\\", Some(FOLDED_ESCAPE)),
+            (b"\\A", Some(FOLDED_ESCAPE)),
+            (b"a\\Zb", Some(FOLDED_ESCAPE)),
+            (b"[a]\\B", Some(FOLDED_ESCAPE)),
+            (b"a\\$", None),
+            (b"/\\$", None),
+            (b"a\\ ", None),
+            (b"\\#a", None),
+            (b"\\#*\\#", None),
+            (b".\\#*", None),
+            (b"\\a\\z\\0\\[\\]\\*\\?\\\\", None),
+            (b"\\\xc9", None),
             (b"[A]", Some(FOLDED_CLASS)),
-            (b"[a]B", Some(FOLDED_CLASS)),
-            (b"B[a]", Some(FOLDED_CLASS)),
+            (b"[Dd]esktop.ini", None),
+            (b"[dD]", None),
+            (b"[Dd]E", None),
+            (b"[Dde]", None),
+            (b"[DdE]", Some(FOLDED_CLASS)),
+            (b"[!Dd]", None),
+            (b"[^Dd]", None),
+            (b"[!D]", Some(FOLDED_CLASS)),
+            (b"[a]B", None),
+            (b"B[a]", None),
             (b"[", None),
+            (b"[a", None),
+            (b"[A", None),
+            (b"[]", None),
             (b"[a]", None),
+            (b"[]a]", None),
+            (b"[]A]", Some(FOLDED_CLASS)),
             (b"aB", None),
             (b"A-b", None),
             (b"*.py[cod]", None),
             (b"[!a]", None),
             (b"[[:alpha:]]", Some(FOLDED_CLASS)),
-            (b"[:", Some(FOLDED_CLASS)),
+            (b"[x[:digit:][:xdigit:]]", Some(FOLDED_CLASS)),
             (b"[a:]", None),
             (b"[a-c]", None),
             (b"[a-a]", None),
             (b"[0-9]", None),
             (b"[a-cx-z0-3]", None),
+            (b"[A-Z]", None),
+            (b"[A-C]", None),
+            (b"[!A-C]", None),
+            (b"[A-Ca-c]", None),
+            (b"[A-Cx]", None),
+            (b"[A-CX]", Some(FOLDED_CLASS)),
+            (b"[a-Z]", Some(FOLDED_CLASS)),
+            (b"[A-z]", Some(FOLDED_CLASS)),
+            (b"[A-c]", Some(FOLDED_CLASS)),
             (b"[c-a]", Some(FOLDED_CLASS)),
-            (b"[9-0]", Some(FOLDED_CLASS)),
-            (b"[a-9]", Some(FOLDED_CLASS)),
-            (b"[0-z]", Some(FOLDED_CLASS)),
+            (b"[C-A]", Some(FOLDED_CLASS)),
+            (b"[9-0]", None),
+            (b"[a-9]", None),
+            (b"[b-9]", Some(FOLDED_CLASS)),
+            (b"[b-A]", Some(FOLDED_CLASS)),
+            (b"[0-z]", None),
+            (b"[0-Z]", Some(FOLDED_CLASS)),
             (b"[%-a]", Some(FOLDED_CLASS)),
-            (b"[a-]", Some(FOLDED_CLASS)),
-            (b"[-a]", Some(FOLDED_CLASS)),
-            (b"[a]-", Some(FOLDED_CLASS)),
-            (b"-[a]", Some(FOLDED_CLASS)),
+            (b"[a-]", None),
+            (b"[-a]", None),
+            (b"[A-]", Some(FOLDED_CLASS)),
+            (b"[a]-", None),
+            (b"-[a]", None),
+            (b"[\\a]", None),
+            (b"[\\A]", Some(FOLDED_CLASS)),
+            (b"[\\Aa]", None),
+            (b"[\\]]", None),
+            (b"[a\\-c]", None),
+            (b"[a-\\c]", None),
+            (b"[a-\\C]", Some(FOLDED_CLASS)),
+            (b"[\\", None),
+            (b"[a]\\", Some(FOLDED_ESCAPE)),
+            (b"![Dd]", None),
+            (b"![D]", Some(FOLDED_CLASS)),
+            (b"[Dd]  ", None),
             (b"a-b[c]", None),
             (b"x\n[a-c]\n[c-a]\n", Some(FOLDED_CLASS)),
             (b"# [A]\\\n", None),

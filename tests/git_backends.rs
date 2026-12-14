@@ -662,9 +662,7 @@ const DEFAULT_COMPARES_TREES: bool = true;
 const DEFAULT_NAMES_PATHS: bool = true;
 const DEFAULT_SHOWS_HISTORIES: bool = true;
 /// Whether the library names the rule that decides a path for such a user.
-/// It does not: under the root ignore file of the product the library
-/// leaves every such question to `git` where case is folded, and its look
-/// costs more there than it saves.
+/// Not yet: the query has a library body and is not among the moved ones.
 const DEFAULT_RESOLVES_RULES: bool = false;
 
 /// The `git` processes behind the comparisons, the listings and the
@@ -1586,8 +1584,9 @@ fn folds_case() -> bool {
 /// The `git` process that names the deciding rule of each path it reads.
 const RULES: [&str; 2] = ["check-ignore", "--stdin"];
 
-/// The rule that hides a file of a task is named by `git check-ignore`,
-/// and by the library where it is asked first and case is not folded.
+/// The rule that hides a file of a task is named by `git check-ignore`
+/// where `git` is chosen, and by the library otherwise: by default, and in
+/// a checkout as `manage` leaves it on a file system that folds case.
 #[test]
 fn a_plan_over_ignored_content_names_the_rule_alike() {
     let moved = usize::from(!DEFAULT_RESOLVES_RULES);
@@ -1597,10 +1596,13 @@ fn a_plan_over_ignored_content_names_the_rule_alike() {
     // The question `manage` asks about its private state stays with `git`.
     assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1 + moved]);
     // The root ignore file of the product holds a class with a capital
-    // letter, which the library leaves to `git` where case is folded.
+    // letter and escaped number signs; the library reads both as `git`
+    // does where case is folded, which is what `git init` finds here on
+    // macOS.
     let compared = compare("sha1", Home::Empty, plan_with_ignored_content_as_cloned);
-    let left = usize::from(folds_case());
-    assert_eq!(compared.counts(&RULES), [1, left, left.max(moved)]);
+    println!("as cloned, core.ignoreCase is {}", folds_case());
+    assert_eq!(compared.counts(&RULES), [1, 0, moved]);
+    assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1 + moved]);
 }
 
 /// What a scenario puts into the scopes of its task for ignore rules to
@@ -1723,11 +1725,10 @@ const SHOWN: [&str; 5] = ["check-ignore", "status", "ls-files", "add", "config -
 /// Prints the `git` processes of every command of `flows` by subcommand
 /// and asserts what does not depend on the machine: no command starts more
 /// processes with the library than with every query sent to `git`, the
-/// rules of a checkout itself are asked of `git` wherever the library is
-/// not asked or leaves them to it, and nothing but those questions and the
-/// listing of the configuration depends on whether case is folded.
+/// rules of a checkout itself are asked of `git` only where `git` is
+/// chosen, and nothing depends on whether case is folded.
 fn assert_flows(flows: &[&str], scenario: fn(&Run, Hidden)) {
-    let folds = folds_case();
+    println!("as cloned, core.ignoreCase is {}", folds_case());
     let mut as_cloned = Vec::new();
     for hidden in HIDDEN {
         let compared = compare("sha1", Home::Empty, |run| scenario(run, hidden));
@@ -1738,7 +1739,6 @@ fn assert_flows(flows: &[&str], scenario: fn(&Run, Hidden)) {
         assert!(stood_in.iter().all(|run| *run == stood_in[0]), "{hidden:?}");
         let rules = compared.each(&RULES);
         let asked = |backend: usize, step: usize| rules[backend][step] - stood_in[backend][step];
-        let answered = hidden == Hidden::Unfolded || !folds;
         for (step, flow) in flows.iter().enumerate() {
             let at = format!("{flow}, {hidden:?}");
             let mut line = format!("{flow:<15} {:<9}", format!("{hidden:?}"));
@@ -1754,7 +1754,9 @@ fn assert_flows(flows: &[&str], scenario: fn(&Run, Hidden)) {
             let total = |backend: usize| counted[backend][step].values().sum::<usize>();
             assert!(total(1) <= total(0) && total(2) <= total(0), "{at}");
             let by_git = asked(0, step);
-            let by_library = if answered { 0 } else { by_git };
+            // Under the rules of the product and of the task the library
+            // has no doubt, folded case or not.
+            let by_library = 0;
             let by_default = match DEFAULT_RESOLVES_RULES {
                 true => by_library,
                 false => by_git,

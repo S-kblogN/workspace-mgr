@@ -956,22 +956,36 @@ mod ignore_backend_tests {
                 refusal.unwrap_err(),
                 "nested Git repository \"task/back\\\\slash\" must be ignored as an entire directory by a shared .gitignore before archiving"
             );
-            // The library does not vouch for an escape, or for a class
-            // with a capital letter, where case is folded.
-            let escape = fold.then_some(FOLDED_ESCAPE);
+            // An escaped byte that is no capital letter is the library's
+            // to read whether case is folded or not.
             fixture.write("task/.gitignore", "/back\\\\slash/\n/with space/\n");
-            let refusal = fixture.both(escape, |repo| validate(repo, "task"));
+            let refusal = fixture.both(None, |repo| validate(repo, "task"));
             assert!(refusal.unwrap_err().contains("task/[literal]"));
             fixture.write(
                 "task/.gitignore",
                 "/[[]literal]/\n/back\\\\slash/\n/with space/\n",
             );
-            fixture.both(escape, |repo| validate(repo, "task")).unwrap();
-            let found = fixture.both(escape, |repo| roots(repo, "task"));
+            fixture.both(None, |repo| validate(repo, "task")).unwrap();
+            let found = fixture.both(None, |repo| roots(repo, "task"));
             assert_eq!(
                 found.unwrap(),
                 ["task/[literal]", "task/back\\slash", "task/with space"]
             );
+            // So is a class that holds a letter in both cases; one with
+            // a capital alone is not where case is folded.
+            fixture.marker("both/desktop");
+            fixture.marker("both/Desktop.d");
+            fixture.write("both/.gitignore", "/[Dd]esktop/\n/[Dd]esktop.[!Dd]/\n");
+            let opaque = fixture.both(None, |repo| opaque_ignored_directories(repo, "both"));
+            assert_eq!(opaque.unwrap(), set(&["both/desktop"]));
+            let escape = fold.then_some(FOLDED_ESCAPE);
+            fixture.write("both/.gitignore", "/[Dd]esktop/\n/\\Desktop.d/\n");
+            let opaque = fixture.both(escape, |repo| opaque_ignored_directories(repo, "both"));
+            match fold {
+                // `git` holds the lowered name against the escaped capital.
+                true => assert_eq!(opaque.unwrap(), set(&["both/desktop"])),
+                false => assert_eq!(opaque.unwrap(), set(&["both/Desktop.d", "both/desktop"])),
+            }
             let class = fold.then_some(FOLDED_CLASS);
             fixture.marker("classes/desktop");
             fixture.marker("classes/Other");

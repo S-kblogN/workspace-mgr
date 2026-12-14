@@ -1304,8 +1304,7 @@ fn ignored_names(count: usize) -> Vec<String> {
 /// Per-call times of `ignore_rules` in a repository with five `.gitignore`
 /// files, `info/exclude` and an exclude file of the user: 1, 50 and 1000
 /// paths a call, 1000 paths asked one by one, the first call of a process,
-/// and the product's root rules where case is folded, which the library
-/// leaves to `git`.
+/// and the product's root rules where case is not folded and where it is.
 fn bench_ignore_rules() {
     const FILES: [(&str, &[u8]); 7] = [
         (".gitignore", b"# root\n*.log\n!keep.log\n/build/\n*.tmp\n"),
@@ -1423,6 +1422,13 @@ fn bench_backends() {
     bench_object_listings();
     bench_ranges();
     bench_histories();
+    bench_ignore_rules();
+}
+
+/// The ignore rules of [`bench_backends`] alone.
+#[test]
+#[ignore = "a measurement; run in a release build with --nocapture"]
+fn bench_ignores() {
     bench_ignore_rules();
 }
 

@@ -13,6 +13,7 @@ const ENDS_IN_CR: &str = "a carriage return at the end of an ignore file";
 const BLANK_PATTERN: &str = "a pattern that is empty or blank";
 const ESCAPED_DOLLAR: &str = "a pattern that starts with an escaped dollar";
 const ASTERISKS: &str = "two asterisks beside other text";
+const ODD_SET: &str = "a bracket and a colon that name no set";
 const FOLDED_ESCAPE: &str = "an escape while case is folded";
 const FOLDED_CLASS: &str = "a class while case is folded";
 
@@ -156,7 +157,7 @@ const CASES: &[Case] = &[
     Case { label: "classes", fold: &[false], files: &[(".gitignore", b"[a-c]1\n[!a]2\n[[:alpha:]]3\n[]x]4\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"a1", Some((".gitignore", 1, b"[a-c]1"))), (b"d1", None), (b"B1", None), (b"b2", Some((".gitignore", 2, b"[!a]2"))), (b"a2", None), (b"x3", Some((".gitignore", 3, b"[[:alpha:]]3"))), (b"13", None), (b"]4", Some((".gitignore", 4, b"[]x]4"))), (b"x4", Some((".gitignore", 4, b"[]x]4"))), (b"y4", None)] },
     Case { label: "classes the library folds as git does", fold: &[true], files: &[(".gitignore", b"*.py[cod]\n[a-z]x\n[0-9]y\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"A.PYC", Some((".gitignore", 1, b"*.py[cod]"))), (b"a.pyc", Some((".gitignore", 1, b"*.py[cod]"))), (b"a.pyx", None), (b"Qx", Some((".gitignore", 2, b"[a-z]x"))), (b"qX", Some((".gitignore", 2, b"[a-z]x"))), (b"1x", None), (b"5Y", Some((".gitignore", 3, b"[0-9]y"))), (b"d/M.PyO", Some((".gitignore", 1, b"*.py[cod]")))] },
     Case { label: "a class with an upper-case letter, case kept", fold: &[false], files: &[(".gitignore", b"[Bb]uild\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"build", Some((".gitignore", 1, b"[Bb]uild"))), (b"Build", Some((".gitignore", 1, b"[Bb]uild"))), (b"BUILD", None)] },
-    Case { label: "a class with an upper-case letter, case folded", fold: &[true], files: &[(".gitignore", b"[Bb]uild\n")], dirs: &[], touch: &[], route: Expect::Git(FOLDED_CLASS), queries: &[(b"build", Some((".gitignore", 1, b"[Bb]uild"))), (b"Build", Some((".gitignore", 1, b"[Bb]uild"))), (b"BUILD", Some((".gitignore", 1, b"[Bb]uild")))] },
+    Case { label: "a class with a letter in both cases, case folded", fold: &[true], files: &[(".gitignore", b"[Bb]uild\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"build", Some((".gitignore", 1, b"[Bb]uild"))), (b"Build", Some((".gitignore", 1, b"[Bb]uild"))), (b"BUILD", Some((".gitignore", 1, b"[Bb]uild")))] },
     Case { label: "a reversed range, case kept", fold: &[false], files: &[(".gitignore", b"[z-a]\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"m", None), (b"M", None), (b"z", Some((".gitignore", 1, b"[z-a]"))), (b"-", None)] },
     Case { label: "a reversed range, case folded", fold: &[true], files: &[(".gitignore", b"[z-a]\n")], dirs: &[], touch: &[], route: Expect::Git(FOLDED_CLASS), queries: &[(b"m", None), (b"M", None), (b"z", Some((".gitignore", 1, b"[z-a]"))), (b"-", None)] },
     Case { label: "an escaped letter, case kept", fold: &[false], files: &[(".gitignore", b"\\Ay\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"Ay", Some((".gitignore", 1, b"\\Ay"))), (b"ay", None), (b"AY", None)] },
@@ -185,7 +186,16 @@ const CASES: &[Case] = &[
     Case { label: "two asterisks before text", fold: &[false, true], files: &[(".gitignore", b"**b")], dirs: &[], touch: &[], route: Expect::Git(ASTERISKS), queries: &[(b"b", Some((".gitignore", 1, b"**b"))), (b"ab", Some((".gitignore", 1, b"**b"))), (b"a/b", Some((".gitignore", 1, b"**b")))] },
     Case { label: "three asterisks", fold: &[false, true], files: &[(".gitignore", b"***")], dirs: &[], touch: &[], route: Expect::Git(ASTERISKS), queries: &[(b"a", Some((".gitignore", 1, b"***"))), (b"a/b", Some((".gitignore", 1, b"***")))] },
     Case { label: "a backslash while case is folded", fold: &[true], files: &[(".gitignore", b"\\")], dirs: &[], touch: &[], route: Expect::Git(FOLDED_ESCAPE), queries: &[(b"\\", None), (b"a", None)] },
-    Case { label: "a class beside a hyphen while case is folded", fold: &[true], files: &[(".gitignore", b"[a]-")], dirs: &[], touch: &[], route: Expect::Git(FOLDED_CLASS), queries: &[(b"a-", Some((".gitignore", 1, b"[a]-"))), (b"A-", Some((".gitignore", 1, b"[a]-")))] },
+    Case { label: "an escaped capital while case is folded", fold: &[true], files: &[(".gitignore", b"\\Ab\nc\\D\n")], dirs: &[], touch: &[], route: Expect::Git(FOLDED_ESCAPE), queries: &[(b"Ab", None), (b"ab", None), (b"AB", None), (b"cD", None), (b"cd", None)] },
+    Case { label: "an escaped capital while case is not folded", fold: &[false], files: &[(".gitignore", b"\\Ab\nc\\D\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"Ab", Some((".gitignore", 1, b"\\Ab"))), (b"ab", None), (b"AB", None), (b"cD", Some((".gitignore", 2, b"c\\D"))), (b"cd", None)] },
+    Case { label: "escapes that are no capitals while case is folded", fold: &[true], files: &[(".gitignore", b"\\#*\\#\n.\\#*\n\\a\\b\\*\n\\!x\\ \n\\[\\]\\?\\\\\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"#a#", Some((".gitignore", 1, b"\\#*\\#"))), (b"#A", None), (b"d/.#Lock", Some((".gitignore", 2, b".\\#*"))), (b"AB*", Some((".gitignore", 3, b"\\a\\b\\*"))), (b"ab*", Some((".gitignore", 3, b"\\a\\b\\*"))), (b"abc", None), (b"!X ", Some((".gitignore", 4, b"\\!x\\ "))), (b"!x", None), (b"[]?\\", Some((".gitignore", 5, b"\\[\\]\\?\\\\"))), (b"[]a\\", None)] },
+    Case { label: "a class beside a hyphen while case is folded", fold: &[true], files: &[(".gitignore", b"[a]-")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"a-", Some((".gitignore", 1, b"[a]-"))), (b"A-", Some((".gitignore", 1, b"[a]-")))] },
+    Case { label: "a class with a capital alone while case is folded", fold: &[true], files: &[(".gitignore", b"[D]esktop\n[!X]y\n")], dirs: &[], touch: &[], route: Expect::Git(FOLDED_CLASS), queries: &[(b"Desktop", None), (b"desktop", None), (b"xy", Some((".gitignore", 2, b"[!X]y"))), (b"Xy", Some((".gitignore", 2, b"[!X]y"))), (b"ay", Some((".gitignore", 2, b"[!X]y")))] },
+    Case { label: "a class with a letter in both cases while case is folded", fold: &[true], files: &[(".gitignore", b"[Dd]esktop.ini\n*.[Oo]bj\n[!Xx]y\n[^xX]z\n[]Aa]]\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"Desktop.ini", Some((".gitignore", 1, b"[Dd]esktop.ini"))), (b"desktop.INI", Some((".gitignore", 1, b"[Dd]esktop.ini"))), (b"eesktop.ini", None), (b"d/a.OBJ", Some((".gitignore", 2, b"*.[Oo]bj"))), (b"a.pbj", None), (b"xy", None), (b"Xy", None), (b"aY", Some((".gitignore", 3, b"[!Xx]y"))), (b"XZ", None), (b"bz", Some((".gitignore", 4, b"[^xX]z"))), (b"A]", Some((".gitignore", 5, b"[]Aa]]"))), (b"]]", Some((".gitignore", 5, b"[]Aa]]"))), (b"b]", None)] },
+    Case { label: "ranges of capitals while case is folded", fold: &[true], files: &[(".gitignore", b"[A-C]1\n[!A-Z]2\n[A-Ca-c]3\n[0-z]4\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"a1", Some((".gitignore", 1, b"[A-C]1"))), (b"C1", Some((".gitignore", 1, b"[A-C]1"))), (b"d1", None), (b"a2", None), (b"Z2", None), (b"_2", Some((".gitignore", 2, b"[!A-Z]2"))), (b"B3", Some((".gitignore", 3, b"[A-Ca-c]3"))), (b"d3", None), (b"_4", Some((".gitignore", 4, b"[0-z]4"))), (b"Q4", Some((".gitignore", 4, b"[0-z]4"))), (b"{4", None)] },
+    Case { label: "a range from one case into the other while case is folded", fold: &[true], files: &[(".gitignore", b"[A-z]1\n[a-Z]2\n[X-b]3\n")], dirs: &[], touch: &[], route: Expect::Git(FOLDED_CLASS), queries: &[(b"_1", Some((".gitignore", 1, b"[A-z]1"))), (b"a1", Some((".gitignore", 1, b"[A-z]1"))), (b"a2", Some((".gitignore", 2, b"[a-Z]2"))), (b"b2", None), (b"Z2", None), (b"_3", Some((".gitignore", 3, b"[X-b]3"))), (b"y3", Some((".gitignore", 3, b"[X-b]3"))), (b"c3", None)] },
+    Case { label: "a bracket and a colon that name no set", fold: &[false, true], files: &[(".gitignore", b"[[:b ]*b\n")], dirs: &[], touch: &[], route: Expect::Git(ODD_SET), queries: &[(b" b", Some((".gitignore", 1, b"[[:b ]*b"))), (b"[b", Some((".gitignore", 1, b"[[:b ]*b"))), (b"ab", None)] },
+    Case { label: "a named set while case is not folded", fold: &[false], files: &[(".gitignore", b"[[:upper:]]1\n[![:digit:]x]2\n")], dirs: &[], touch: &[], route: Expect::Library, queries: &[(b"A1", Some((".gitignore", 1, b"[[:upper:]]1"))), (b"a1", None), (b"a2", Some((".gitignore", 2, b"[![:digit:]x]2"))), (b"72", None), (b"x2", None)] },
     Case { label: "a doubt in info/exclude", fold: &[false, true], files: &[("INFO", b"a**\n")], dirs: &[], touch: &[], route: Expect::Git(ASTERISKS), queries: &[(b"a", Some((".git/info/exclude", 1, b"a**")))] },
     Case { label: "a doubt in the file of the user", fold: &[false, true], files: &[("GLOBAL", b"a**\n")], dirs: &[], touch: &[], route: Expect::Git(ASTERISKS), queries: &[(b"a", Some(("GLOBAL", 1, b"a**")))] },
     Case { label: "only the file of the last path is in doubt", fold: &[false, true], files: &[(".gitignore", b"x\n"), ("d/.gitignore", b"a**b\n")], dirs: &["d", "e"], touch: &[], route: Expect::Git(ASTERISKS), queries: &[(b"x", Some((".gitignore", 1, b"x"))), (b"y", None), (b"e/x", Some((".gitignore", 1, b"x"))), (b"d/ab", Some(("d/.gitignore", 1, b"a**b")))] },
@@ -228,6 +238,7 @@ fn the_cases_cover_both_routes_and_both_cases() {
         BLANK_PATTERN,
         ESCAPED_DOLLAR,
         ASTERISKS,
+        ODD_SET,
         FOLDED_ESCAPE,
         FOLDED_CLASS,
     ] {
@@ -335,11 +346,12 @@ fn a_refusal_before_the_query_is_read_reads_the_same_for_any_query() {
 }
 
 /// The rules the product writes into the root ignore file of every managed
-/// repository. Where case is not folded the library answers under them.
-/// Where it is, as `git init` sets it on a file system that folds case, a
-/// class with a capital letter among them leaves every query to `git`.
+/// repository. The library answers under them whether case is folded, as
+/// `git init` sets it on a file system that folds case, or not: the class
+/// with a capital letter among them holds the small letter as well, and
+/// no escape stands before a capital.
 #[test]
-fn the_rules_of_the_product_are_answered_where_case_is_not_folded() {
+fn the_rules_of_the_product_are_answered_by_the_library() {
     if !alone!() {
         return;
     }
@@ -350,24 +362,49 @@ fn the_rules_of_the_product_are_answered_where_case_is_not_folded() {
         file.push('\n');
     }
     let line = |rule: &str| 3 + rules.iter().position(|other| *other == rule).unwrap();
-    let rows: Vec<(&[u8], Option<&str>)> = vec![
-        (b".DS_Store", Some(".DS_Store")),
-        (b"task/Desktop.ini", Some("[Dd]esktop.ini")),
-        (b"task/desktop.ini", Some("[Dd]esktop.ini")),
-        (b"task/#draft#", Some("\\#*\\#")),
-        (b"task/.#lock", Some(".\\#*")),
-        (b"task/src/lib.rs.bk", Some("**/*.rs.bk")),
-        (b".idea/a/b/workspace.xml", Some(".idea/**/workspace.xml")),
-        (b"task/a.pyc", Some("*.py[codz]")),
-        (b"task/record.md", None),
+    // A path, its rule, and its rule where only folded case finds one.
+    type Row = (&'static [u8], Option<&'static str>, Option<&'static str>);
+    let rows: Vec<Row> = vec![
+        (b".DS_Store", Some(".DS_Store"), None),
+        (b"task/.ds_store", None, Some(".DS_Store")),
+        (b"task/Desktop.ini", Some("[Dd]esktop.ini"), None),
+        (b"task/desktop.ini", Some("[Dd]esktop.ini"), None),
+        (b"task/DESKTOP.INI", None, Some("[Dd]esktop.ini")),
+        (b"task/eesktop.ini", None, None),
+        (b"task/#draft#", Some("\\#*\\#"), None),
+        (b"task/#DRAFT#", Some("\\#*\\#"), None),
+        (b"task/#draft", None, None),
+        (b"task/.#lock", Some(".\\#*"), None),
+        (b"task/.a.swp", Some("[._]*.sw[a-p]"), None),
+        (b"task/_a.SWB", None, Some("[._]*.sw[a-p]")),
+        (b"task/.a.swq", None, None),
+        (b"task/src/lib.rs.bk", Some("**/*.rs.bk"), None),
+        (b"task/src/LIB.RS.BK", None, Some("**/*.rs.bk")),
+        (
+            b".idea/a/b/workspace.xml",
+            Some(".idea/**/workspace.xml"),
+            None,
+        ),
+        (b"task/a.pyc", Some("*.py[codz]"), None),
+        (b"task/a.PYZ", None, Some("*.py[codz]")),
+        (b"task/thumbs.db", None, Some("Thumbs.db")),
+        (b"task/record.md", None, None),
     ];
-    let paths: Vec<&[u8]> = rows.iter().map(|(path, _)| *path).collect();
+    let paths: Vec<&[u8]> = rows.iter().map(|(path, ..)| *path).collect();
+    // Every rule of the product, not only those of the rows, passes the
+    // scanner under both values.
+    for fold in [false, true] {
+        assert_eq!(library::ignore_file_doubt(file.as_bytes(), fold), None);
+    }
     for format in FORMATS {
         let ground = Ground::new(format);
-        for (fold, route) in [(false, Expect::Library), (true, Expect::Git(FOLDED_CLASS))] {
+        for fold in [false, true] {
             let (repo, _) = ground.repo(fold, &[(".gitignore", file.as_bytes())]);
-            let found = agree(&repo, route, |repo| repo.ignore_rules(&paths, "cannot ask"));
-            for ((path, rule), found) in rows.iter().zip(found.unwrap()) {
+            let found = agree(&repo, Expect::Library, |repo| {
+                repo.ignore_rules(&paths, "cannot ask")
+            });
+            for ((path, rule, folded), found) in rows.iter().zip(found.unwrap()) {
+                let rule = rule.or(folded.filter(|_| fold));
                 let wanted = rule.map(|rule| DecidingRule {
                     source: b".gitignore".to_vec(),
                     line: line(rule),
@@ -379,10 +416,8 @@ fn the_rules_of_the_product_are_answered_where_case_is_not_folded() {
     }
 }
 
-/// The library body exists and is compared, and no command reaches it: in
-/// a managed repository on a file system that folds case every query would
-/// come back to `git` (see the test above), and there the library's look
-/// costs more than it saves.
+/// The library body exists and is compared, and no command reaches it
+/// yet.
 #[test]
 fn ignore_rules_stay_with_git_by_default() {
     if !alone!() {
