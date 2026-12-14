@@ -692,6 +692,44 @@ fn the_scanner_is_needed_for_files_no_generator_writes() {
     }
 }
 
+/// `git` 2.54 names the file of a rule `(null)`, or stops on a signal, when
+/// one call asks for a deep path below one directory and then for a deeper
+/// one below another. That is a defect of `git` and no rule of its walk:
+/// asked for one path at a time it names the file, and so does the library
+/// for both at once. The library is not made to doubt here, since the
+/// doubt would be answered by that very call.
+#[test]
+fn deep_paths_asked_together_are_answered_as_git_answers_each_alone() {
+    if !alone!() {
+        return;
+    }
+    let ground = Ground::new("sha1");
+    for fold in [false, true] {
+        let files: [(&str, &[u8]); 2] = [("p/.gitignore", b"x\n"), ("q/.gitignore", b"x\n")];
+        let (repo, _) = ground.repo(fold, &files);
+        let paths = [
+            [&b"p/"[..], &b"d/".repeat(34), b"x"].concat(),
+            [&b"q/"[..], &b"d/".repeat(62), b"x"].concat(),
+        ];
+        let paths: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+        let alone: Vec<Row> = (paths.iter())
+            .flat_map(|path| repo.ignore_rules_git(&[path], "cannot ask").unwrap())
+            .map(row)
+            .collect();
+        let sources = [&b"p/.gitignore"[..], b"q/.gitignore"];
+        let wanted: Vec<Row> = (sources.iter())
+            .map(|source| Some((source.to_vec(), 1, b"x".to_vec())))
+            .collect();
+        assert_eq!(alone, wanted, "fold {fold}");
+        let opened = library::Repo::open(&repo.root, Purpose::Replaced)
+            .map_err(|doubt| doubt.0)
+            .unwrap();
+        let settings = settings(&repo, &opened);
+        let found = opened.ignore_rules(&settings, &paths);
+        assert_eq!(found.map_err(|doubt| doubt.0), Ok(wanted), "fold {fold}");
+    }
+}
+
 /// Whether the `git` of a user with this character type finds a rule for
 /// each path, asked as this program asks it.
 #[cfg(target_os = "macos")]
