@@ -476,7 +476,7 @@ fn an_http_remote_that_refuses_the_password_of_the_helper_is_a_failed_command() 
             "config",
             "--add",
             "credential.helper",
-            helper.to_str().unwrap(),
+            &format!("!{}", quoted(&helper)),
         ])
         .unwrap();
     let server = Listener::http(
@@ -873,7 +873,29 @@ fn a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads() {
     let key = format!("remote.{remote}.uploadpack");
     repo.run(["config", &key, &quoted(&cut)]).unwrap();
 
-    let result = repo.fetch_branch_within(Some(Duration::from_secs(1)), &remote, "main");
+    // Watches the pack directory while the fetch runs, so that the test
+    // fails when the fetch was stopped before any of the pack was written.
+    let packs = stage.git_dir().join("objects/pack");
+    let watched = packs.clone();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let watcher = std::thread::spawn(move || {
+        let mut largest = 0_u64;
+        loop {
+            for entry in fs::read_dir(&watched).into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().starts_with("tmp_pack_") {
+                    let size = entry.metadata().map_or(0, |meta| meta.len());
+                    largest = largest.max(size);
+                }
+            }
+            if stopped.recv_timeout(Duration::from_millis(5)).is_ok() {
+                return largest;
+            }
+        }
+    });
+    let result = repo.fetch_branch_within(Some(Duration::from_secs(3)), &remote, "main");
+    stop.send(()).unwrap();
+    let written = watcher.join().unwrap();
+    assert!(written > 0, "the fetch was stopped before the pack began");
     // The stand-in records itself once it has passed on what it passes on,
     // or once Git is gone and takes no more.
     assert!(recorded(&pid, Duration::from_secs(60)));
@@ -883,7 +905,6 @@ fn a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads() {
         other => panic!("{other:?}"),
     }
 
-    let packs = stage.git_dir().join("objects/pack");
     let temporary = |directory: &Path| {
         fs::read_dir(directory)
             .unwrap()

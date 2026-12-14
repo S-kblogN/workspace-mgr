@@ -52,16 +52,24 @@ a refused port, a peer that closes, answers with something else or says
 nothing, HTTP answers 401 (with and without a credential helper), 403, 404,
 500, an HTML page and a damaged listing, a path that does not exist, and a
 failing or hanging `ssh`, and pins the class each gives, the time limits, and
-the state a stopped fetch leaves. The `empty_answers` test modules of the
-callers (`purge_run.rs`, `s3_purge.rs`, `native_versions_tests.rs`,
-`native_archive_tests.rs`, `branch_cleanup.rs`, `archive.rs`,
-`archive_registry.rs`, `archive_reservation.rs`) pin what each caller does
-with an HTTP answer `200` without a body, which Git reads as a remote without
-refs, including the cases named `known_hazard_*` where that answer lets an
-action go ahead. `tests/network_failures.rs` runs the compiled CLI: `refresh`,
-`plan` and `publish` against each of those failures end with exit status 2 and
-Git's own sentence and leave the checkout and the remote unchanged, and
-`refresh` waits for a silent remote without a time limit. Pinned nowhere: a
+the state a stopped fetch leaves. Tests of the callers in `purge_run.rs`,
+`s3_purge.rs`, `native_versions_tests.rs`, `native_archive_tests.rs`,
+`branch_cleanup.rs`, `archive.rs`, `archive_registry.rs` and
+`archive_reservation.rs` pin what each does with an HTTP answer `200`
+without a body, which Git reads as a remote without refs, including the
+cases named `known_hazard_*` where that answer lets an action go ahead. The
+callers of `remote_branch_oid` in `scaffold.rs`, `discard.rs`,
+`transaction.rs`, `archive_cancel.rs`, `task_rename.rs` and
+`archive_adoption.rs` were read and have no such test.
+`tests/network_failures.rs` runs the compiled CLI: `refresh`, `plan` and
+`publish` against ten of those failures (a refused `git://` port, a `git://`
+answer that is no pkt-line, HTTP 404, 401 without a credential helper, 500,
+an HTML page, an https peer that closes, an `ssh` that refuses the key, an
+`ssh` that refuses the host key, and a path that does not exist) end with
+exit status 2 and Git's own sentence and leave the checkout and the remote
+unchanged, and `refresh` alone waits for a silent remote without a time
+limit. HTTP 403, a credential helper whose password is refused, a damaged
+listing and a hanging `ssh` are run at the helpers only. Pinned nowhere: a
 certificate that is not trusted, a name that does not resolve, a connection
 attempt that is never answered, a real `ssh` or `sshd`, a real credential
 helper or keychain, a proxy, a failure after a push has begun, and the time

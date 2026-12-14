@@ -5270,10 +5270,10 @@ mod tests {
             )
             .unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-            let script = script.to_str().unwrap();
+            let script = crate::git::network_faults::quoted(&script);
             stage
                 .repo
-                .run(["config", "remote.origin.uploadpack", script])
+                .run(["config", "remote.origin.uploadpack", &script])
                 .unwrap();
             pids
         }
@@ -5519,6 +5519,18 @@ mod tests {
             let (features, plain) = library_features(&manifest);
             assert_eq!(features, ["sha1", "sha256", "revision"]);
             assert!(plain, "gix is built without its default features");
+            // The crates below `gix` that hold its clients are in
+            // `Cargo.lock` already, without them; they must not be named
+            // directly, where their client features could be switched on.
+            for package in ["gix-transport", "gix-protocol", "gix-packetline", "gix-url"] {
+                let named = manifest.lines().any(|line| {
+                    let line = line.trim_start();
+                    line.starts_with(&format!("{package} "))
+                        || line.starts_with(&format!("{package}="))
+                        || line.contains(&format!("dependencies.{package}]"))
+                });
+                assert!(!named, "Cargo.toml names {package}");
+            }
         }
 
         #[test]

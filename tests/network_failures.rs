@@ -15,7 +15,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
-use network_faults::{Listener, SSH_FAILURES, failing_ssh, refused_port};
+use network_faults::{Listener, SSH_FAILURES, failing_ssh, quoted, refused_port};
 
 const TASK: &str = "20260829-170100-network";
 /// What `Error::Command` prints for a Git that exited with 128.
@@ -115,7 +115,7 @@ impl Checkout {
         common::git(shared, ["remote", "set-url", "origin", url]);
         let _ = git_unchecked(shared, ["config", "--unset-all", "core.sshCommand"]);
         if let Some(ssh) = ssh {
-            common::git(shared, ["config", "core.sshCommand", ssh.to_str().unwrap()]);
+            common::git(shared, ["config", "core.sshCommand", &quoted(ssh)]);
         }
     }
 

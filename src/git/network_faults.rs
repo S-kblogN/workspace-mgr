@@ -196,24 +196,27 @@ impl Drop for Listener {
     }
 }
 
-/// A port of 127.0.0.1 that refuses connections for as long as this lives.
+/// A port of 127.0.0.1 that nobody listens on.
 pub struct Refused {
     pub port: u16,
-    _held: (TcpStream, TcpStream),
 }
 
-/// A port nobody listens on. It is the local port of a connection that is
-/// kept open, so no other socket of the machine can be given it meanwhile:
-/// a port that was only bound and released could be handed to a listener of
-/// a test that runs at the same time.
+/// A port nobody listens on, taken below the ephemeral ranges of Linux
+/// (from 32768) and macOS (from 49152). The listeners of the tests bind
+/// port 0 and are never given it, and a connection to it is never given it
+/// as its own source port, which on Linux would connect the connection to
+/// itself and turn the refusal into an answer.
 pub fn refused_port() -> Refused {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (accepted, _) = listener.accept().unwrap();
-    Refused {
-        port: client.local_addr().unwrap().port(),
-        _held: (client, accepted),
+    const LOW: u16 = 20_000;
+    const COUNT: u16 = 12_000;
+    let start = (std::process::id() % u32::from(COUNT)) as u16;
+    for offset in 0..COUNT {
+        let port = LOW + (start + offset) % COUNT;
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return Refused { port };
+        }
     }
+    panic!("no free port of 127.0.0.1 below the ephemeral range");
 }
 
 /// `text` as one word of a shell command line.
@@ -278,7 +281,7 @@ pub fn wrong_password_helper(dir: &Path, log: &Path) -> PathBuf {
 /// process that keeps it open writes its id to `pid`, for [`end`].
 pub fn cut_upload_pack(dir: &Path, bytes: usize, pid: &Path) -> PathBuf {
     let body = format!(
-        "git upload-pack \"$@\" | {{ dd bs=1 count={bytes} 2>/dev/null; exec sh -c 'echo $$ > \"$0\"; exec sleep 60' {}; }}",
+        "git upload-pack \"$@\" | {{ head -c {bytes}; exec sh -c 'echo $$ > \"$0\"; exec sleep 60' {}; }}",
         quoted(pid)
     );
     stand_in(dir, "cut-upload-pack", &body)

@@ -26,9 +26,13 @@ permanently deletes a version that a live branch other than the shared
 one still names. A deletion request whose claims fetch and ref listings
 are all answered that way deletes the copies that only a registry claim
 keeps, and a release of an archive reservation or binding reports success
-while the claim stays on the remote. Tests named `known_hazard_...` pin
-each case; the guards (the shared branch must be in every such answer) are
-new refusals and wait for a release of their own.
+while the claim stays on the remote. Read from the code and not run: an
+empty answer to the listing of `remote_branch_oid` reads as "the branch is
+not on the remote", which lifts the refusals that guard a cancel, a discard
+and a rename before they delete copied versions. Tests named
+`known_hazard_...` pin the cases that run; the guards (the shared branch
+must be in every such answer) are new refusals and wait for a release of
+their own.
 
 ### Changed
 
@@ -53,10 +57,13 @@ new refusals and wait for a release of their own.
   something else or says nothing, HTTP 401, 403, 404, 500 and a page that
   is no repository, a missing path, a failing ssh. They run at the
   `GitRepo` functions (the error, the limit, and the state a stopped
-  fetch leaves), at every caller of a ref listing (what an empty answer
-  leads to) and at the binary (`refresh`, `plan` and `publish` fail with
-  Git's sentence and change nothing). `tests/e2e/COVERAGE.md` lists what
-  no test covers.
+  fetch leaves), at the callers of a ref listing in the cleanup, archive,
+  registry and branch-cleanup code (what an empty answer leads to; the
+  callers of `remote_branch_oid` in scaffold, discard, transaction,
+  archive cancel, rename and adoption were read and not run) and at the
+  binary for ten of the failures (`refresh`, `plan` and `publish` fail
+  with Git's sentence and change nothing). `tests/e2e/COVERAGE.md` lists
+  what no test covers.
 - A test that fails when `Cargo.lock` gains a network client of the Git
   library or the library's features change.
 
