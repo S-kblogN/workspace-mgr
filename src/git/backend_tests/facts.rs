@@ -155,8 +155,11 @@ fn config_reads_are_what_git_prints() {
             "{expanded:?}"
         );
         // The directory `git` is installed below, which only `git` knows:
-        // the value is given as it stands.
-        assert_eq!(read(&repo, odd, Path, "a.prefix"), found("%(prefix)/x"));
+        // the read fails, and is not taken for a key that is not set.
+        let prefix = agree(&repo, Expect::Unsupported, |repo| {
+            repo.config_read(Path, "a.prefix").map(|output| output.code)
+        });
+        assert!(prefix.is_err(), "{format}");
         assert_eq!(read(&repo, odd, Path, "a.other"), found("%(other)/x"));
         assert_eq!(reads(Path, "a.percent"), found("%x/y"));
         assert_eq!(read(&repo, odd, Path, "a.empty"), found(""));

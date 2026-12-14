@@ -91,6 +91,10 @@ pub(super) enum Purpose {
 pub(super) struct Repo {
     inner: gix::Repository,
     root: PathBuf,
+    /// What `git -c` handed down when the repository was opened.
+    handed: String,
+    /// The repository opened once more after an object was not found.
+    reopened: OnceCell<gix::Repository>,
     facts: OnceCell<Facts>,
     /// The commits at which a shallow history ends, once they were asked
     /// for.
@@ -108,6 +112,11 @@ const EXTENSIONS: &[&str] = &[
     "relativeworktrees",
 ];
 
+/// How a repository is opened, with what `git -c` handed down.
+fn opening(handed: &str) -> gix::open::Options {
+    gix::open::Options::default().cli_overrides(config_parameters(handed))
+}
+
 impl Repo {
     /// Opens the checkout at `root` with the configuration `git` would
     /// read for it.
@@ -115,8 +124,7 @@ impl Repo {
         // What `git -c` hands to the commands it starts, a hook or an
         // alias among them.
         let handed = std::env::var("GIT_CONFIG_PARAMETERS").unwrap_or_default();
-        let options = gix::open::Options::default().cli_overrides(config_parameters(&handed));
-        let mut inner = gix::open_opts(root, options).map_err(|error| {
+        let mut inner = gix::open_opts(root, opening(&handed)).map_err(|error| {
             Error::message(format!(
                 "cannot open the Git repository at {}: {error}",
                 root.display()
@@ -131,6 +139,8 @@ impl Repo {
         let repo = Self {
             inner,
             root: root.to_path_buf(),
+            handed,
+            reopened: OnceCell::new(),
             facts: OnceCell::new(),
             shallow: OnceCell::new(),
         };
@@ -396,6 +406,22 @@ impl Repo {
         if name != "HEAD" && !(name.starts_with("refs/") && valid_ref_name(name)) {
             return Ok(None);
         }
+        // `git` reads a ref file that is a symbolic link to a name below
+        // `refs/` as a symbolic ref to that name, as
+        // `core.preferSymlinkRefs` writes one; the library would follow
+        // the link to the file.
+        for directory in [self.inner.git_dir(), self.inner.common_dir()] {
+            let Ok(target) = std::fs::read_link(directory.join(name)) else {
+                continue;
+            };
+            if target.as_os_str().as_encoded_bytes().starts_with(b"refs/") {
+                return unsupported(format!(
+                    "the Git ref {name} is a symbolic link to {}, which Git reads as a \
+                     symbolic ref (core.preferSymlinkRefs)",
+                    target.display()
+                ));
+            }
+        }
         let found =
             self.inner.refs.try_find(name).map_err(|error| {
                 Error::message(format!("cannot read the Git ref {name}: {error}"))
@@ -514,14 +540,20 @@ impl Repo {
     ) -> Result<()> {
         use super::Expected;
         use gix::refs::Target;
+        use gix::refs::file::transaction::prepare::{MustNotExist, ReferenceOutOfDate};
         use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 
-        let refused = |text: String| Error::Command {
-            command: "git".to_owned(),
-            code: 128,
-            detail: format!("fatal: update_ref failed for ref '{name}': {text}"),
+        let refused = |detail: String| Error::RefUpdate {
+            name: name.to_owned(),
+            detail,
+            locked: false,
         };
-        let unlockable = |text: String| refused(format!("cannot lock ref '{name}': {text}"));
+        // In `git`'s words, which tell a lock apart.
+        let unlockable = |text: String| Error::RefUpdate {
+            name: name.to_owned(),
+            detail: format!("cannot lock ref '{name}': {text}"),
+            locked: true,
+        };
         if !name.starts_with("refs/") || !valid_ref_name(name) {
             return Err(refused(format!(
                 "refusing to update ref with bad name '{name}'"
@@ -564,11 +596,6 @@ impl Repo {
             }
             other => other,
         };
-        let previous = match expected {
-            Expected::Any => PreviousValue::Any,
-            Expected::Absent => PreviousValue::MustNotExist,
-            Expected::Value(old) => PreviousValue::MustExistAndMatch(Target::Object(object(old)?)),
-        };
         let facts = self.facts();
         // `git` runs this hook for every update of a ref, and the hook may
         // refuse the update. Nothing here runs hooks.
@@ -585,74 +612,120 @@ impl Repo {
         );
         let edited = gix::refs::FullName::try_from(if through_head { "HEAD" } else { name })
             .map_err(|error| refused(error.to_string()))?;
-        let edit = RefEdit {
-            change: Change::Update {
-                log: LogChange {
-                    mode: RefLog::AndReference,
-                    force_create_reflog: false,
-                    message: message.unwrap_or_default().into(),
-                },
-                expected: previous,
-                new: Target::Object(id),
-            },
-            name: edited,
-            deref: through_head,
-        };
-        // The ref is compared with what is expected once more under the
-        // locks: the library takes an existing ref of the new value for an
-        // absent one and looks for no packed ref in the way.
-        let locked = || -> Result<()> {
-            let found = match self.find_ref(name)?.map(|found| found.target) {
-                Some(Target::Object(found)) => Some(found),
-                Some(Target::Symbolic(_)) => {
-                    return Err(unlockable("the ref is symbolic".to_owned()));
-                }
-                None => None,
-            };
-            match (expected, found) {
-                (Expected::Any, _) | (Expected::Absent, None) => {}
-                (Expected::Absent, Some(_)) => {
-                    return Err(unlockable("reference already exists".to_owned()));
-                }
-                (Expected::Value(old), None) => {
-                    return Err(unlockable(format!(
-                        "unable to resolve reference '{name}', expected {old}"
-                    )));
-                }
-                (Expected::Value(old), Some(found)) => {
-                    if found != object(old)? {
-                        return Err(unlockable(format!("is at {found} but expected {old}")));
-                    }
-                }
+        // What the ref holds, read anew: `None` where it is not there.
+        let holds = || -> Result<Option<gix::ObjectId>> {
+            match self.find_ref(name)?.map(|found| found.target) {
+                Some(Target::Object(found)) => Ok(Some(found)),
+                Some(Target::Symbolic(_)) => Err(unlockable("the ref is symbolic".to_owned())),
+                None => Ok(None),
             }
-            if let Some(other) = self.packed_ref_in_the_way(name)? {
-                return Err(unlockable(format!(
+        };
+        // Whether the ref, read anew, holds `against`, and otherwise the
+        // refusal in `git`'s words. The library takes an existing ref of the
+        // new value for an absent one.
+        let differs = |against: Option<gix::ObjectId>| -> Result<Option<Error>> {
+            Ok(match (against, holds()?) {
+                (None, None) => None,
+                (None, Some(_)) => Some(unlockable("reference already exists".to_owned())),
+                (Some(old), None) => Some(unlockable(format!(
+                    "unable to resolve reference '{name}', expected {old}"
+                ))),
+                (Some(old), Some(found)) if found != old => {
+                    Some(unlockable(format!("is at {found} but expected {old}")))
+                }
+                (Some(_), Some(_)) => None,
+            })
+        };
+        // The library looks for no packed ref in the way.
+        let in_the_way = || -> Result<()> {
+            match self.packed_ref_in_the_way(name)? {
+                Some(other) => Err(unlockable(format!(
                     "'{other}' exists; cannot create '{name}'"
-                )));
+                ))),
+                None => Ok(()),
             }
-            Ok(())
         };
-        let transaction = self
-            .inner
-            .refs
-            .transaction()
-            .prepare(
+        // The update is made against a value: the one expected, or, where
+        // any value will do, the one the ref holds, so that the reflog line
+        // names the value it replaced. The library reads `packed-refs`
+        // before it locks the file; where `git pack-refs` replaces it in
+        // between and prunes the loose ref, the library compares the ref
+        // with a value it no longer holds. The ref is therefore read anew
+        // under the locks, and an update the library alone saw a change for
+        // is tried again, as is one of any value that another writer
+        // changed.
+        const ATTEMPTS: usize = 5;
+        let mut attempt = 0;
+        let transaction = loop {
+            attempt += 1;
+            let again = attempt < ATTEMPTS;
+            let any = matches!(expected, Expected::Any) && again;
+            let against = match expected {
+                Expected::Any => holds()?,
+                Expected::Absent => None,
+                Expected::Value(old) => Some(object(old)?),
+            };
+            let edit = RefEdit {
+                change: Change::Update {
+                    log: LogChange {
+                        mode: RefLog::AndReference,
+                        force_create_reflog: false,
+                        message: message.clone().unwrap_or_default().into(),
+                    },
+                    expected: match against {
+                        Some(old) => PreviousValue::MustExistAndMatch(Target::Object(old)),
+                        None => PreviousValue::MustNotExist,
+                    },
+                    new: Target::Object(id),
+                },
+                name: edited.clone(),
+                deref: through_head,
+            };
+            let prepared = self.inner.refs.transaction().prepare(
                 [edit],
                 facts.lock_timeout("core.filesreflocktimeout", 100),
                 facts.lock_timeout("core.packedrefstimeout", 1000),
-            )
-            // The library compares the ref with what is expected as it
-            // takes the locks; what it found is said in the words below.
-            .map_err(|error| match locked() {
-                Err(precise) => precise,
-                Ok(()) => unlockable(error.to_string()),
-            })?;
-
-        if let Err(error) = locked() {
-            // Removes the locks and nothing else.
-            drop(transaction);
-            return Err(error);
-        }
+            );
+            match prepared {
+                Ok(transaction) => {
+                    // Under the locks the ref does not change: another value
+                    // than `against` is one the library did not see.
+                    let checked = match differs(against) {
+                        Ok(None) => in_the_way(),
+                        Ok(Some(_)) if any => {
+                            // Drops the locks and nothing else.
+                            drop(transaction);
+                            continue;
+                        }
+                        Ok(Some(refusal)) => Err(refusal),
+                        Err(error) => Err(error),
+                    };
+                    match checked {
+                        Ok(()) => break transaction,
+                        Err(error) => {
+                            drop(transaction);
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(error) => {
+                    // What the library found under the locks is said in
+                    // `git`'s words where a look anew finds it too.
+                    if let Some(refusal) = differs(against)? {
+                        match any {
+                            true => continue,
+                            false => return Err(refusal),
+                        }
+                    }
+                    in_the_way()?;
+                    let conflict = error.downcast_any_ref::<ReferenceOutOfDate>().is_some()
+                        || error.downcast_any_ref::<MustNotExist>().is_some();
+                    if !(conflict && again) {
+                        return Err(unlockable(with_causes(&error)));
+                    }
+                }
+            }
+        };
 
         let committer = self.inner.committer().and_then(std::result::Result::ok);
         let account = std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
@@ -885,14 +958,19 @@ impl Repo {
         Ok(found.map(|object| (object.kind, object.detach().data)))
     }
 
-    /// A handle opened now. A `git repack` or `git gc` that ran since
-    /// this one listed the packs has replaced them, and an object the old
-    /// packs held is then found by a handle that lists them anew.
-    fn reopened(&self) -> Result<gix::Repository> {
-        let options = gix::open::Options::default();
-        let mut again = gix::open_opts(self.inner.git_dir(), options).lib()?;
+    /// The repository opened once more, as it was opened first, at the
+    /// first object that was not found. A `git repack` or `git gc` that
+    /// ran since the packs were listed has replaced them, and an object
+    /// the old packs held is then found by a handle that lists them anew.
+    /// One query opens it once; its store looks for new packs itself.
+    fn reopened(&self) -> Result<&gix::Repository> {
+        if let Some(again) = self.reopened.get() {
+            return Ok(again);
+        }
+        let mut again = gix::open_opts(self.inner.git_dir(), opening(&self.handed)).lib()?;
         again.objects.ignore_replacements = self.inner.objects.ignore_replacements;
-        Ok(again)
+        again.refs.namespace = None;
+        Ok(self.reopened.get_or_init(|| again))
     }
 
     /// The header of an object; `None` for one that is not stored.
@@ -2008,10 +2086,9 @@ impl Repo {
         })
     }
 
-    /// A best common ancestor of two commits, or `None` when they share no
-    /// history. Of several the one committed last is given, and of those of
-    /// one time the one with the smallest id.
-    pub(super) fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
+    /// The best common ancestors of two commits, sorted by id; none when
+    /// they share no history.
+    pub(super) fn merge_bases(&self, one: &str, two: &str) -> Result<Vec<String>> {
         use gix::revision::plumbing::merge_base;
 
         self.history_as_stored()?;
@@ -2035,13 +2112,9 @@ impl Repo {
             }
             Ok(best)
         })?;
-        let mut dated = Vec::new();
-        for base in best {
-            let (_, data) = self.read(base)?;
-            dated.push((std::cmp::Reverse(commit_head(&data, &base)?.2), base));
-        }
-        dated.sort();
-        Ok(dated.first().map(|(_, base)| base.to_hex().to_string()))
+        let mut best: Vec<String> = best.iter().map(|base| base.to_hex().to_string()).collect();
+        best.sort();
+        Ok(best)
     }
 }
 
@@ -2126,11 +2199,12 @@ impl Repo {
         Ok((git_dir, common_dir))
     }
 
-    /// The value of a path setting in the configuration of the repository
-    /// whose Git directory is `git_dir`, a leading `~` expanded.
-    pub(super) fn configured_path(git_dir: &Path, key: &str) -> Result<Option<String>> {
+    /// The value of a path setting in the configuration file of the
+    /// repository whose Git directory is `git_dir`, that file alone, as it
+    /// stands.
+    pub(super) fn own_configured_path(git_dir: &Path, key: &str) -> Result<Option<PathBuf>> {
         let repo = Self::open(git_dir, Purpose::Unreplaced)?;
-        repo.facts().path(key).map_err(Error::message)
+        repo.facts().own_path(key).map_err(Error::message)
     }
 }
 
@@ -2181,20 +2255,296 @@ const UTF8_MARK: &[u8] = b"\xef\xbb\xbf";
 
 /// The lines of an ignore file as `git` counts them, each without its line
 /// feed and without the carriage return before that, and whether there was
-/// one.
+/// one. `git` gives the file a line feed at its end before it cuts it, so
+/// a carriage return as the last byte goes as well.
 fn ignore_lines(bytes: &[u8]) -> impl Iterator<Item = (&[u8], bool)> {
     let text = bytes.strip_prefix(UTF8_MARK).unwrap_or(bytes);
     let mut pieces = text.split(|byte| *byte == b'\n').peekable();
     std::iter::from_fn(move || {
         let piece = pieces.next()?;
-        if pieces.peek().is_none() {
-            return (!piece.is_empty()).then_some((piece, false));
+        if pieces.peek().is_none() && piece.is_empty() {
+            return None;
         }
         Some(match piece.strip_suffix(b"\r") {
             Some(line) => (line, true),
             None => (piece, false),
         })
     })
+}
+
+// What an ignore file may hold that the library reads otherwise than
+// `git`. Such a file is refused, never read in another way.
+const NUL_IN_IGNORE: &str = "a NUL byte";
+const BLANK_PATTERN: &str = "a pattern of white space other than spaces alone";
+const ASTERISKS: &str = "two asterisks beside other text or more than two in a row, \
+     which Git releases before 2.52 read in another way";
+const MANY_ASTERISKS: &str = "64 asterisks or more, after which the library stops matching";
+const ODD_SET: &str = "a bracket and a colon that name no character set";
+const FOLDED_ESCAPE: &str = "an escaped capital letter or a backslash at the end of a pattern \
+     while core.ignoreCase is true, which Git does not fold";
+const FOLDED_CLASS: &str = "a class that Git does not fold the way the library does while \
+     core.ignoreCase is true; write both cases of a letter in it, as in `[Dd]`";
+const FOLDED_BYTE: &str = "a letter of Latin-1 in capitals while core.ignoreCase is true, \
+     which the C library of some systems folds and the library does not";
+
+/// `git` 2.45.3 and later pass over an ignore file larger than this;
+/// earlier ones read it.
+pub(super) const LARGEST_IGNORE: u64 = 100 * 1024 * 1024;
+
+/// The library gives up on a pattern, and takes it for one that does not
+/// match, once it has gone this many asterisks deep; `git` goes on.
+const DEEPEST_ASTERISKS: usize = 64;
+
+/// Refuses folded case where the C library of the locale `git` reads its
+/// character type from, `character_type`, may bring a byte beyond ASCII to
+/// an ASCII letter. Where it holds a name or its end against a path, `git`
+/// folds with the C library's table of that locale. The table of the C
+/// locale and, on the systems looked at, that of a UTF-8 locale leave an
+/// ASCII byte to ASCII and never bring another byte to one; the table of a
+/// character set of one byte may (in `tr_TR.ISO8859-9` the byte 0xdd is a
+/// capital of `i`).
+pub(super) fn character_type_refusal(fold: bool, character_type: Option<&[u8]>) -> Result<()> {
+    let name = character_type.unwrap_or_default();
+    let name = name.split(|byte| *byte == b'@').next().unwrap_or_default();
+    let plain = name.is_empty() || name == b"C" || name == b"POSIX";
+    let codeset = name.rsplit(|byte| *byte == b'.').next().unwrap_or_default();
+    // `UTF-8` alone is a locale of macOS.
+    let unicode = name == b"UTF-8"
+        || (name.contains(&b'.')
+            && (codeset.eq_ignore_ascii_case(b"UTF-8") || codeset.eq_ignore_ascii_case(b"UTF8")));
+    match !fold || plain || unicode {
+        true => Ok(()),
+        false => unsupported(format!(
+            "core.ignoreCase is true and the locale {:?} has a character set of one byte, \
+             whose case Git folds by rules of its own",
+            String::from_utf8_lossy(name)
+        )),
+    }
+}
+
+/// Why `git` and the library would read `line` differently; it is not
+/// empty and not a comment.
+fn ignore_line_refusal(line: &[u8], fold: bool) -> Option<&'static str> {
+    let trimmed = trim_trailing_spaces(line);
+    let core = trimmed.strip_prefix(b"!").unwrap_or(trimmed);
+    // The library passes over a pattern of white space; `git` takes it
+    // as it is. Spaces alone are dropped from the end by both.
+    if !core.is_empty() && core.iter().all(u8::is_ascii_whitespace) {
+        return Some(BLANK_PATTERN);
+    }
+    if core.iter().filter(|byte| **byte == b'*').count() >= DEEPEST_ASTERISKS {
+        return Some(MANY_ASTERISKS);
+    }
+    // Inside a class `git` takes a bracket and a colon for the start of a
+    // named set, and the library goes on in its own way from one that names
+    // none or stands where a range ends.
+    for at in (0..core.len()).filter(|at| core[*at..].starts_with(b"[:")) {
+        let name = &core[at + 2..];
+        let length = name.iter().take_while(|byte| byte.is_ascii_lowercase());
+        let length = length.count();
+        let known = NAMED_SETS.contains(&&name[..length]) && name[length..].starts_with(b":]");
+        if !known || core[..at].ends_with(b"-") {
+            return Some(ODD_SET);
+        }
+    }
+    if !fold {
+        return None;
+    }
+    // In a UTF-8 locale the C library of some systems (macOS among them)
+    // folds the bytes 0xc0 to 0xde as the capitals of Latin-1, so that
+    // `git` takes the name `\xe9` for the pattern `\xc9`; the library folds
+    // ASCII alone. A byte of a pattern above 0xde is folded by neither,
+    // and a path of UTF-8 holds no byte that the table brings to one of
+    // the pattern without the pattern holding such a capital too.
+    let latin_capital = |byte: &u8| (0xc0..=0xde).contains(byte) && *byte != 0xd7;
+    if core.iter().any(latin_capital) {
+        return Some(FOLDED_BYTE);
+    }
+    folded_line_refusal(core)
+}
+
+/// The first release of `git` that reads two asterisks beside other text
+/// as the library does.
+pub(super) const ASTERISKS_ALIKE: (u32, u32, u32) = (2, 52, 0);
+
+/// Whether `core`, a pattern without its `!`, has two asterisks beside
+/// other text, or more than two in a row, which `git` before
+/// [`ASTERISKS_ALIKE`] reads in another way than later versions and the
+/// library do.
+fn odd_asterisks(core: &[u8]) -> bool {
+    let mut at = 0;
+    while at < core.len() {
+        if !core[at..].starts_with(b"**") {
+            at += 1;
+            continue;
+        }
+        let run = core[at..].iter().take_while(|byte| **byte == b'*').count();
+        let before = at == 0 || core[at - 1] == b'/';
+        let after = core.get(at + run).is_none_or(|byte| *byte == b'/');
+        if run != 2 || !before || !after {
+            return true;
+        }
+        at += run;
+    }
+    false
+}
+
+/// The first line of an ignore file with a pattern [`odd_asterisks`]
+/// holds; only a `git` older than [`ASTERISKS_ALIKE`] reads it otherwise.
+pub(super) fn odd_asterisks_line(bytes: &[u8]) -> Option<usize> {
+    ignore_lines(bytes)
+        .position(|(line, _)| {
+            let trimmed = trim_trailing_spaces(line);
+            let core = trimmed.strip_prefix(b"!").unwrap_or(trimmed);
+            !line.starts_with(b"#") && odd_asterisks(core)
+        })
+        .map(|index| index + 1)
+}
+
+/// The sets a class can name between `[:` and `:]`.
+#[rustfmt::skip]
+const NAMED_SETS: [&[u8]; 12] = [
+    b"alnum", b"alpha", b"blank", b"cntrl", b"digit", b"graph", b"lower", b"print", b"punct",
+    b"space", b"upper", b"xdigit",
+];
+
+/// One byte of a class, or the first and the last byte of a range.
+type ClassMember = (u8, Option<u8>);
+
+/// The members of the class that starts at the bracket `class[0]` as
+/// `git` reads them, whether an exclamation mark or a caret turns the
+/// class around, and its length with both brackets. `None` for a class
+/// that does not end and for one that names a set between colons.
+fn class_members(class: &[u8]) -> Option<(Vec<ClassMember>, bool, usize)> {
+    let mut at = 1;
+    let negated = matches!(class.get(at), Some(b'!' | b'^'));
+    at += usize::from(negated);
+    let mut members = Vec::new();
+    // The byte a hyphen would start a range from.
+    let mut previous = None;
+    loop {
+        let byte = *class.get(at)?;
+        let next = class.get(at + 1).copied();
+        match byte {
+            b'\\' => {
+                let escaped = next?;
+                members.push((escaped, None));
+                previous = Some(escaped);
+                at += 2;
+            }
+            b'-' if previous.is_some() && next.is_some_and(|next| next != b']') => {
+                let mut last = next?;
+                at += 2;
+                if last == b'\\' {
+                    last = *class.get(at)?;
+                    at += 1;
+                }
+                members.push((previous.take()?, Some(last)));
+            }
+            b'[' if next == Some(b':') => return None,
+            _ => {
+                members.push((byte, None));
+                previous = Some(byte);
+                at += 1;
+            }
+        }
+        if class.get(at) == Some(&b']') {
+            return Some((members, negated, at + 1));
+        }
+    }
+}
+
+/// Whether `git` and the library let the same bytes stand for the class
+/// that starts `pattern` and has these members, case being folded. `git`
+/// lowers the byte of the path and holds it against the members as they
+/// are written, and against a range once more as a capital; the library
+/// lowers the members as well. So `[Dd]` is one class to both and `[D]`,
+/// which no byte matches for `git`, is not.
+fn folded_class_agrees(
+    pattern: &[u8],
+    (members, negated, length): &(Vec<ClassMember>, bool, usize),
+) -> bool {
+    use gix::glob::wildmatch::Mode;
+    let class = &pattern[..*length];
+    let agrees = |byte: u8| {
+        let capital = byte.to_ascii_uppercase();
+        let within = |member: &ClassMember| match *member {
+            (one, None) => one == byte,
+            (first, Some(last)) => {
+                (first..=last).contains(&byte)
+                    || (byte.is_ascii_lowercase() && (first..=last).contains(&capital))
+            }
+        };
+        let git = members.iter().any(within) != *negated;
+        git == gix::glob::wildmatch(class.into(), [byte][..].into(), Mode::IGNORE_CASE)
+    };
+    // A capital never reaches the class, and a path holds no NUL.
+    (1..=u8::MAX)
+        .filter(|byte| !byte.is_ascii_uppercase())
+        .all(agrees)
+}
+
+/// Why `git` and the library may match `pattern` differently while case is
+/// folded. Both lower the path and what the pattern holds outside of
+/// classes and escapes. An escaped byte is held against the lowered path
+/// as it is by `git` and lowered by the library, so an escaped capital
+/// matches nothing for `git`. A class is admitted when both give it the
+/// same bytes.
+fn folded_line_refusal(pattern: &[u8]) -> Option<&'static str> {
+    let mut at = 0;
+    while at < pattern.len() {
+        match pattern[at] {
+            b'\\' => {
+                if pattern.get(at + 1).is_none_or(u8::is_ascii_uppercase) {
+                    return Some(FOLDED_ESCAPE);
+                }
+                at += 2;
+            }
+            b'[' => match class_members(&pattern[at..]) {
+                Some(class) if folded_class_agrees(&pattern[at..], &class) => at += class.2,
+                Some(_) => return Some(FOLDED_CLASS),
+                None if pattern[at..].windows(2).any(|pair| pair == b"[:") => {
+                    return Some(FOLDED_CLASS);
+                }
+                // A class that does not end matches nothing.
+                None => return None,
+            },
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// What in an ignore file with this content the library would read
+/// otherwise than `git`, `fold` being `core.ignoreCase`, with the number
+/// of the line where that is: the line is `None` for the size of the
+/// file. With `None`, the patterns the library parses from the lines of
+/// [`ignore_lines`] match as `git`'s do and stand on the lines `git`
+/// counts.
+pub(super) fn ignore_file_refusal(
+    bytes: &[u8],
+    fold: bool,
+) -> Option<(Option<usize>, &'static str)> {
+    if bytes.len() as u64 > LARGEST_IGNORE {
+        return Some((
+            None,
+            "a size above 100 MiB, which Git releases differ about",
+        ));
+    }
+    for (number, (line, _)) in ignore_lines(bytes).enumerate() {
+        let at = Some(number + 1);
+        // `git` reads a line up to its first NUL.
+        if line.contains(&0) {
+            return Some((at, NUL_IN_IGNORE));
+        }
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if let Some(reason) = ignore_line_refusal(line, fold) {
+            return Some((at, reason));
+        }
+    }
+    None
 }
 
 type IgnoreList = gix::glob::search::pattern::List<gix_ignore::search::Ignore>;
@@ -2227,27 +2577,53 @@ impl IgnoreFile {
 
     /// The patterns of `file`, which `git` prints as `source`. A file of a
     /// directory has the name `<directory>/.gitignore` below the root and
-    /// its patterns count from that directory.
-    fn load(file: &Path, source: &[u8], shared: bool) -> Result<Option<Rc<Self>>> {
+    /// its patterns count from that directory. A file that holds what the
+    /// library would read otherwise than `git` is refused.
+    fn load(file: &Path, source: &[u8], shared: bool, fold: bool) -> Result<Option<Rc<Self>>> {
+        let shown = String::from_utf8_lossy(source);
+        // `git` stops at `info/exclude` or the file of the user where it
+        // is a directory; it passes over a `.gitignore` that is one.
+        if shared && file.metadata().is_ok_and(|found| found.is_dir()) {
+            return failed(format!("cannot use {shown} as an exclude file"));
+        }
         let Some(bytes) = Self::read(file, shared) else {
             return Ok(None);
         };
+        if let Some((line, reason)) = ignore_file_refusal(&bytes, fold) {
+            return match line {
+                Some(line) => unsupported(format!(
+                    "line {line} of the ignore file {shown} holds {reason}"
+                )),
+                None => unsupported(format!("the ignore file {shown} has {reason}")),
+            };
+        }
+        if let Some(line) = odd_asterisks_line(&bytes) {
+            // Only then is `git` asked for its version, once in a process.
+            let directory = file.parent().unwrap_or(Path::new("."));
+            let version = crate::process::git_version(directory)?;
+            if version < ASTERISKS_ALIKE {
+                return unsupported(format!(
+                    "line {line} of the ignore file {shown} holds {ASTERISKS}, and this Git \
+                     is {}",
+                    crate::process::git_version_text(version)
+                ));
+            }
+        }
         let parse = gix_ignore::search::Ignore {
             support_precious: false,
         };
         let name = byte_path(source)?.to_path_buf();
         let base = (!shared).then_some(Path::new(""));
-        // `git` passes over the byte order mark of UTF-8 and no other;
-        // with that mark in front the library passes over nothing more.
-        const MARK: &[u8] = b"\xef\xbb\xbf";
-        let marked;
-        let read = if bytes.starts_with(MARK) {
-            &bytes
-        } else {
-            marked = [MARK, &bytes].concat();
-            &marked
-        };
-        let list = IgnoreList::from_bytes(read, name, base, parse).lib()?;
+        // The library is given the lines as `git` cuts them, each with a
+        // line feed. In front stands the byte order mark of UTF-8, which
+        // `git` passes over as the library does; with that mark first the
+        // library passes over no other.
+        let mut read = UTF8_MARK.to_vec();
+        for (line, _) in ignore_lines(&bytes) {
+            read.extend_from_slice(line);
+            read.push(b'\n');
+        }
+        let list = IgnoreList::from_bytes(&read, name, base, parse).lib()?;
         Ok(Some(Rc::new(Self {
             list,
             source: source.to_vec(),
@@ -2334,6 +2710,12 @@ fn plain_query(root: &Path, path: &[u8], directories: &mut HashMap<Vec<u8>, bool
             "{shown:?} is not a plain path below the root of the checkout"
         ));
     }
+    // `git check-ignore` reads a leading colon as the magic of a pathspec.
+    if path.starts_with(b":") {
+        return failed(format!(
+            "{shown:?} begins with a colon, which Git reads as pathspec magic"
+        ));
+    }
     let slashes = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
     for (end, _) in slashes {
         let leading = &path[..end];
@@ -2372,10 +2754,20 @@ impl Repo {
         settings: &IgnoreSettings,
         paths: &[&[u8]],
     ) -> Result<Vec<Option<IgnoreRule>>> {
-        if self.inner.workdir().is_none() {
+        let Some(work_tree) = self.inner.workdir() else {
             return failed("this operation must be run in a work tree");
-        }
+        };
         let root = self.root.as_path();
+        // `core.worktree` may send `git` to another work tree than the
+        // root, with other files.
+        let real = |path: &Path| path.canonicalize().ok();
+        if real(work_tree) != real(root) {
+            return unsupported(format!(
+                "core.worktree names {}, another work tree than {}",
+                work_tree.display(),
+                root.display()
+            ));
+        }
         let mut directories = HashMap::new();
         for path in paths {
             plain_query(root, path, &mut directories)?;
@@ -2386,15 +2778,44 @@ impl Repo {
         };
         // `git` names the file of a repository whose `.git` is a directory
         // of its own relative to the root, and by its path otherwise.
-        let shared = self.common_dir().join("info/exclude");
+        // `git` names the file by the real path of the common directory,
+        // which in a linked checkout is reached through `..`.
+        // `git` names the file below the common directory as it found that
+        // directory: as `GIT_COMMON_DIR` spells it, or `GIT_DIR` where that
+        // is no linked checkout, relative to the root where it is relative
+        // and the root is where `git` runs. Without them it names the file
+        // of a repository whose `.git` is a directory of its own relative
+        // to the root, and by its real path otherwise.
+        let common = self.common_dir();
+        let common = common
+            .canonicalize()
+            .unwrap_or_else(|_| common.to_path_buf());
+        let shared = common.join("info/exclude");
+        let set = |variable| std::env::var_os(variable).filter(|value| !value.is_empty());
+        let directory = set("GIT_DIR").filter(|given| {
+            let given = root.join(given);
+            given.is_dir() && !given.join("commondir").exists()
+        });
         let own = root.join(".git").is_dir() && !root.join(".git/commondir").exists();
-        let shared_name = match own {
-            true => b".git/info/exclude".to_vec(),
-            false => shared.as_os_str().as_encoded_bytes().to_vec(),
+        let shared_name = match set("GIT_COMMON_DIR").or(directory) {
+            Some(spelled) => {
+                let mut name = spelled.into_encoded_bytes();
+                if !name.ends_with(b"/") {
+                    name.push(b'/');
+                }
+                name.extend_from_slice(b"info/exclude");
+                name
+            }
+            None if own => b".git/info/exclude".to_vec(),
+            None => shared.as_os_str().as_encoded_bytes().to_vec(),
         };
-        let exclude = IgnoreFile::load(&shared, &shared_name, true)?;
+        let fold = settings.fold;
+        let exclude = IgnoreFile::load(&shared, &shared_name, true, fold)?;
         let global = match &settings.global {
-            Some(global) => IgnoreFile::load(&root.join(global), global.as_bytes(), true)?,
+            Some(global) => {
+                let name = global.as_encoded_bytes();
+                IgnoreFile::load(&root.join(global), name, true, fold)?
+            }
             None => None,
         };
 
@@ -2424,7 +2845,7 @@ impl Repo {
                         }
                         source.extend_from_slice(b".gitignore");
                         let file = root.join(byte_path(&source)?);
-                        let file = IgnoreFile::load(&file, &source, false)?;
+                        let file = IgnoreFile::load(&file, &source, false, fold)?;
                         loaded.insert(directory.to_vec(), file.clone());
                         file
                     }
@@ -2444,6 +2865,18 @@ impl Repo {
         }
         Ok(rules)
     }
+}
+
+/// An error with the errors that caused it, outermost first.
+fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
 }
 
 #[cfg(test)]
@@ -2495,6 +2928,299 @@ mod tests {
         }
     }
 
+    /// For each rule of the scanner the smallest files that need it and the
+    /// nearest ones that do not.
+    #[test]
+    fn the_scanner_refuses_a_shape_and_not_its_neighbour() {
+        // The line and the reason of a refusal, if the file is refused.
+        type Refusal = Option<(Option<usize>, &'static str)>;
+        let line = |reason: &'static str| Some((Some(1), reason));
+        let either: &[(&[u8], Refusal)] = &[
+            (b"", None),
+            (b"a", None),
+            (b"a\n", None),
+            (b"# c\n\na\n!b/\n", None),
+            (b"\0", line(NUL_IN_IGNORE)),
+            (b"a\nb\0\n", Some((Some(2), NUL_IN_IGNORE))),
+            (b"# \0\n", line(NUL_IN_IGNORE)),
+            // The marks of other encodings are no marks to either: the
+            // library is given that of UTF-8 in front.
+            (b"\x80", None),
+            (b"\xff\xfe", None),
+            (b"\x0e", None),
+            (b"+/v", None),
+            (b"\xef\xbb", None),
+            // Lines are cut as `git` cuts them before the library sees
+            // them.
+            (b"a\r", None),
+            (b"\r", None),
+            (b"a\n\r", None),
+            (b"\r\n", None),
+            (b"a\r\n\r\nb\r\n", None),
+            (b"a\r\r\n", None),
+            (b" ", None),
+            (b"   \n", None),
+            (b"!", None),
+            (b"! ", None),
+            (b"/", None),
+            (b"\x0b", None),
+            (b"\t", line(BLANK_PATTERN)),
+            (b"\r\r\n", line(BLANK_PATTERN)),
+            (b" \t", line(BLANK_PATTERN)),
+            (b"!\t", line(BLANK_PATTERN)),
+            (b"\x0c", line(BLANK_PATTERN)),
+            (b"a\n\t\n", Some((Some(2), BLANK_PATTERN))),
+            (b"\ta", None),
+            (b"\t/", None),
+            (b"# \n#\n", None),
+            (b"\\$", None),
+            (b"**", None),
+            (b"**  ", None),
+            (b"!**", None),
+            (b"**/a", None),
+            (b"!**/a", None),
+            (b"a/**", None),
+            (b"a/**/b", None),
+            (b"**/a/**/b/**", None),
+            (b"a*", None),
+            (b"*/*", None),
+            (b"*a*", None),
+            (b"# a**\n", None),
+            (b"[:", line(ODD_SET)),
+            (b"[a[:", line(ODD_SET)),
+            (b"[a][:", line(ODD_SET)),
+            (b"[[:b ]", line(ODD_SET)),
+            (b"[[:alpha]]", line(ODD_SET)),
+            (b"[[:Alpha:]]", line(ODD_SET)),
+            (b"[[:word:]]", line(ODD_SET)),
+            (b"[[:alpha:][:b]", line(ODD_SET)),
+            (b"[a-[:alpha:]]", line(ODD_SET)),
+            (b"a[:b]", line(ODD_SET)),
+            (b"# [[:b ]\n", None),
+        ];
+        for (bytes, refusal) in either {
+            for fold in [false, true] {
+                assert_eq!(
+                    ignore_file_refusal(bytes, fold),
+                    *refusal,
+                    "{bytes:?} {fold}"
+                );
+            }
+        }
+        let asterisks: &[(&[u8], Option<usize>)] = &[
+            (b"a**", Some(1)),
+            (b"**a", Some(1)),
+            (b"***", Some(1)),
+            (b"a/***/b", Some(1)),
+            (b"a/**b", Some(1)),
+            (b"a**/b", Some(1)),
+            (b"** x", Some(1)),
+            (b"**/a/**b", Some(1)),
+            (b"!a**", Some(1)),
+            (b"x\n# a**\nb**\n", Some(3)),
+            (b"**", None),
+            (b"**  ", None),
+            (b"!**", None),
+            (b"**/a", None),
+            (b"!**/a", None),
+            (b"a/**", None),
+            (b"a/**/b", None),
+            (b"**/a/**/b/**", None),
+            (b"a*", None),
+            (b"*/*", None),
+            (b"*a*", None),
+            (b"# a**\n", None),
+        ];
+        for (bytes, line) in asterisks {
+            assert_eq!(odd_asterisks_line(bytes), *line, "{bytes:?}");
+            for fold in [false, true] {
+                assert_eq!(ignore_file_refusal(bytes, fold), None, "{bytes:?} {fold}");
+            }
+        }
+        let folded: &[(&[u8], Option<&str>)] = &[
+            (b"\\", Some(FOLDED_ESCAPE)),
+            (b"a\\", Some(FOLDED_ESCAPE)),
+            (b"\\A", Some(FOLDED_ESCAPE)),
+            (b"a\\Zb", Some(FOLDED_ESCAPE)),
+            (b"[a]\\B", Some(FOLDED_ESCAPE)),
+            (b"a\\$", None),
+            (b"/\\$", None),
+            (b"a\\ ", None),
+            (b"\\#a", None),
+            (b"\\#*\\#", None),
+            (b".\\#*", None),
+            (b"\\a\\z\\0\\[\\]\\*\\?\\\\", None),
+            (b"\\\xc9", Some(FOLDED_BYTE)),
+            (b"caf\xc3\xa9", Some(FOLDED_BYTE)),
+            (b"[\xc9\xe9]", Some(FOLDED_BYTE)),
+            (b"\\A\xc9", Some(FOLDED_BYTE)),
+            (b"\xde", Some(FOLDED_BYTE)),
+            (b"\xc0", Some(FOLDED_BYTE)),
+            // The bytes of Chinese, Japanese and Korean in UTF-8, and the
+            // sign of multiplication, are folded by neither.
+            (b"\xd7", None),
+            (b"\xdf", None),
+            (b"a\x80\n", None),
+            (b"\xef\xbb\xbf\x80\n", None),
+            (b"a\n!*\xe3\x81\x82\n", None),
+            (b"\xe4\xb8\xad\xe6\x96\x87*.txt", None),
+            (b"[a-\xff]", None),
+            (b"# caf\xc3\xa9\na\n", None),
+            (b"a\x7f", None),
+            (b"[A]", Some(FOLDED_CLASS)),
+            (b"[Dd]esktop.ini", None),
+            (b"[dD]", None),
+            (b"[Dd]E", None),
+            (b"[Dde]", None),
+            (b"[DdE]", Some(FOLDED_CLASS)),
+            (b"[!Dd]", None),
+            (b"[^Dd]", None),
+            (b"[!D]", Some(FOLDED_CLASS)),
+            (b"[a]B", None),
+            (b"B[a]", None),
+            (b"[", None),
+            (b"[a", None),
+            (b"[A", None),
+            (b"[]", None),
+            (b"[a]", None),
+            (b"[]a]", None),
+            (b"[]A]", Some(FOLDED_CLASS)),
+            (b"aB", None),
+            (b"A-b", None),
+            (b"*.py[cod]", None),
+            (b"[!a]", None),
+            (b"[[:alpha:]]", Some(FOLDED_CLASS)),
+            (b"[x[:digit:][:xdigit:]]", Some(FOLDED_CLASS)),
+            (b"[a:]", None),
+            (b"[a-c]", None),
+            (b"[a-a]", None),
+            (b"[0-9]", None),
+            (b"[a-cx-z0-3]", None),
+            (b"[A-Z]", None),
+            (b"[A-C]", None),
+            (b"[!A-C]", None),
+            (b"[A-Ca-c]", None),
+            (b"[A-Cx]", None),
+            (b"[A-CX]", Some(FOLDED_CLASS)),
+            (b"[a-Z]", Some(FOLDED_CLASS)),
+            (b"[A-z]", Some(FOLDED_CLASS)),
+            (b"[A-c]", Some(FOLDED_CLASS)),
+            (b"[c-a]", Some(FOLDED_CLASS)),
+            (b"[C-A]", Some(FOLDED_CLASS)),
+            (b"[9-0]", None),
+            (b"[a-9]", None),
+            (b"[b-9]", Some(FOLDED_CLASS)),
+            (b"[b-A]", Some(FOLDED_CLASS)),
+            (b"[0-z]", None),
+            (b"[0-Z]", Some(FOLDED_CLASS)),
+            (b"[%-a]", Some(FOLDED_CLASS)),
+            (b"[a-]", None),
+            (b"[-a]", None),
+            (b"[A-]", Some(FOLDED_CLASS)),
+            (b"[a]-", None),
+            (b"-[a]", None),
+            (b"[\\a]", None),
+            (b"[\\A]", Some(FOLDED_CLASS)),
+            (b"[\\Aa]", None),
+            (b"[\\]]", None),
+            (b"[a\\-c]", None),
+            (b"[a-\\c]", None),
+            (b"[a-\\C]", Some(FOLDED_CLASS)),
+            (b"[\\", None),
+            (b"[a]\\", Some(FOLDED_ESCAPE)),
+            (b"![Dd]", None),
+            (b"![D]", Some(FOLDED_CLASS)),
+            (b"[Dd]  ", None),
+            (b"a-b[c]", None),
+            (b"# [A]\\\n", None),
+        ];
+        for (bytes, reason) in folded {
+            let refusal = reason.map(|reason| (Some(1), reason));
+            assert_eq!(ignore_file_refusal(bytes, true), refusal, "{bytes:?}");
+            assert_eq!(ignore_file_refusal(bytes, false), None, "{bytes:?}");
+        }
+        let third = ignore_file_refusal(b"x\n[a-c]\n[c-a]\n", true);
+        assert_eq!(third, Some((Some(3), FOLDED_CLASS)));
+        for fold in [false, true] {
+            let below = DEEPEST_ASTERISKS - 1;
+            for (unit, count, reason) in [
+                (&b"*a"[..], below, None),
+                (b"*a", below + 1, Some(MANY_ASTERISKS)),
+                (b"?*", below + 1, Some(MANY_ASTERISKS)),
+                (b"*/", below + 1, Some(MANY_ASTERISKS)),
+                (b"\\*", below + 1, Some(MANY_ASTERISKS)),
+                (b"**/", below / 2, None),
+                (b"**/", below / 2 + 1, Some(MANY_ASTERISKS)),
+            ] {
+                let refusal = reason.map(|reason| (Some(1), reason));
+                let mut file = [&unit.repeat(count)[..], b"y\n"].concat();
+                assert_eq!(
+                    ignore_file_refusal(&file, fold),
+                    refusal,
+                    "{unit:?} {count}"
+                );
+                file.splice(0..0, *b"!");
+                assert_eq!(
+                    ignore_file_refusal(&file, fold),
+                    refusal,
+                    "{unit:?} {count}"
+                );
+                // Lines are counted one by one, and a comment is none.
+                let lines = [&b"*a\n"[..]].concat().repeat(count);
+                assert_eq!(ignore_file_refusal(&lines, fold), None);
+                file.splice(0..0, *b"#");
+                assert_eq!(ignore_file_refusal(&file, fold), None);
+            }
+        }
+        let largest = vec![b'a'; LARGEST_IGNORE as usize];
+        assert_eq!(ignore_file_refusal(&largest, false), None);
+        let larger = vec![b'a'; LARGEST_IGNORE as usize + 1];
+        let refused = ignore_file_refusal(&larger, false);
+        assert!(matches!(refused, Some((None, _))), "{refused:?}");
+    }
+
+    #[test]
+    fn case_is_folded_by_the_library_in_the_c_locale_and_in_utf_8_ones() {
+        let sure: &[Option<&[u8]>] = &[
+            None,
+            Some(b""),
+            Some(b"C"),
+            Some(b"POSIX"),
+            Some(b"UTF-8"),
+            Some(b"C.UTF-8"),
+            Some(b"en_US.UTF-8"),
+            Some(b"zh_CN.utf8"),
+            Some(b"tr_TR.UTF-8"),
+            Some(b"sr_RS.UTF-8@latin"),
+        ];
+        for name in sure {
+            for fold in [false, true] {
+                assert!(character_type_refusal(fold, *name).is_ok(), "{name:?}");
+            }
+        }
+        let unsure: &[&[u8]] = &[
+            b"tr_TR.ISO8859-9",
+            b"en_US.ISO8859-1",
+            b"en_US",
+            b"ru_RU.KOI8-R",
+            b"zh_CN.GBK",
+            b"utf8",
+            b"c",
+            b"en_US.UTF-8.x",
+            b"en_US.UTF-16",
+            b"de_DE@euro",
+            b"\xff",
+        ];
+        for name in unsure {
+            assert!(
+                character_type_refusal(false, Some(name)).is_ok(),
+                "{name:?}"
+            );
+            let refused = character_type_refusal(true, Some(name)).unwrap_err();
+            assert!(refused.to_string().starts_with(UNSUPPORTED), "{refused}");
+        }
+    }
+
     #[test]
     fn lines_are_cut_and_counted_as_git_does() {
         let lines = |bytes: &'static [u8]| ignore_lines(bytes).collect::<Vec<_>>();
@@ -2510,6 +3236,9 @@ mod tests {
         assert_eq!(lines(b"\r\n"), [(&b""[..], true)]);
         assert_eq!(lines(b"\xef\xbb\xbfa\n"), [plain(b"a")]);
         assert_eq!(lines(b"\xef\xbb\xbf"), []);
+        // `git` ends the file with a line feed before it cuts it.
+        assert_eq!(lines(b"a\r"), [cut]);
+        assert_eq!(lines(b"a\n\r"), [plain(b"a"), (&b""[..], true)]);
         assert_eq!(
             lines(b"a\n\xef\xbb\xbfb\n"),
             [plain(b"a"), plain(b"\xef\xbb\xbfb")]

@@ -70,7 +70,7 @@ fn a_grafts_file_is_refused_where_history_is_walked() {
         let (first, merge) = (lab.id("first"), lab.id("merge"));
         let walks = [
             refusal(repo.is_ancestor(first, merge)),
-            refusal(repo.merge_base(first, merge)),
+            refusal(repo.merge_bases(first, merge)),
             refusal(repo.range(&[merge], &[first])),
             refusal(repo.history_commits(merge, first, Changed::All)),
             refusal(repo.new_objects(&[Start::Commit(merge)], &[Start::Commit(first)])),
@@ -164,6 +164,83 @@ fn a_reference_transaction_hook_refuses_the_update_of_a_ref() {
         ["config", "hook.audit.event", "reference-transaction"],
     );
     update(&configured);
+}
+
+/// A ref file that is a symbolic link to a name below `refs/`, as
+/// `core.preferSymlinkRefs` writes one: `git` reads it as a symbolic ref,
+/// the library would follow the link.
+#[test]
+fn a_ref_that_is_a_link_to_a_ref_name_is_refused() {
+    use std::os::unix::fs::symlink;
+    if !alone!() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    let repo = lab.copy("linked-refs");
+    let git_dir = repo.root.join(".git");
+    symlink("refs/heads/main", git_dir.join("refs/heads/alias")).unwrap();
+    assert_eq!(
+        git(&repo, ["symbolic-ref", "refs/heads/alias"]),
+        "refs/heads/main"
+    );
+    for error in [
+        refusal(repo.optional_oid("refs/heads/alias")),
+        refusal(repo.symbolic_target("refs/heads/alias")),
+    ] {
+        assert!(
+            error.contains("is a symbolic link to refs/heads/main"),
+            "{error}"
+        );
+    }
+    // Every other ref is read as usual.
+    assert_eq!(
+        repo.optional_oid("refs/heads/main").unwrap().as_deref(),
+        Some(lab.id("merge"))
+    );
+
+    fs::remove_file(git_dir.join("HEAD")).unwrap();
+    symlink("refs/heads/main", git_dir.join("HEAD")).unwrap();
+    assert_eq!(git(&repo, ["symbolic-ref", "HEAD"]), "refs/heads/main");
+    for error in [
+        refusal(repo.current_branch()),
+        refusal(repo.optional_oid("HEAD")),
+    ] {
+        assert!(
+            error.contains("the Git ref HEAD is a symbolic link"),
+            "{error}"
+        );
+    }
+}
+
+/// An excludes file that `git` finds from the system or reads by its
+/// release, and a work tree elsewhere than the checkout, for ignore rules.
+#[test]
+fn ignore_settings_git_reads_otherwise_are_refused() {
+    if !alone!() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    for (value, says) in [
+        ("~workspace-mgr-nobody/gl", "in the home of another user"),
+        ("%(prefix)/workspace-mgr-nothing", "the configured path"),
+        (":(optional)/workspace-mgr-nothing", "the configured path"),
+    ] {
+        let repo = lab.copy(&format!("excludes-{}", value.len()));
+        git(&repo, ["config", "core.excludesFile", value]);
+        let error = refusal(repo.ignore_rules(&[b"a"], "cannot ask"));
+        assert!(error.contains(says), "{value}: {error}");
+        // Read as a path, the setting fails as well; it is not taken for
+        // one that is not set.
+        let read = refusal(repo.config_read(ConfigForm::Path, "core.excludesFile"));
+        assert!(read.contains(says), "{value}: {read}");
+    }
+
+    let repo = lab.copy("worktree-elsewhere");
+    let elsewhere = repo.root.parent().unwrap().join("worktree-elsewhere-tree");
+    fs::create_dir_all(&elsewhere).unwrap();
+    git(&repo, ["config", "core.worktree", text(&elsewhere)]);
+    let error = refusal(repo.ignore_rules(&[b"a"], "cannot ask"));
+    assert!(error.contains("another work tree"), "{error}");
 }
 
 /// A remote that only a file from before the configuration defines.

@@ -11,21 +11,6 @@ use super::*;
 use crate::error::Error;
 use crate::git::Expected;
 
-const REF_NAMESPACE: &str = "a ref outside refs/heads and refs/remotes";
-const NOT_A_REF: &str = "not a full ref name";
-const ODD_ID: &str = "an object id git reads in its own way";
-const ODD_MESSAGE: &str = "a reflog message git would rewrite or refuse";
-const MISSING: &str = "the library does not find the object";
-const NOT_FOR_A_BRANCH: &str = "a branch holds a commit only";
-const UNEXPECTED: &str = "the ref does not hold what is expected";
-const IN_THE_WAY: &str = "a file or a directory is in the way of the ref";
-const PACKED_IN_THE_WAY: &str = "a packed ref is in the way of the ref";
-const UNREADY_LOG: &str = "a reflog of HEAD or of its branch is not there to append to";
-const EMPTY_TOP: &str = "no loose ref keeps the directory of the refs";
-const REF_LOG: &str = "reflogs are not written by the default rule";
-const SYNCED: &str = "files are synced by configuration";
-const LOCK_TIMEOUTS: &str = "lock timeouts are configured";
-
 pub(super) const MAIN: &str = "refs/heads/main";
 pub(super) const SIDE: &str = "refs/heads/side";
 pub(super) const UNRELATED: &str = "refs/heads/unrelated";
@@ -96,11 +81,7 @@ pub(super) fn done(twin: &Twin, update: Update<'_>) {
 
 /// The update is made or refused as `git` makes or refuses it, in the case
 /// the test names.
-pub(super) fn left(
-    twin: &Twin,
-    _case: &'static str,
-    update: Update<'_>,
-) -> std::result::Result<(), String> {
+pub(super) fn left(twin: &Twin, update: Update<'_>) -> std::result::Result<(), String> {
     agree_written(twin, Expect::Same, |repo| update.run(repo))
 }
 
@@ -113,9 +94,9 @@ pub(super) fn files(repo: &GitRepo) -> Snapshot {
 }
 
 /// `git` refuses the update, and no file has changed in either repository.
-pub(super) fn refused(twin: &Twin, doubt: &'static str, update: Update<'_>) -> String {
+pub(super) fn refused(twin: &Twin, update: Update<'_>) -> String {
     let before = files(&twin.library);
-    let refusal = left(twin, doubt, update);
+    let refusal = left(twin, update);
     let what = format!("changed by {update:?}");
     assert_same(&files(&twin.library), &before, &what);
     refusal.expect_err(&format!("{update:?}"))
@@ -227,7 +208,7 @@ fn updates_leave_what_git_leaves_in_every_shape() {
             let tracking = "refs/remotes/origin/x";
             let other = "refs/remotes/other/x/y";
             let update = Update::of("refs/remotes/first", first, Expected::Any);
-            assert_eq!(left(&twin, EMPTY_TOP, update), Ok(()), "{shape}");
+            assert_eq!(left(&twin, update), Ok(()), "{shape}");
             done(&twin, Update::of(tracking, first, Expected::Any));
             done(&twin, Update::of(tracking, lab.id("second"), Expected::Any));
             done(&twin, Update::of(other, first, Expected::Any));
@@ -318,7 +299,7 @@ fn an_unborn_branch_is_created_through_head() {
         }
         let head = log(&twin.library, "HEAD").len();
         let update = Update::of("refs/heads/unborn", lab.id("first"), Expected::Any);
-        assert_eq!(left(&twin, UNREADY_LOG, update), Ok(()));
+        assert_eq!(left(&twin, update), Ok(()));
         done(
             &twin,
             Update::of("refs/heads/apart", lab.id("first"), Expected::Any),
@@ -348,41 +329,41 @@ fn updates_git_refuses_are_refused() {
             let value = |name, new, old| Update::of(name, new, Expected::Value(old));
 
             // The ref holds another value, or none.
-            let refusal = refused(&twin, UNEXPECTED, value(MAIN, first, first));
+            let refusal = refused(&twin, value(MAIN, first, first));
             let told = format!("cannot lock ref '{MAIN}': is at {merge} but expected {first}");
             assert!(refusal.contains(&told), "{at}: {refusal}");
-            let refusal = refused(&twin, UNEXPECTED, value(SIDE, first, merge));
+            let refusal = refused(&twin, value(SIDE, first, merge));
             assert!(refusal.contains("but expected"), "{at}: {refusal}");
             let none = "refs/heads/none";
-            let refusal = refused(&twin, UNEXPECTED, value(none, first, first));
+            let refusal = refused(&twin, value(none, first, first));
             assert!(refusal.contains("unable to resolve reference"), "{refusal}");
             let tracking = "refs/remotes/origin/none";
-            refused(&twin, UNEXPECTED, value(tracking, first, first));
+            refused(&twin, value(tracking, first, first));
 
             // A ref that is there cannot be created, also not with the
             // value it has.
             for new in [first, merge] {
                 let create = Update::of(MAIN, new, Expected::Absent);
-                let refusal = refused(&twin, UNEXPECTED, create);
+                let refusal = refused(&twin, create);
                 assert!(
                     refusal.contains("reference already exists"),
                     "{at}: {refusal}"
                 );
             }
             let zeros = "0".repeat(first.len());
-            refused(&twin, ODD_ID, value(MAIN, first, &zeros));
+            refused(&twin, value(MAIN, first, &zeros));
 
             // What a ref cannot hold.
             let nothing = absent(first);
             for name in ["refs/heads/new", MAIN, "refs/remotes/origin/new"] {
                 let update = Update::of(name, &nothing, Expected::Any);
-                let refusal = refused(&twin, MISSING, update);
+                let refusal = refused(&twin, update);
                 assert!(refusal.contains("nonexistent object"), "{at}: {refusal}");
             }
             for object in ["blob", "tree", "v1"] {
                 for name in ["refs/heads/new", MAIN] {
                     let update = Update::of(name, lab.id(object), Expected::Any);
-                    let refusal = refused(&twin, NOT_FOR_A_BRANCH, update);
+                    let refusal = refused(&twin, update);
                     assert!(refusal.contains("non-commit object"), "{at}: {refusal}");
                 }
                 let tracking = format!("refs/remotes/origin/{object}");
@@ -403,7 +384,7 @@ fn updates_git_refuses_are_refused() {
                 "refs/notes/x",
                 "refs/x",
             ] {
-                let made = left(&twin, REF_NAMESPACE, Update::of(name, first, Expected::Any));
+                let made = left(&twin, Update::of(name, first, Expected::Any));
                 assert_eq!(made, Ok(()), "{at}: {name:?}");
             }
             for name in [
@@ -417,7 +398,7 @@ fn updates_git_refuses_are_refused() {
                 "refs/remotes/a~1",
                 "refs/heads/@{now}",
             ] {
-                refused(&twin, NOT_A_REF, Update::of(name, first, Expected::Any));
+                refused(&twin, Update::of(name, first, Expected::Any));
             }
             done(
                 &twin,
@@ -473,12 +454,12 @@ fn updates_follow_the_settings_and_the_refs_in_the_way() {
         ] {
             let new = another(&lab, &old);
             let update = Update::of(UNRELATED, new, Expected::Value(&old));
-            let made = left(&twin, ODD_MESSAGE, update.said(Some(message)));
+            let made = left(&twin, update.said(Some(message)));
             assert_eq!(made, Ok(()), "{format} {message:?}");
             old = new.to_owned();
         }
         let update = any(UNRELATED, another(&lab, &old)).said(Some(""));
-        let refusal = refused(&twin, ODD_MESSAGE, update);
+        let refusal = refused(&twin, update);
         assert!(refusal.contains("empty message"), "{refusal}");
 
         // The rule for reflogs: only the default one is the library's.
@@ -520,21 +501,21 @@ fn updates_follow_the_settings_and_the_refs_in_the_way() {
 
         let twin = fresh("lock timeout");
         config(&twin, "core.filesRefLockTimeout", "0");
-        assert_eq!(left(&twin, LOCK_TIMEOUTS, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
         let twin = fresh("packed timeout");
         config(&twin, "core.packedRefsTimeout", "0");
-        assert_eq!(left(&twin, LOCK_TIMEOUTS, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
         let twin = fresh("synced");
         config(&twin, "core.fsync", "reference");
-        assert_eq!(left(&twin, SYNCED, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
 
         // A name below a ref, and a name above one. The reflogs stand in
         // the way as the refs do, also once the refs are packed; without
         // them only the packed file tells.
-        for (label, form, logged, doubt) in [
-            ("loose", Form::Loose, true, IN_THE_WAY),
-            ("packed", Form::Packed, true, IN_THE_WAY),
-            ("unlogged", Form::Packed, false, PACKED_IN_THE_WAY),
+        for (label, form, logged) in [
+            ("loose", Form::Loose, true),
+            ("packed", Form::Packed, true),
+            ("unlogged", Form::Packed, false),
         ] {
             let twin = Twin::of(&lab, &format!("in the way {label}"), form);
             for repo in twin.both() {
@@ -557,7 +538,7 @@ fn updates_follow_the_settings_and_the_refs_in_the_way() {
                 "refs/remotes/o",
                 "refs/remotes/o/leaf/below",
             ] {
-                refused(&twin, doubt, any(name, first));
+                refused(&twin, any(name, first));
             }
             done(&twin, any("refs/heads/deep/er/twig", first));
             done(&twin, any("refs/heads/deep/leaf", first));
@@ -571,7 +552,7 @@ fn updates_follow_the_settings_and_the_refs_in_the_way() {
             fs::create_dir_all(common.join("logs/refs/heads/echo/er")).unwrap();
         }
         for name in ["refs/heads/hollow", "refs/heads/echo"] {
-            assert_eq!(left(&twin, IN_THE_WAY, any(name, first)), Ok(()), "{name}");
+            assert_eq!(left(&twin, any(name, first)), Ok(()), "{name}");
             done(&twin, any(name, second));
         }
 
@@ -588,7 +569,7 @@ fn updates_follow_the_settings_and_the_refs_in_the_way() {
         }
         done(&twin, any(UNRELATED, second));
         // Through `HEAD` the library goes on with reflogs, and begins none.
-        assert_eq!(left(&twin, UNREADY_LOG, any(MAIN, first)), Ok(()));
+        assert_eq!(left(&twin, any(MAIN, first)), Ok(()));
         done(&twin, any(MAIN, second));
 
         // A repository shared with a group says so in its own file.
@@ -630,16 +611,14 @@ fn a_lock_that_is_there_refuses_the_update() {
                 let before = files(&twin.library);
                 let made = compare_written(&twin, |repo| update.run(repo));
                 // `git` updates a ref without the lock of the packed
-                // refs; the library takes it where that file exists, and
-                // is refused when another holds it.
-                let expect = match lock {
-                    "packed-refs.lock" => Expect::Own,
-                    _ => Expect::Same,
+                // refs; the library takes it for every update, also where
+                // no such file is, and is refused when another holds it.
+                let (expect, taken) = match lock {
+                    "packed-refs.lock" => (Expect::Own, false),
+                    _ => (Expect::Same, taken),
                 };
                 let made = made.routed(expect).timed().result;
-                if lock != "packed-refs.lock" {
-                    assert_eq!(made.is_ok(), taken, "{label}: {made:?}");
-                }
+                assert_eq!(made.is_ok(), taken, "{label}: {made:?}");
                 if let Err(refusal) = made {
                     assert!(refusal.contains("cannot lock ref"), "{refusal}");
                     assert_same(&files(&twin.library), &before, &label);
@@ -743,18 +722,20 @@ fn a_reflog_that_cannot_be_written_fails_the_update() {
             }
             let error = by_library.unwrap_err();
             assert!(!error.is_local_ref_lock(), "{}: {error}", at(name));
-            let Error::Command {
-                command,
-                code,
+            let Error::RefUpdate {
+                name: refused,
                 detail,
+                locked: false,
             } = &error
             else {
                 panic!("{}: {error:?}", at(name));
             };
-            assert_eq!((command.as_str(), *code), ("git", 128), "{}", at(name));
-            let start =
-                format!("fatal: update_ref failed for ref '{name}': Could not update reflog");
-            assert!(detail.starts_with(&start), "{}: {detail}", at(name));
+            assert_eq!(refused, name, "{}", at(name));
+            assert!(
+                detail.starts_with("Could not update reflog"),
+                "{}: {detail}",
+                at(name)
+            );
             match by_git.unwrap_err() {
                 Error::Command { command, code, .. } => {
                     assert_eq!((command.as_str(), code), ("git", 128), "{}", at(name));
@@ -876,7 +857,7 @@ fn settings_outside_the_repository_are_followed_by_updates() {
             // The setting of the user begins no reflog.
             let first = stage.id("first");
             let update = Update::of("refs/heads/new", &first, Expected::Any);
-            assert_eq!(left(&twin, REF_LOG, update), Ok(()));
+            assert_eq!(left(&twin, update), Ok(()));
             assert!(!log_file(&twin.library, "refs/heads/new").exists());
             line
         }
@@ -1081,7 +1062,7 @@ fn the_reflog_line_carries_the_identity_and_the_zone_git_writes() {
 /// to, so with replace refs the update is its own. An object is stored
 /// as it is whatever stands in for it.
 #[test]
-fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
+fn a_repository_with_replace_refs_has_its_refs_updated_as_git_updates_them() {
     if !alone!() {
         return;
     }
@@ -1094,7 +1075,7 @@ fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
         let old = tip(&twin.library, UNRELATED).unwrap();
         for new in [lab.id("third"), another(&lab, &old)] {
             let update = Update::of(UNRELATED, new, Expected::Any);
-            assert_eq!(left(&twin, "replace refs", update), Ok(()));
+            assert_eq!(left(&twin, update), Ok(()));
             assert_eq!(tip(&twin.library, UNRELATED).as_deref(), Some(new));
         }
         let stored = agree_written(&twin, Expect::Same, |repo| {
@@ -1108,7 +1089,7 @@ fn a_repository_with_replace_refs_leaves_ref_updates_to_git() {
             git(repo, ["pack-refs", "--all"]);
         }
         let update = Update::of(UNRELATED, lab.id("third"), Expected::Any);
-        assert_eq!(left(&twin, "replace refs", update), Ok(()));
+        assert_eq!(left(&twin, update), Ok(()));
         assert_eq!(
             tip(&twin.library, UNRELATED).as_deref(),
             Some(lab.id("third"))

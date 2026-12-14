@@ -30,17 +30,29 @@ ignored if set.
 A repository the library cannot read as `git` reads it is refused with an
 error that begins `unsupported Git setup:` and names the setup:
 
-- refs stored in a reftable, a repository format version above 1, or an
-  extension the library does not know;
+- refs stored in a reftable, or an extension the library does not know;
 - `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE` that point elsewhere than
   the repository the command works in, and `GIT_OBJECT_DIRECTORY` or
   `GIT_ALTERNATE_OBJECT_DIRECTORIES`;
 - a grafts file, for the operations that walk history;
 - an object a partial clone has not fetched (fetch it with `git` first);
 - a `reference-transaction` hook, for ref updates;
+- a ref file that is a symbolic link to a name below `refs/`
+  (`core.preferSymlinkRefs`);
 - a remote defined only by a legacy `remotes/<name>` or `branches/<name>`
   file;
-- a tree nested deeper than 128 directories.
+- a tree nested deeper than 128 directories;
+- an ignore file the library would read otherwise than `git` (the file and
+  the line are named), or, where `core.ignoreCase` is true, a locale whose
+  character set is neither UTF-8 nor the one of the C locale;
+- a configured path in the home of another user, below `%(prefix)/` or
+  marked `:(optional)`, where it is read as a path (`core.excludesFile`
+  among them), and, for ignore rules, `core.worktree` that names another
+  work tree than the checkout;
+- with a `git` older than 2.46, an empty URL of a remote.
+
+A repository format version above 1 is not opened at all, and fails with
+`cannot open the Git repository`.
 
 Ref listings of a remote, fetches and pushes always run the `git`
 executable, with the credentials and the transport configuration `git`

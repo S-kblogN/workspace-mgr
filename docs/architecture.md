@@ -265,7 +265,7 @@ features and without C code) is named only in `src/git/library.rs` and
   `write_blob`;
 - trees: `tree_entries`, `tree_entry`, `list_tree`, `file_bytes_at`,
   `file_text_at` and the lookups built on them;
-- ancestry: `is_ancestor`, `merge_base`;
+- ancestry: `is_ancestor`, `merge_bases`;
 - comparisons and walks: `changed_paths`, `tree_changes`, `changes_within`,
   `new_objects`, `history_changes`;
 - ignore rules of the checkout itself, the index left aside: `ignore_rules`
@@ -302,7 +302,13 @@ How they work:
 - `update_ref` locks the ref as Git does, checks the expected old value
   under the lock, and writes the reflog entries Git writes, including the
   one of `HEAD` when `HEAD` names the branch. The time zone of the entry is
-  the system's, read by the `jiff` library.
+  the system's, read by the `jiff` library. An update that takes any value
+  is made against the value the ref holds, so that its reflog line names
+  the value it replaced. The library reads `packed-refs` before it locks
+  the file, and `git pack-refs` or `git gc` can replace the file in
+  between; the ref is therefore read anew under the locks, and an update
+  for which only the library saw a change is tried again, five times at
+  most.
 - `write_blob` and `hash_object -w` write a loose object through a
   temporary file and a rename and read it back; an object that is stored
   already is not written again, and its loose file is freshened.
@@ -313,7 +319,13 @@ How they work:
   answer is the file, line and pattern of the deciding rule.
   `ignores_unindexed` asks it for one path and reads an error as "no".
   A byte order mark of UTF-8 at the start of a file is passed over, as
-  Git does, and no other mark is.
+  Git does, and no other mark is; a carriage return before a line feed,
+  or at the end of the last line, is dropped, as Git drops it. It stops
+  where `git` stops: at `info/exclude` or the file of `core.excludesFile`
+  that is a directory, at `core.excludesFile` without a value or with a
+  `~` and no `HOME`, and at a `core.ignoreCase` that is no boolean. Given
+  `GIT_DIR` or `GIT_COMMON_DIR`, it names `info/exclude` as Git does,
+  below the directory as the variable spells it.
 
 ### Setups that are refused
 
@@ -321,26 +333,53 @@ An in-process helper fails with `unsupported Git setup: ...`, naming the
 setup, where the library would not give the answer `git` gives. `git` is
 not run instead.
 
-- Refs stored in a reftable (`extensions.refStorage`), a repository format
-  version above 1 (the library does not open it), and an extension other
-  than `noop`, `objectFormat`, `partialClone`, `preciousObjects`,
+- Refs stored in a reftable (`extensions.refStorage`) and an extension
+  other than `noop`, `objectFormat`, `partialClone`, `preciousObjects`,
   `refStorage = files`, `relativeWorktrees` and `worktreeConfig`. Refused
-  for every helper.
+  for every helper. A repository format version above 1 is not opened at
+  all: every helper fails with `cannot open the Git repository`.
 - `GIT_DIR` or `GIT_COMMON_DIR` that name another repository than the one
   the command works in, `GIT_WORK_TREE` that names another directory than
   its root, and `GIT_OBJECT_DIRECTORY` or
   `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Refused for every helper.
 - A grafts file (`info/grafts` or `GIT_GRAFT_FILE`). Refused by the helpers
-  that walk history (`is_ancestor`, `merge_base`, `new_objects`,
+  that walk history (`is_ancestor`, `merge_bases`, `new_objects`,
   `history_changes`); objects, refs and trees are read as usual.
 - An object that is not stored in a partial clone (a repository with a
   promisor remote). `git` would fetch it; the helpers contact no remote
   and name the object. Fetch it with `git` and repeat the command.
 - A `reference-transaction` hook, as an executable file in the hooks
-  directory or as a `hook.<name>.event` setting. Refused by `update_ref`,
+  directory or as a `hook.<name>.event` setting, and a `core.hooksPath`
+  that cannot be expanded, which may hold one. Refused by `update_ref`,
   which cannot run it; the ref is left as it is.
+- A ref file that is a symbolic link to a name below `refs/`, which Git
+  reads as a symbolic ref (`core.preferSymlinkRefs` writes one) and the
+  library would follow to a file. Refused by every helper that reads
+  the ref.
 - A remote that only a legacy file `remotes/<name>` or `branches/<name>` in
-  the Git directory defines. Refused by `remote_urls`.
+  the Git directory defines, and, with a Git older than 2.46, an empty
+  URL of a remote, which those releases keep as a URL where later ones
+  clear the list. Refused by `remote_urls`.
+- An ignore file that the pattern parser would read otherwise than Git:
+  one larger than 100 MiB, which Git 2.45.3 and later pass over; a line
+  with a NUL byte; a pattern of white space other than spaces alone; 64
+  asterisks or more, or more groups of `**` than the library follows; a
+  bracket and a colon that name no set (`[[:b ]`); and, with a Git older
+  than 2.52, two asterisks beside other text or more than two in a row
+  (`a**b`, `***`). Where `core.ignoreCase` is true also an escaped letter
+  or a backslash at the end of a pattern, a class whose letters Git does
+  not fold (`[O]ther`, `[!X]`, a range from one case into the other, a
+  named class of letters), and a byte of a capital letter of Latin-1
+  (0xc0 to 0xde), which Git folds by the locale on some systems; and
+  folded case at all in a locale whose character set is neither UTF-8
+  nor the one of the C locale. Refused by `ignore_rules`, which names the
+  file and the line; a publication and the check of nested repositories
+  stop there.
+- `core.excludesFile` in the home of another user (`~name/`), below the
+  installation of Git (`%(prefix)/`) or marked `:(optional)`, which Git
+  finds from the system or reads by its release; and `core.worktree` that
+  sends Git to another work tree than the root of the checkout. Refused by
+  `ignore_rules`; `config_read` refuses such a path too.
 - A tree nested deeper than 128 directories.
 - A directory below the root of a checkout as the place of a `GitRepo`: the
   library opens a repository at its root (or at a bare repository) and
@@ -384,7 +423,16 @@ and left:
 - Error texts are the program's own, not Git's.
 - Paths are taken as they stand. `git` rewrites `./x`, `d//x`, `d/../x` or
   `/x` before it looks; the helpers refuse such a path or find nothing
-  under it. No caller passes one.
+  under it. `ignore_rules` refuses a path with a leading `:`, which `git
+  check-ignore` reads as pathspec magic. No caller passes one.
+- `optional_oid` and `symbolic_target` take `HEAD` or a full ref name and
+  refuse any other name. `git rev-parse` reads a revision there
+  (`refs/heads/main~1`), and finds a full name that is no ref by its rules
+  of abbreviation (`refs/heads/x` as `refs/heads/refs/heads/x`), where
+  the program finds nothing.
+- Where `core.precomposeUnicode` is true, a ref name is looked for in its
+  composed form, as the Git commands that take a branch name read it;
+  `git rev-parse` looks for the name as it is spelled.
 - `list_tree` with several prefixes lists in tree order, not prefix by
   prefix. `existing_paths` gives nothing for a directory whose tree is not
   stored, where `git` fails. `new_objects` fails where a tree of the base
@@ -392,13 +440,13 @@ and left:
 - A comparison of trees does not read `.gitmodules` (`ignore = all` hides
   nothing), `diff.orderFile`, `core.maxTreeDepth`, the index or the
   commit-graph file.
-- `merge_base` with several best common ancestors gives the one with the
-  newest committer time, and of equals the smallest ID.
 - `current_branch` gives the plain branch name where a tag of the same name
   makes `git symbolic-ref --short` print `heads/<name>`, and nothing where
   `HEAD` names a ref outside `refs/heads/`.
 - Ref files and `packed-refs` lines that Git did not write (junk after the
-  ID, a missing space) are read by the library's parser, which accepts or
+  ID or after the target of a symbolic ref, a missing space, a line cut
+  short or ending in a carriage return, a ref of a checkout in
+  `packed-refs`) are read by the library's parser, which accepts or
   refuses some that Git reads otherwise.
 - `update_ref` takes the `packed-refs.lock` file, so a lock left there
   refuses the update where Git would go on. An update to the value a ref
@@ -413,25 +461,30 @@ and left:
   tag it is given, and an object in a pack is not freshened.
 - `remote_urls` prints bytes of a URL that are not UTF-8 as the Unicode
   replacement character. `config_read` gives the last value of a key with
-  several values where `git config --bool` would fail, and does not expand
-  `%(prefix)` in a path.
+  several values where `git config --bool` would fail, and refuses a path
+  below `%(prefix)/`, in the home of another user or marked
+  `:(optional)`.
 - A bare repository with `safe.bareRepository = explicit` is read; the
   program is always sent to it by name.
 - The directories of a linked checkout are named as the file system spells
   them, which on a case-insensitive file system may differ in case from the
   `.git` file.
-- Ignore rules: `info/exclude` or `core.excludesFile` that is a directory
-  counts as no file. The source of a rule from `info/exclude` is named
-  `.git/info/exclude` also for a linked checkout or a separate Git
-  directory, where Git prints the absolute path. A class that is not
-  closed the way Git closes it (`[a[:]`), and a line that is only white
-  space or only `/`, are read by the library's pattern parser. Where
-  `core.ignoreCase` is true the library folds case throughout; Git does
-  not fold an escaped capital letter (`\A`), a capital letter that stands
-  alone in a class (`[O]ther`) or a range that runs backwards, and reads
-  the character type of the locale for bytes beyond ASCII. The helpers
-  that run `git` for a stand-in work tree (`shadow_ignore_rules`,
-  `shadow_ignored`) read such a pattern as Git does.
+- Ignore rules: an empty pattern (a line of spaces, or `!` or `/`
+  alone) matches nothing; `git check-ignore` matches one against a path
+  asked with a slash at its end, which `git status` and the callers never
+  ask about. Where `core.ignoreCase` is true a path whose name is not
+  UTF-8 is folded in ASCII alone, where Git may fold more bytes by the
+  locale: Git may then find a rule the program does not, and the path
+  counts as not ignored, the answer that refuses more. No file system of
+  macOS holds such a name. The helpers that run `git` for a stand-in work
+  tree (`shadow_ignore_rules`, `shadow_ignored`) read every pattern as Git
+  does; the patterns they would read otherwise than `ignore_rules` are
+  refused by `ignore_rules` (see above).
+- `merge_bases` gives every best common ancestor, sorted by ID, where
+  `git merge-base --all` sorts them by date. A publication whose task
+  branch and base branch cross, so that they share several, refuses when
+  those hold different `.workspace-mgr.toml` files, and asks for the base
+  branch to be merged first.
 
 ### Tests
 

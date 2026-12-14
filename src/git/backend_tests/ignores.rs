@@ -93,10 +93,14 @@ fn expected(rows: &[(&[u8], Rule)], global: &Path) -> Vec<Option<DecidingRule>> 
 fn ask(repo: &GitRepo, global: &Path, route: Expect, rows: &[(&[u8], Rule)], label: &str) {
     let paths: Vec<&[u8]> = rows.iter().map(|(path, _)| *path).collect();
     let rules = agree(repo, route, |repo| repo.ignore_rules(&paths, "cannot ask"));
-    // The rows say what `git` answers.
-    if route == Expect::Own {
-        return;
-    }
+    // The rows say what `git` answers. Where the program refuses, they are
+    // held against `git` alone, and so show what is refused.
+    let rules = match route {
+        Expect::Unsupported | Expect::Refused => Oracle(repo)
+            .ignore_rules(&paths, "cannot ask")
+            .map_err(|error| error.to_string()),
+        _ => rules,
+    };
     let rules = rules.unwrap_or_else(|error| panic!("{label}: {error}"));
     for ((path, found), wanted) in paths.iter().zip(&rules).zip(expected(rows, global)) {
         let path = String::from_utf8_lossy(path);
@@ -118,7 +122,20 @@ fn check(ground: &Ground, case: &Case, fold: bool) {
         fs::write(repo.root.join(file), b"").unwrap();
     }
     let label = format!("{} ({}, fold {fold})", case.label, ground.format());
-    ask(&repo, &global, case.route, case.queries, &label);
+    // A `git` before 2.52 reads two asterisks beside other text, or more
+    // than two in a row (`a**b`, `a**`, `***`), in another way, and the
+    // program refuses a file that holds them there. Below an excluded
+    // directory such a file is not read at all.
+    let read_otherwise = case.label != "no file is read below an excluded directory"
+        && case
+            .files
+            .iter()
+            .any(|(_, bytes)| crate::git::library::odd_asterisks_line(bytes).is_some());
+    let route = match read_otherwise && !git_at_least(2, 52) {
+        true => Expect::Unsupported,
+        false => case.route,
+    };
+    ask(&repo, &global, route, case.queries, &label);
 }
 
 impl Ground {
@@ -152,53 +169,53 @@ const CASES: &[Case] = &[
     Case { label: "a class with an upper-case letter, case kept", fold: &[false], files: &[(".gitignore", b"[Bb]uild\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"build", Some((".gitignore", 1, b"[Bb]uild"))), (b"Build", Some((".gitignore", 1, b"[Bb]uild"))), (b"BUILD", None)] },
     Case { label: "a class with a letter in both cases, case folded", fold: &[true], files: &[(".gitignore", b"[Bb]uild\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"build", Some((".gitignore", 1, b"[Bb]uild"))), (b"Build", Some((".gitignore", 1, b"[Bb]uild"))), (b"BUILD", Some((".gitignore", 1, b"[Bb]uild")))] },
     Case { label: "a reversed range, case kept", fold: &[false], files: &[(".gitignore", b"[z-a]\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"m", None), (b"M", None), (b"z", Some((".gitignore", 1, b"[z-a]"))), (b"-", None)] },
-    Case { label: "a reversed range, case folded", fold: &[true], files: &[(".gitignore", b"[z-a]\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"m", None), (b"M", None), (b"z", Some((".gitignore", 1, b"[z-a]"))), (b"-", None)] },
+    Case { label: "a reversed range, case folded", fold: &[true], files: &[(".gitignore", b"[z-a]\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"m", None), (b"M", None), (b"z", Some((".gitignore", 1, b"[z-a]"))), (b"-", None)] },
     Case { label: "an escaped letter, case kept", fold: &[false], files: &[(".gitignore", b"\\Ay\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"Ay", Some((".gitignore", 1, b"\\Ay"))), (b"ay", None), (b"AY", None)] },
-    Case { label: "an escaped letter, case folded", fold: &[true], files: &[(".gitignore", b"\\Ay\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"Ay", None), (b"ay", None), (b"AY", None)] },
+    Case { label: "an escaped letter, case folded", fold: &[true], files: &[(".gitignore", b"\\Ay\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"Ay", None), (b"ay", None), (b"AY", None)] },
     Case { label: "a named class, case kept", fold: &[false], files: &[(".gitignore", b"[[:upper:]]\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", None), (b"A", Some((".gitignore", 1, b"[[:upper:]]"))), (b"1", None)] },
-    Case { label: "a named class, case folded", fold: &[true], files: &[(".gitignore", b"[[:upper:]]\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"a", Some((".gitignore", 1, b"[[:upper:]]"))), (b"A", Some((".gitignore", 1, b"[[:upper:]]"))), (b"1", None)] },
+    Case { label: "a named class, case folded", fold: &[true], files: &[(".gitignore", b"[[:upper:]]\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"a", Some((".gitignore", 1, b"[[:upper:]]"))), (b"A", Some((".gitignore", 1, b"[[:upper:]]"))), (b"1", None)] },
     Case { label: "carriage returns before every line feed", fold: &[false, true], files: &[(".gitignore", b"a\r\nb/\r\n!c\r\n*.o  \r\n"), ("INFO", b"i\r\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some((".gitignore", 1, b"a"))), (b"a\r", None), (b"b/", Some((".gitignore", 2, b"b/"))), (b"c", Some((".gitignore", 3, b"!c"))), (b"x.o", Some((".gitignore", 4, b"*.o"))), (b"i", Some((".git/info/exclude", 1, b"i")))] },
-    Case { label: "an empty line that ends in a carriage return", fold: &[false, true], files: &[(".gitignore", b"a\r\n\r\nb\r\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"a", Some((".gitignore", 1, b"a"))), (b"b", Some((".gitignore", 3, b"b"))), (b"\r", None)] },
+    Case { label: "an empty line that ends in a carriage return", fold: &[false, true], files: &[(".gitignore", b"a\r\n\r\nb\r\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some((".gitignore", 1, b"a"))), (b"b", Some((".gitignore", 3, b"b"))), (b"\r", None)] },
     Case { label: "a byte order mark of UTF-8", fold: &[false, true], files: &[(".gitignore", b"\xef\xbb\xbfa\nb\n"), ("INFO", b"\xef\xbb\xbf# c\ni\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some((".gitignore", 1, b"a"))), (b"b", Some((".gitignore", 2, b"b"))), (b"\xef\xbb\xbfa", None), (b"i", Some((".git/info/exclude", 2, b"i")))] },
     Case { label: "bytes that are not UTF-8", fold: &[false], files: &[(".gitignore", b"x\ncaf\xe9*\n!caf\xe9-keep\n\xff\xfe/\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"caf\xe9-au-lait", Some((".gitignore", 2, b"caf\xe9*"))), (b"caf\xe9-keep", Some((".gitignore", 3, b"!caf\xe9-keep"))), (b"\xe9", None), (b"d/caf\xe9", Some((".gitignore", 2, b"caf\xe9*"))), (b"\xff\xfe/", Some((".gitignore", 4, b"\xff\xfe/"))), (b"\xff\xfe", None), (b"\xff\xfe/in", Some((".gitignore", 4, b"\xff\xfe/")))] },
-    Case { label: "bytes that are not UTF-8, case folded", fold: &[true], files: &[(".gitignore", b"x\ncaf\xe9*\n!caf\xe9-keep\n\xff\xfe/\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"caf\xe9-au-lait", Some((".gitignore", 2, b"caf\xe9*"))), (b"caf\xe9-keep", Some((".gitignore", 3, b"!caf\xe9-keep"))), (b"\xe9", None), (b"d/caf\xe9", Some((".gitignore", 2, b"caf\xe9*"))), (b"\xff\xfe/", Some((".gitignore", 4, b"\xff\xfe/"))), (b"\xff\xfe", None), (b"\xff\xfe/in", Some((".gitignore", 4, b"\xff\xfe/")))] },
-    Case { label: "a letter beyond ASCII and its like in UTF-8, case folded", fold: &[true], files: &[("d/.gitignore", b"/\xc3\x89*\nnotes-\xe3\x81\x82.txt\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"d/\xc3\x89x", Some(("d/.gitignore", 1, b"/\xc3\x89*"))), (b"d/notes-\xe3\x81\x82.txt", Some(("d/.gitignore", 2, b"notes-\xe3\x81\x82.txt"))), (b"d/NOTES-\xe3\x81\x82.TXT", Some(("d/.gitignore", 2, b"notes-\xe3\x81\x82.txt"))), (b"d/x", None)] },
+    Case { label: "bytes that are not UTF-8, case folded", fold: &[true], files: &[(".gitignore", b"x\ncaf\xe9*\n!caf\xe9-keep\n\xff\xfe/\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"caf\xe9-au-lait", Some((".gitignore", 2, b"caf\xe9*"))), (b"caf\xe9-keep", Some((".gitignore", 3, b"!caf\xe9-keep"))), (b"\xe9", None), (b"d/caf\xe9", Some((".gitignore", 2, b"caf\xe9*"))), (b"\xff\xfe/", Some((".gitignore", 4, b"\xff\xfe/"))), (b"\xff\xfe", None), (b"\xff\xfe/in", Some((".gitignore", 4, b"\xff\xfe/")))] },
+    Case { label: "a letter beyond ASCII and its like in UTF-8, case folded", fold: &[true], files: &[("d/.gitignore", b"/\xc3\x89*\nnotes-\xe3\x81\x82.txt\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"d/\xc3\x89x", Some(("d/.gitignore", 1, b"/\xc3\x89*"))), (b"d/notes-\xe3\x81\x82.txt", Some(("d/.gitignore", 2, b"notes-\xe3\x81\x82.txt"))), (b"d/NOTES-\xe3\x81\x82.TXT", Some(("d/.gitignore", 2, b"notes-\xe3\x81\x82.txt"))), (b"d/x", None)] },
     Case { label: "a byte beyond ASCII in a comment and in a path, case folded", fold: &[true], files: &[("d/.gitignore", b"# caf\xc3\xa9\n[!Dd]x\n[0-z]y\nNotes\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"d/\xc9x", Some(("d/.gitignore", 2, b"[!Dd]x"))), (b"d/\xe9x", Some(("d/.gitignore", 2, b"[!Dd]x"))), (b"d/\xe3\x81\x82x", None), (b"d/\xc9y", None), (b"d/\xffy", None), (b"d/\xc3\xa9/notes", Some(("d/.gitignore", 4, b"Notes"))), (b"d/notes\xc9", None), (b"d/\xdd", None)] },
     Case { label: "one asterisk fewer than the library follows", fold: &[false, true], files: &[("d/.gitignore", b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a\n"), ("e/.gitignore", b"x*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a\n"), ("f/.gitignore", b"?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*z\n"), ("g/.gitignore", b"*[z]\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(("d/.gitignore", 1, b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a"))), (b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(("d/.gitignore", 1, b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a"))), (b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None), (b"d/b", None), (b"e/xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(("e/.gitignore", 1, b"x*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a"))), (b"e/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None), (b"f/qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz", Some(("f/.gitignore", 1, b"?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*z"))), (b"f/qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", None), (b"g/qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz", Some(("g/.gitignore", 1, b"*[z]")))] },
-    Case { label: "as many asterisks as the library follows", fold: &[false, true], files: &[("d/.gitignore", b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(("d/.gitignore", 1, b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a"))), (b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None), (b"d/b", None)] },
-    Case { label: "more groups of two asterisks than the library follows", fold: &[false, true], files: &[("d/.gitignore", b"**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/a\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"d/a", Some(("d/.gitignore", 1, b"**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/a"))), (b"d/x/y/a", Some(("d/.gitignore", 1, b"**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/a"))), (b"d/b", None)] },
-    Case { label: "a first byte that may open a byte order mark", fold: &[false, true], files: &[(".gitignore", b"\xe9t\xe9\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"\xe9t\xe9", Some((".gitignore", 1, b"\xe9t\xe9"))), (b"t", None)] },
+    Case { label: "as many asterisks as the library follows", fold: &[false, true], files: &[("d/.gitignore", b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Some(("d/.gitignore", 1, b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a"))), (b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None), (b"d/b", None)] },
+    Case { label: "more groups of two asterisks than the library follows", fold: &[false, true], files: &[("d/.gitignore", b"**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/a\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"d/a", Some(("d/.gitignore", 1, b"**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/a"))), (b"d/x/y/a", Some(("d/.gitignore", 1, b"**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/a"))), (b"d/b", None)] },
+    Case { label: "a first byte that may open a byte order mark", fold: &[false, true], files: &[(".gitignore", b"\xe9t\xe9\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"\xe9t\xe9", Some((".gitignore", 1, b"\xe9t\xe9"))), (b"t", None)] },
     Case { label: "a file as a leading name", fold: &[false, true], files: &[(".gitignore", b"x\nf/\n")], dirs: &[], touch: &["f", "g"], route: Expect::Same, queries: &[(b"f/x", Some((".gitignore", 2, b"f/"))), (b"f/y", Some((".gitignore", 2, b"f/"))), (b"f", None), (b"f/", Some((".gitignore", 2, b"f/"))), (b"g/x", Some((".gitignore", 1, b"x"))), (b"g/y", None)] },
     Case { label: "paths in the directory of the repository", fold: &[false, true], files: &[(".gitignore", b"config\n*.sample\n/.git/z\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b".git/config", Some((".gitignore", 1, b"config"))), (b".git/hooks/x.sample", Some((".gitignore", 2, b"*.sample"))), (b".git", None), (b".git/", None), (b".git/z", Some((".gitignore", 3, b"/.git/z"))), (b".git/info/exclude", None)] },
-    Case { label: "a NUL byte", fold: &[false, true], files: &[(".gitignore", b"\x00")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"a", None)] },
-    Case { label: "a first byte of 0x80", fold: &[false, true], files: &[(".gitignore", b"\x80")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"a", None), (b"\x80", Some((".gitignore", 1, b"\x80")))] },
-    Case { label: "a first byte of 0x0e", fold: &[false, true], files: &[(".gitignore", b"\x0e")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"a", None), (b"\x0e", Some((".gitignore", 1, b"\x0e")))] },
-    Case { label: "the mark of UTF-7", fold: &[false, true], files: &[(".gitignore", b"+/v")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"+/v", Some((".gitignore", 1, b"+/v"))), (b"v", None), (b"+", None)] },
-    Case { label: "a carriage return as the last byte", fold: &[false, true], files: &[(".gitignore", b"a\r")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"a", Some((".gitignore", 1, b"a"))), (b"a\r", None)] },
-    Case { label: "a space alone", fold: &[false, true], files: &[(".gitignore", b" ")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b" ", None), (b"a", None)] },
-    Case { label: "a slash alone", fold: &[false, true], files: &[(".gitignore", b"/")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"a", None), (b"d/", None)] },
-    Case { label: "an exclamation mark alone", fold: &[false, true], files: &[(".gitignore", b"!")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"!", None), (b"a", None)] },
-    Case { label: "a carriage return alone on its line", fold: &[false, true], files: &[(".gitignore", b"\r\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"\r", None), (b"a", None)] },
-    Case { label: "a tab alone", fold: &[false, true], files: &[(".gitignore", b"\t")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"\t", Some((".gitignore", 1, b"\t"))), (b"a", None)] },
-    Case { label: "an escaped dollar first", fold: &[false], files: &[(".gitignore", b"\\$")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"$", Some((".gitignore", 1, b"\\$"))), (b"\\$", None)] },
+    Case { label: "a NUL byte", fold: &[false, true], files: &[(".gitignore", b"\x00")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"a", None)] },
+    Case { label: "a first byte of 0x80", fold: &[false, true], files: &[(".gitignore", b"\x80")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", None), (b"\x80", Some((".gitignore", 1, b"\x80")))] },
+    Case { label: "a first byte of 0x0e", fold: &[false, true], files: &[(".gitignore", b"\x0e")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", None), (b"\x0e", Some((".gitignore", 1, b"\x0e")))] },
+    Case { label: "the mark of UTF-7", fold: &[false, true], files: &[(".gitignore", b"+/v")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"+/v", Some((".gitignore", 1, b"+/v"))), (b"v", None), (b"+", None)] },
+    Case { label: "a carriage return as the last byte", fold: &[false, true], files: &[(".gitignore", b"a\r")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some((".gitignore", 1, b"a"))), (b"a\r", None)] },
+    Case { label: "a space alone", fold: &[false, true], files: &[(".gitignore", b" ")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b" ", None), (b"a", None)] },
+    Case { label: "a slash alone", fold: &[false, true], files: &[(".gitignore", b"/")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", None), (b"d/", None)] },
+    Case { label: "an exclamation mark alone", fold: &[false, true], files: &[(".gitignore", b"!")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"!", None), (b"a", None)] },
+    Case { label: "a carriage return alone on its line", fold: &[false, true], files: &[(".gitignore", b"\r\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"\r", None), (b"a", None)] },
+    Case { label: "a tab alone", fold: &[false, true], files: &[(".gitignore", b"\t")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"\t", Some((".gitignore", 1, b"\t"))), (b"a", None)] },
+    Case { label: "an escaped dollar first", fold: &[false], files: &[(".gitignore", b"\\$")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"$", Some((".gitignore", 1, b"\\$"))), (b"\\$", None)] },
     Case { label: "two asterisks after text", fold: &[false, true], files: &[(".gitignore", b"a**")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some((".gitignore", 1, b"a**"))), (b"ab", Some((".gitignore", 1, b"a**"))), (b"a/b", Some((".gitignore", 1, b"a**")))] },
     Case { label: "two asterisks before text", fold: &[false, true], files: &[(".gitignore", b"**b")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"b", Some((".gitignore", 1, b"**b"))), (b"ab", Some((".gitignore", 1, b"**b"))), (b"a/b", Some((".gitignore", 1, b"**b")))] },
     Case { label: "three asterisks", fold: &[false, true], files: &[(".gitignore", b"***")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some((".gitignore", 1, b"***"))), (b"a/b", Some((".gitignore", 1, b"***")))] },
-    Case { label: "a backslash while case is folded", fold: &[true], files: &[(".gitignore", b"\\")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"\\", None), (b"a", None)] },
-    Case { label: "an escaped capital while case is folded", fold: &[true], files: &[(".gitignore", b"\\Ab\nc\\D\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"Ab", None), (b"ab", None), (b"AB", None), (b"cD", None), (b"cd", None)] },
+    Case { label: "a backslash while case is folded", fold: &[true], files: &[(".gitignore", b"\\")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"\\", None), (b"a", None)] },
+    Case { label: "an escaped capital while case is folded", fold: &[true], files: &[(".gitignore", b"\\Ab\nc\\D\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"Ab", None), (b"ab", None), (b"AB", None), (b"cD", None), (b"cd", None)] },
     Case { label: "an escaped capital while case is not folded", fold: &[false], files: &[(".gitignore", b"\\Ab\nc\\D\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"Ab", Some((".gitignore", 1, b"\\Ab"))), (b"ab", None), (b"AB", None), (b"cD", Some((".gitignore", 2, b"c\\D"))), (b"cd", None)] },
     Case { label: "escapes that are no capitals while case is folded", fold: &[true], files: &[(".gitignore", b"\\#*\\#\n.\\#*\n\\a\\b\\*\n\\!x\\ \n\\[\\]\\?\\\\\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"#a#", Some((".gitignore", 1, b"\\#*\\#"))), (b"#A", None), (b"d/.#Lock", Some((".gitignore", 2, b".\\#*"))), (b"AB*", Some((".gitignore", 3, b"\\a\\b\\*"))), (b"ab*", Some((".gitignore", 3, b"\\a\\b\\*"))), (b"abc", None), (b"!X ", Some((".gitignore", 4, b"\\!x\\ "))), (b"!x", None), (b"[]?\\", Some((".gitignore", 5, b"\\[\\]\\?\\\\"))), (b"[]a\\", None)] },
     Case { label: "a class beside a hyphen while case is folded", fold: &[true], files: &[(".gitignore", b"[a]-")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a-", Some((".gitignore", 1, b"[a]-"))), (b"A-", Some((".gitignore", 1, b"[a]-")))] },
-    Case { label: "a class with a capital alone while case is folded", fold: &[true], files: &[(".gitignore", b"[D]esktop\n[!X]y\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"Desktop", None), (b"desktop", None), (b"xy", Some((".gitignore", 2, b"[!X]y"))), (b"Xy", Some((".gitignore", 2, b"[!X]y"))), (b"ay", Some((".gitignore", 2, b"[!X]y")))] },
+    Case { label: "a class with a capital alone while case is folded", fold: &[true], files: &[(".gitignore", b"[D]esktop\n[!X]y\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"Desktop", None), (b"desktop", None), (b"xy", Some((".gitignore", 2, b"[!X]y"))), (b"Xy", Some((".gitignore", 2, b"[!X]y"))), (b"ay", Some((".gitignore", 2, b"[!X]y")))] },
     Case { label: "a class with a letter in both cases while case is folded", fold: &[true], files: &[(".gitignore", b"[Dd]esktop.ini\n*.[Oo]bj\n[!Xx]y\n[^xX]z\n[]Aa]]\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"Desktop.ini", Some((".gitignore", 1, b"[Dd]esktop.ini"))), (b"desktop.INI", Some((".gitignore", 1, b"[Dd]esktop.ini"))), (b"eesktop.ini", None), (b"d/a.OBJ", Some((".gitignore", 2, b"*.[Oo]bj"))), (b"a.pbj", None), (b"xy", None), (b"Xy", None), (b"aY", Some((".gitignore", 3, b"[!Xx]y"))), (b"XZ", None), (b"bz", Some((".gitignore", 4, b"[^xX]z"))), (b"A]", Some((".gitignore", 5, b"[]Aa]]"))), (b"]]", Some((".gitignore", 5, b"[]Aa]]"))), (b"b]", None)] },
     Case { label: "ranges of capitals while case is folded", fold: &[true], files: &[(".gitignore", b"[A-C]1\n[!A-Z]2\n[A-Ca-c]3\n[0-z]4\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a1", Some((".gitignore", 1, b"[A-C]1"))), (b"C1", Some((".gitignore", 1, b"[A-C]1"))), (b"d1", None), (b"a2", None), (b"Z2", None), (b"_2", Some((".gitignore", 2, b"[!A-Z]2"))), (b"B3", Some((".gitignore", 3, b"[A-Ca-c]3"))), (b"d3", None), (b"_4", Some((".gitignore", 4, b"[0-z]4"))), (b"Q4", Some((".gitignore", 4, b"[0-z]4"))), (b"{4", None)] },
-    Case { label: "a range from one case into the other while case is folded", fold: &[true], files: &[(".gitignore", b"[A-z]1\n[a-Z]2\n[X-b]3\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"_1", Some((".gitignore", 1, b"[A-z]1"))), (b"a1", Some((".gitignore", 1, b"[A-z]1"))), (b"a2", Some((".gitignore", 2, b"[a-Z]2"))), (b"b2", None), (b"Z2", None), (b"_3", Some((".gitignore", 3, b"[X-b]3"))), (b"y3", Some((".gitignore", 3, b"[X-b]3"))), (b"c3", None)] },
-    Case { label: "a bracket and a colon that name no set", fold: &[false, true], files: &[(".gitignore", b"[[:b ]*b\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b" b", Some((".gitignore", 1, b"[[:b ]*b"))), (b"[b", Some((".gitignore", 1, b"[[:b ]*b"))), (b"ab", None)] },
+    Case { label: "a range from one case into the other while case is folded", fold: &[true], files: &[(".gitignore", b"[A-z]1\n[a-Z]2\n[X-b]3\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b"_1", Some((".gitignore", 1, b"[A-z]1"))), (b"a1", Some((".gitignore", 1, b"[A-z]1"))), (b"a2", Some((".gitignore", 2, b"[a-Z]2"))), (b"b2", None), (b"Z2", None), (b"_3", Some((".gitignore", 3, b"[X-b]3"))), (b"y3", Some((".gitignore", 3, b"[X-b]3"))), (b"c3", None)] },
+    Case { label: "a bracket and a colon that name no set", fold: &[false, true], files: &[(".gitignore", b"[[:b ]*b\n")], dirs: &[], touch: &[], route: Expect::Unsupported, queries: &[(b" b", Some((".gitignore", 1, b"[[:b ]*b"))), (b"[b", Some((".gitignore", 1, b"[[:b ]*b"))), (b"ab", None)] },
     Case { label: "a named set while case is not folded", fold: &[false], files: &[(".gitignore", b"[[:upper:]]1\n[![:digit:]x]2\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"A1", Some((".gitignore", 1, b"[[:upper:]]1"))), (b"a1", None), (b"a2", Some((".gitignore", 2, b"[![:digit:]x]2"))), (b"72", None), (b"x2", None)] },
     Case { label: "a doubt in info/exclude", fold: &[false, true], files: &[("INFO", b"a**\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some((".git/info/exclude", 1, b"a**")))] },
     Case { label: "a doubt in the file of the user", fold: &[false, true], files: &[("GLOBAL", b"a**\n")], dirs: &[], touch: &[], route: Expect::Same, queries: &[(b"a", Some(("GLOBAL", 1, b"a**")))] },
     Case { label: "only the file of the last path is in doubt", fold: &[false, true], files: &[(".gitignore", b"x\n"), ("d/.gitignore", b"a**b\n")], dirs: &["d", "e"], touch: &[], route: Expect::Same, queries: &[(b"x", Some((".gitignore", 1, b"x"))), (b"y", None), (b"e/x", Some((".gitignore", 1, b"x"))), (b"d/ab", Some(("d/.gitignore", 1, b"a**b")))] },
-    Case { label: "only the last path is in doubt", fold: &[false, true], files: &[(".gitignore", b"x\n")], dirs: &[], touch: &[], route: Expect::Own, queries: &[(b"x", Some((".gitignore", 1, b"x"))), (b"y", None), (b"d/x", Some((".gitignore", 1, b"x"))), (b"d//x", Some((".gitignore", 1, b"x")))] },
+    Case { label: "only the last path is in doubt", fold: &[false, true], files: &[(".gitignore", b"x\n")], dirs: &[], touch: &[], route: Expect::Refused, queries: &[(b"x", Some((".gitignore", 1, b"x"))), (b"y", None), (b"d/x", Some((".gitignore", 1, b"x"))), (b"d//x", Some((".gitignore", 1, b"x")))] },
 ];
 
 #[test]
@@ -365,4 +382,38 @@ fn an_empty_query_is_answered_and_a_nul_is_refused() {
     assert_eq!(lines, [Some(1), None]);
     assert!(repo.ignore_rules(&[], "cannot ask").unwrap().is_empty());
     assert!(repo.ignore_rules(&[b"a\0b"], "cannot ask").is_err());
+}
+
+/// An empty pattern matches nothing in the program. `git check-ignore`
+/// matches one against a path given with a slash at its end, which
+/// `git status` never asks about: the line of spaces, the `!` and the `/`
+/// alone and the empty line that ends in a carriage return below.
+#[test]
+fn an_empty_pattern_matches_nothing_in_the_program() {
+    if !alone!() {
+        return;
+    }
+    let ground = Ground::new("sha1");
+    let files: [(&[u8], usize, &[u8]); 5] = [
+        (b"  \n", 1, b""),
+        (b"!\n", 1, b"!"),
+        (b"/\n", 1, b"/"),
+        (b"a\r\n\r\n", 2, b""),
+        (b"x\n! \n", 2, b"!"),
+    ];
+    for (file, line, pattern) in files {
+        for fold in [false, true] {
+            let (repo, _) = ground.repo(fold, &[(".gitignore", file)]);
+            fs::create_dir_all(repo.root.join("d")).unwrap();
+            let paths: [&[u8]; 3] = [b"d/", b"d", b"f"];
+            let found = repo.ignore_rules(&paths, "cannot ask").unwrap();
+            assert_eq!(found, [None, None, None], "{file:?} {fold}");
+            let git = Oracle(&repo).ignore_rules(&paths, "cannot ask").unwrap();
+            let named = git[0]
+                .as_ref()
+                .map(|rule| (rule.line, rule.pattern.as_slice()));
+            assert_eq!(named, Some((line, pattern)), "{file:?} {fold}");
+            assert_eq!(git[1..], [None, None], "{file:?} {fold}");
+        }
+    }
 }
