@@ -10,8 +10,6 @@ use super::written::{Form, Twin, agree_written, snapshot};
 use super::*;
 use crate::archive_git_control;
 
-const SYNCED: &str = "files are synced by configuration";
-const STORE: &str = "the object or ref store is configured";
 const IDENT: &str = "workspace-mgr <archive-control@workspace-mgr.invalid> 0 +0000";
 
 fn stored(repo: &GitRepo, kind: &str, id: &str) -> Vec<u8> {
@@ -500,25 +498,25 @@ fn home(stage: &Stage, name: &str, content: &str) -> String {
     text(&home).to_owned()
 }
 
-const SETTINGS: [(&str, &str, &str); 5] = [
-    ("core.fsync", "loose-object", SYNCED),
-    ("core.fsyncObjectFiles", "true", SYNCED),
-    ("core.fsyncMethod", "batch", SYNCED),
-    ("core.bigFileThreshold", "1", STORE),
-    ("core.sharedRepository", "group", STORE),
+const SETTINGS: [(&str, &str); 5] = [
+    ("core.fsync", "loose-object"),
+    ("core.fsyncObjectFiles", "true"),
+    ("core.fsyncMethod", "batch"),
+    ("core.bigFileThreshold", "1"),
+    ("core.sharedRepository", "group"),
 ];
 
-/// Where `git` syncs what it writes, or packs it, the library writes
-/// nothing; and how a shared repository is set up is read from its own
-/// file only.
+/// Where `git` syncs what it writes, or packs it, the library writes a
+/// loose object of the same id all the same; how a shared repository is
+/// set up is read from its own file only, as `git` reads it.
 #[test]
-fn settings_that_change_a_write_leave_it_to_git() {
+fn settings_that_change_how_git_writes_an_object_are_read() {
     if !alone!() {
         return;
     }
-    let name = "settings_that_change_a_write_leave_it_to_git";
+    let name = "settings_that_change_how_git_writes_an_object_are_read";
     fn global(stage: &Stage, setting: usize) -> Vec<(&'static str, String)> {
-        let (key, value, _) = SETTINGS[setting];
+        let (key, value) = SETTINGS[setting];
         let (section, variable) = key.split_once('.').unwrap();
         let content = format!("[{section}]\n\t{variable} = {value}\n");
         vec![("HOME", home(stage, variable, &content))]
@@ -537,7 +535,7 @@ fn settings_that_change_a_write_leave_it_to_git() {
     if case == "local" {
         let (_directory, twin) = scratch(&stage);
         written_and_named(&twin, Expect::Same, b"before any setting\n");
-        for (setting, (key, value, _)) in SETTINGS.into_iter().enumerate() {
+        for (setting, (key, value)) in SETTINGS.into_iter().enumerate() {
             let (_directory, twin) = scratch(&stage);
             for repo in twin.both() {
                 git(repo, ["config", key, value]);
@@ -735,11 +733,10 @@ fn concurrent_writers_and_a_collection_lose_nothing() {
     }
 }
 
-/// What would keep the library from reading an object back is looked for
-/// before it writes: beside an index over several packs, which it does
-/// not read, the write is the one of `git`.
+/// An object is written beside an index over several packs as `git`
+/// writes it, and read back.
 #[test]
-fn a_store_the_library_does_not_read_leaves_the_write_to_git() {
+fn an_object_is_written_beside_an_index_of_several_packs() {
     if !alone!() {
         return;
     }

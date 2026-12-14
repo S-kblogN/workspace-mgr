@@ -47,10 +47,10 @@ impl Cases {
             Ok(answer) => {
                 let met = match (want, &answer) {
                     (Want::Some(value), Ok(Some(answer))) => value == answer,
-                    (Want::None, Ok(None)) | (Want::Fails, Err(_)) | (Want::Same, _) => true,
-                    // An answer of the program's own, where the file is
-                    // not one `git` writes: `want` is what `git` gives.
-                    _ => expect == Expect::Own,
+                    (Want::None, Ok(None)) | (Want::Fails, Err(_)) => true,
+                    // An answer of the program's own has to be stated.
+                    (Want::Same, _) => expect != Expect::Own,
+                    _ => false,
                 };
                 (!met).then(|| format!("wanted {want:?}, found {answer:?}"))
             }
@@ -166,14 +166,14 @@ fn refs_agree_in_every_shape() {
                 let (expect, want) = match shape.expect {
                     LIBRARY if everything => (LIBRARY, some(lab.id(object))),
                     LIBRARY if exists(repo, name) => (LIBRARY, Want::Same),
-                    LIBRARY => (Expect::Own, Want::None),
+                    LIBRARY => (LIBRARY, Want::None),
                     git => (git, Want::Same),
                 };
                 cases.id(&at, repo, name, expect, &want);
             }
             let fresh = match shape.expect {
                 LIBRARY if over => (LIBRARY, some(lab.id("second"))),
-                LIBRARY => (Expect::Own, Want::None),
+                LIBRARY => (LIBRARY, Want::None),
                 git => (git, Want::Same),
             };
             cases.id(&at, repo, "refs/heads/fresh", fresh.0, &fresh.1);
@@ -316,20 +316,37 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
         }
 
         let at = format!("{format} states");
-        let broken = Expect::Own;
-        let no_ref = Expect::Own;
-        let not_a_ref = Expect::Own;
-        let deep = Expect::Same;
+        // Where the program reads a file Git did not write otherwise than
+        // `git`, a documented difference, its own answer is stated. A name
+        // that is no full ref name is refused, and so is a file the library
+        // cannot read where `git` reads it.
+        let own = Expect::Own;
+        let refused = Expect::Refused;
+        let deep = LIBRARY;
         // On a disk that ignores case a loose ref answers to any spelling.
         let folds = directory.join("refs/heads/DIRECT").exists();
         let folded = |want: Want| {
             if folds {
                 (LIBRARY, want)
             } else {
-                (no_ref, Want::None)
+                (LIBRARY, Want::None)
             }
         };
         let other_case = folded(some(first));
+        // With `core.precomposeUnicode`, which `git init` sets on macOS, the
+        // library reads a decomposed name as the composed one and finds the
+        // packed branch `\u{e4}`, as the Git commands that take a branch
+        // name do; `git rev-parse` looks for the name as it is spelled.
+        let composes = repo
+            .run_unchecked(["config", "--bool", "core.precomposeUnicode"])
+            .unwrap()
+            .stdout
+            .trim()
+            == "true";
+        let decomposed = match composes {
+            true => (own, some(first)),
+            false => (LIBRARY, Want::None),
+        };
 
         // (name, who answers `optional_oid`, its answer, who answers
         // `symbolic_target`, its answer)
@@ -382,7 +399,7 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
             ),
             (
                 "refs/heads/gone",
-                no_ref,
+                LIBRARY,
                 none.clone(),
                 LIBRARY,
                 none.clone(),
@@ -485,67 +502,61 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
                 LIBRARY,
                 none.clone(),
             ),
-            (
-                "refs/heads/glued-junk",
-                broken,
-                fails.clone(),
-                broken,
-                fails.clone(),
-            ),
+            ("refs/heads/glued-junk", own, some(first), own, none.clone()),
             (
                 "refs/heads/glued-hex",
-                broken,
+                LIBRARY,
                 fails.clone(),
-                broken,
+                LIBRARY,
                 fails.clone(),
             ),
-            ("refs/heads/nul", broken, Want::Same, broken, Want::Same),
+            ("refs/heads/nul", LIBRARY, Want::Same, LIBRARY, Want::Same),
             (
                 "refs/heads/garbage",
-                broken,
+                LIBRARY,
                 fails.clone(),
-                broken,
+                LIBRARY,
                 fails.clone(),
             ),
             (
                 "refs/heads/empty",
-                broken,
+                LIBRARY,
                 fails.clone(),
-                broken,
+                LIBRARY,
                 fails.clone(),
             ),
             (
                 "refs/heads/short",
-                broken,
+                LIBRARY,
                 fails.clone(),
-                broken,
+                LIBRARY,
                 fails.clone(),
             ),
             (
                 "refs/heads/other-format",
-                broken,
+                LIBRARY,
                 fails.clone(),
-                broken,
+                LIBRARY,
                 fails.clone(),
             ),
             (
                 "refs/heads/absent",
-                no_ref,
+                LIBRARY,
                 none.clone(),
                 LIBRARY,
                 none.clone(),
             ),
-            ("refs/heads", no_ref, none.clone(), LIBRARY, none.clone()),
+            ("refs/heads", LIBRARY, none.clone(), LIBRARY, none.clone()),
             (
                 "refs/heads/direct/below",
-                broken,
+                LIBRARY,
                 none.clone(),
-                broken,
+                LIBRARY,
                 Want::Same,
             ),
             (
                 "refs/heads/dangling",
-                no_ref,
+                LIBRARY,
                 fails.clone(),
                 LIBRARY,
                 some("refs/heads/nope"),
@@ -560,9 +571,9 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
             ("refs/heads/self", deep, fails.clone(), deep, fails.clone()),
             (
                 "refs/heads/to-broken",
-                broken,
+                LIBRARY,
                 fails.clone(),
-                broken,
+                LIBRARY,
                 fails.clone(),
             ),
             (
@@ -588,30 +599,30 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
             ),
             (
                 "refs/heads/no-space",
-                broken,
-                some(merge),
-                broken,
-                main.clone(),
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/two-spaces",
-                not_a_ref,
+                LIBRARY,
                 some(merge),
-                not_a_ref,
+                LIBRARY,
                 main.clone(),
             ),
             (
                 "refs/heads/space-after",
-                not_a_ref,
-                some(merge),
-                not_a_ref,
-                main.clone(),
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/carriage-return",
-                not_a_ref,
+                LIBRARY,
                 some(merge),
-                not_a_ref,
+                LIBRARY,
                 main.clone(),
             ),
             (
@@ -623,10 +634,10 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
             ),
             (
                 "refs/heads/symbolic-junk",
-                not_a_ref,
-                Want::Same,
-                not_a_ref,
-                Want::Same,
+                own,
+                some(merge),
+                own,
+                main.clone(),
             ),
             (
                 "refs/heads/to-head",
@@ -637,21 +648,21 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
             ),
             (
                 "refs/heads/to-other",
-                not_a_ref,
+                LIBRARY,
                 Want::Same,
-                not_a_ref,
+                LIBRARY,
                 Want::Same,
             ),
             (
                 "refs/heads/to-invalid",
-                not_a_ref,
+                LIBRARY,
                 fails.clone(),
-                not_a_ref,
+                LIBRARY,
                 fails.clone(),
             ),
             (
                 "refs/heads/to-directory",
-                no_ref,
+                LIBRARY,
                 fails.clone(),
                 LIBRARY,
                 some("refs/heads"),
@@ -666,101 +677,101 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
             // Git resolves each of these to another ref of a longer name.
             (
                 "refs/heads/dwim-1",
-                no_ref,
-                some(first),
+                own,
+                none.clone(),
                 LIBRARY,
                 none.clone(),
             ),
             (
                 "refs/heads/dwim-2",
-                no_ref,
-                some(first),
+                own,
+                none.clone(),
                 LIBRARY,
                 none.clone(),
             ),
             (
                 "refs/heads/dwim-3",
-                no_ref,
-                some(first),
+                own,
+                none.clone(),
                 LIBRARY,
                 none.clone(),
             ),
             (
                 "refs/heads/dwim-4",
-                no_ref,
-                some(first),
+                own,
+                none.clone(),
                 LIBRARY,
                 none.clone(),
             ),
             (
                 "refs/heads/dwim-5",
-                no_ref,
-                some(first),
+                own,
+                none.clone(),
                 LIBRARY,
                 none.clone(),
             ),
             (
                 "refs/heads/packed-dwim",
-                no_ref,
-                some(first),
+                own,
+                none.clone(),
                 LIBRARY,
                 none.clone(),
             ),
             (
                 "refs/heads/a..b",
-                not_a_ref,
-                none.clone(),
-                not_a_ref,
-                Want::Same,
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/",
-                not_a_ref,
-                none.clone(),
-                not_a_ref,
-                Want::Same,
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/x.lock",
-                not_a_ref,
-                none.clone(),
-                not_a_ref,
-                Want::Same,
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/main^{commit}",
-                not_a_ref,
-                some(merge),
-                not_a_ref,
-                Want::Same,
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/main~1",
-                not_a_ref,
-                Want::Same,
-                not_a_ref,
-                Want::Same,
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/main@{0}",
-                not_a_ref,
-                Want::Same,
-                not_a_ref,
-                Want::Same,
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/tags/v2^{}",
-                not_a_ref,
-                some(first),
-                not_a_ref,
-                Want::Same,
+                refused,
+                fails.clone(),
+                refused,
+                fails.clone(),
             ),
             (
                 "refs/heads/a\u{308}",
-                Expect::Own,
-                Want::Same,
-                Expect::Own,
-                Want::Same,
+                decomposed.0,
+                decomposed.1.clone(),
+                LIBRARY,
+                none.clone(),
             ),
             (
                 "refs/heads/DIRECT",
@@ -771,7 +782,7 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
             ),
             (
                 "refs/heads/PACKED-ONLY",
-                no_ref,
+                LIBRARY,
                 none.clone(),
                 LIBRARY,
                 none.clone(),
@@ -783,21 +794,25 @@ fn every_state_of_a_ref_reads_as_git_reads_it() {
         }
         #[cfg(unix)]
         {
-            for name in ["refs/heads/link-to-file", "refs/heads/link-like-a-ref"] {
-                cases.id(&at, repo, name, broken, &Want::Same);
-                cases.target(&at, repo, name, broken, &Want::Same);
-            }
+            // A link `git` follows, and one it reads as a symbolic ref,
+            // which the program refuses.
+            let name = "refs/heads/link-to-file";
+            cases.id(&at, repo, name, LIBRARY, &some(first));
+            cases.target(&at, repo, name, LIBRARY, &Want::None);
+            let name = "refs/heads/link-like-a-ref";
+            cases.id(&at, repo, name, Expect::Unsupported, &fails);
+            cases.target(&at, repo, name, Expect::Unsupported, &fails);
             if !is_root() {
                 let name = "refs/heads/unreadable";
-                cases.id(&at, repo, name, broken, &Want::Same);
-                cases.target(&at, repo, name, broken, &fails);
+                cases.id(&at, repo, name, refused, &fails);
+                cases.target(&at, repo, name, LIBRARY, &fails);
             }
         }
         for name in ["main", "heads/main", "", "ORIG_HEAD", "HEAD~1", "@"] {
             let message = format!("cannot resolve {name:?}: expected HEAD or a full ref name");
-            let refused = agree(repo, Expect::Own, |repo| repo.optional_oid(name));
-            assert_eq!(refused, Err(message));
-            cases.target(&at, repo, name, not_a_ref, &Want::Same);
+            let found = agree(repo, refused, |repo| repo.optional_oid(name));
+            assert_eq!(found, Err(message));
+            cases.target(&at, repo, name, refused, &fails);
         }
     }
     cases.done();
@@ -913,20 +928,52 @@ fn a_packed_refs_file_git_did_not_write_is_read_in_process() {
     for format in FORMATS {
         let lab = Lab::new(format);
         let (first, second) = (lab.id("first"), lab.id("second"));
+        let merge = lab.id("merge");
         for (name, change) in damaged {
-            // The library reads the header when it opens the repository.
-            let doubt = Expect::Own;
             let (repo, file, content) = packed_branches(&lab, name);
             fs::write(&file, change(&content)).unwrap();
             let at = format!("{format} {name}");
+            // The library reads these as if every line were sound, where
+            // `git` stops at the file or reads a line otherwise: a
+            // documented difference.
+            let as_sound = matches!(name, "truncated-last-line" | "no-final-newline" | "crlf");
+            // The library refuses these refs where `git` answers; it reads
+            // the header when it opens the repository.
+            let refused: &[&str] = match name {
+                "header-cut-short" => &["a", "b", "c", "zz", "absent", "loose", "sym"],
+                "garbage-line" => &["b"],
+                "short-id" => &["a", "b", "absent"],
+                "peeled-line-first" | "second-header" => &["absent"],
+                _ => &[],
+            };
             // Git reads the file for nearly every question about a ref,
             // also when a loose ref answers it.
-            for branch in ["a", "b", "c", "zz", "absent", "loose", "sym"] {
+            for (branch, id, target) in [
+                ("a", some(first), Want::None),
+                ("b", some(first), Want::None),
+                ("c", some(first), Want::None),
+                ("zz", some(first), Want::None),
+                ("absent", Want::None, Want::None),
+                ("loose", some(second), Want::None),
+                ("sym", some(merge), some("refs/heads/main")),
+            ] {
+                let (route, id, target) = if refused.contains(&branch) {
+                    (Expect::Refused, Want::Fails, Want::Fails)
+                } else if as_sound {
+                    (Expect::Own, id, target)
+                } else {
+                    (LIBRARY, Want::Same, Want::Same)
+                };
                 let branch = format!("refs/heads/{branch}");
-                cases.id(&at, &repo, &branch, doubt, &Want::Same);
-                cases.target(&at, &repo, &branch, doubt, &Want::Same);
+                cases.id(&at, &repo, &branch, route, &id);
+                cases.target(&at, &repo, &branch, route, &target);
             }
-            cases.branch(&at, &repo, doubt, &Want::Same);
+            let (route, want) = match name {
+                "header-cut-short" => (Expect::Refused, Want::Fails),
+                _ if as_sound => (Expect::Own, some("main")),
+                _ => (LIBRARY, Want::Same),
+            };
+            cases.branch(&at, &repo, route, &want);
         }
         for (name, change) in sound {
             let (repo, file, content) = packed_branches(&lab, name);
@@ -945,7 +992,7 @@ fn a_packed_refs_file_git_did_not_write_is_read_in_process() {
                 &some(lab.id("merge")),
             );
             cases.id(&at, &repo, "refs/heads/loose", LIBRARY, &some(second));
-            cases.id(&at, &repo, "refs/heads/absent", Expect::Own, &Want::None);
+            cases.id(&at, &repo, "refs/heads/absent", LIBRARY, &Want::None);
             cases.branch(&at, &repo, LIBRARY, &some("main"));
         }
         for (name, content) in [
@@ -965,7 +1012,7 @@ fn a_packed_refs_file_git_did_not_write_is_read_in_process() {
                 LIBRARY,
                 &some(lab.id("merge")),
             );
-            cases.id(&at, &repo, "refs/heads/absent", Expect::Own, &Want::None);
+            cases.id(&at, &repo, "refs/heads/absent", LIBRARY, &Want::None);
             cases.branch(&at, &repo, LIBRARY, &some("main"));
         }
     }
@@ -1010,6 +1057,10 @@ fn the_current_branch_reads_as_git_reads_it() {
     if !apart("the_current_branch_reads_as_git_reads_it") {
         return;
     }
+    // `git symbolic-ref --short` prints `heads/<name>` where another ref
+    // has the name of the branch, and the name of a ref outside
+    // `refs/heads/`; the program gives the branch alone, a documented
+    // difference.
     let ambiguous = Expect::Own;
     let mut cases = Cases::default();
     for format in FORMATS {
@@ -1074,13 +1125,13 @@ fn the_current_branch_reads_as_git_reads_it() {
         case("without a line end", LIBRARY, some, &|checkout, branch| {
             head(checkout, &format!("ref: refs/heads/{branch}"));
         });
-        case("on a tag", Expect::Own, |_| Want::Same, &|checkout, _| {
+        case("on a tag", ambiguous, |_| Want::None, &|checkout, _| {
             head(checkout, "ref: refs/tags/v1\n");
         });
         case(
             "on a remote branch",
-            Expect::Own,
-            |_| Want::Same,
+            ambiguous,
+            |_| Want::None,
             &|checkout, _| {
                 head(checkout, "ref: refs/remotes/o/absent\n");
             },
@@ -1107,34 +1158,24 @@ fn the_current_branch_reads_as_git_reads_it() {
                 head(checkout, "ref: refs/heads/loop\n");
             },
         );
-        case(
-            "a tag of the name",
-            ambiguous,
-            |_| Want::Same,
-            &|checkout, branch| {
-                update(checkout, &format!("refs/tags/{branch}"));
-            },
-        );
+        case("a tag of the name", ambiguous, some, &|checkout, branch| {
+            update(checkout, &format!("refs/tags/{branch}"));
+        });
         case(
             "a packed tag of the name",
             ambiguous,
-            |_| Want::Same,
+            some,
             &|checkout, branch| {
                 update(checkout, &format!("refs/tags/{branch}"));
                 git(&checkout.repo, ["pack-refs", "--all", "--prune"]);
             },
         );
-        case(
-            "a ref of the name",
-            ambiguous,
-            |_| Want::Same,
-            &|checkout, branch| {
-                update(checkout, &format!("refs/{branch}"));
-            },
-        );
+        case("a ref of the name", ambiguous, some, &|checkout, branch| {
+            update(checkout, &format!("refs/{branch}"));
+        });
         case(
             "a remote of the name",
-            ambiguous,
+            LIBRARY,
             some,
             &|checkout, branch| {
                 update(checkout, &format!("refs/remotes/{branch}"));
@@ -1142,7 +1183,7 @@ fn the_current_branch_reads_as_git_reads_it() {
         );
         case(
             "a remote HEAD of the name",
-            ambiguous,
+            LIBRARY,
             some,
             &|checkout, branch| {
                 update(checkout, &format!("refs/remotes/{branch}/HEAD"));
@@ -1159,7 +1200,7 @@ fn the_current_branch_reads_as_git_reads_it() {
         case(
             "a file of the name in the checkout's directory",
             ambiguous,
-            |_| Want::Same,
+            some,
             &|checkout, branch| {
                 fs::write(checkout.own.join(branch), line(first)).unwrap();
             },
@@ -1167,15 +1208,15 @@ fn the_current_branch_reads_as_git_reads_it() {
         case(
             "a file of the name in the repository's directory",
             ambiguous,
-            |_| Want::Same,
+            some,
             &|checkout, branch| {
                 fs::write(checkout.common.join(branch), line(first)).unwrap();
             },
         );
         case(
             "a broken tag of the name",
-            Expect::Own,
-            |_| Want::Same,
+            LIBRARY,
+            some,
             &|checkout, branch| {
                 write_ref(
                     &checkout.common,
@@ -1187,7 +1228,7 @@ fn the_current_branch_reads_as_git_reads_it() {
         case(
             "a dangling tag of the name",
             ambiguous,
-            |_| Want::Same,
+            some,
             &|checkout, branch| {
                 let dangling = b"ref: refs/heads/nope\n";
                 write_ref(&checkout.common, &format!("refs/tags/{branch}"), dangling);
@@ -1199,7 +1240,7 @@ fn the_current_branch_reads_as_git_reads_it() {
         for (checkout, kind) in [(&pair[0], "main"), (&pair[1], "linked")] {
             head(checkout, "garbage\n");
             let at = format!("{format} {kind} checkout, garbage");
-            cases.branch(&at, &checkout.repo, Expect::Own, &Want::Fails);
+            cases.branch(&at, &checkout.repo, Expect::Same, &Want::Fails);
         }
     }
     cases.done();
@@ -1240,7 +1281,7 @@ fn refs_of_a_checkout_are_read_from_that_checkout() {
             cases.id(&at, repo, "HEAD", LIBRARY, &some(heads[index]));
             cases.id(&at, repo, "refs/heads/shared", LIBRARY, &some(ids[1]));
             let (expect, want) = match index {
-                0 => (Expect::Own, Want::None),
+                0 => (Expect::Same, Want::None),
                 _ => (LIBRARY, some(ids[1])),
             };
             cases.id(&at, repo, "refs/worktree/linked-only", expect, &want);
@@ -1258,8 +1299,10 @@ fn refs_of_a_checkout_are_read_from_that_checkout() {
         for (index, checkout) in pair.iter().enumerate() {
             let at = format!("{format} checkout {index}, packed");
             let name = "refs/worktree/packed";
-            let doubt = Expect::Own;
-            cases.id(&at, &checkout.repo, name, doubt, &Want::Same);
+            // Git never packs a ref of a checkout; the library looks for
+            // one in the files of the checkout alone, a documented
+            // difference.
+            cases.id(&at, &checkout.repo, name, Expect::Own, &Want::None);
             cases.id(
                 &at,
                 &checkout.repo,
@@ -1277,7 +1320,7 @@ fn refs_in_a_namespace() {
     let repo = &lab.repo;
     let inside = "refs/namespaces/space/refs/heads/inside";
     git(repo, ["update-ref", "--no-deref", inside, lab.id("first")]);
-    let doubt = Expect::Own;
+    let doubt = Expect::Same;
     let id = |name: &str| agree(repo, doubt, |repo| repo.optional_oid(name));
     // Git reads refs by their full names whatever the namespace is.
     assert_eq!(id(inside), Ok(Some(lab.id("first").to_owned())));
@@ -1290,8 +1333,8 @@ fn refs_in_a_namespace() {
 }
 
 #[test]
-fn a_namespace_sends_ref_reads_to_git() {
-    let name = "a_namespace_sends_ref_reads_to_git";
+fn a_namespace_changes_no_ref_read() {
+    let name = "a_namespace_changes_no_ref_read";
     let environments: [&[(&str, &str)]; 1] = [&[("GIT_NAMESPACE", "space")]];
     if rerun_apart_with(module_path!(), name, &environments) {
         refs_in_a_namespace();
@@ -1319,7 +1362,7 @@ fn ref_reads_see_what_git_wrote_since() {
         };
         let loose = |name: &str| repo.root.join(".git").join(name).is_file();
         let name = "refs/heads/new";
-        let nothing = agree(repo, Expect::Own, |repo| repo.optional_oid(name));
+        let nothing = agree(repo, Expect::Same, |repo| repo.optional_oid(name));
         assert_eq!(nothing, Ok(None), "{format} at the start");
 
         git(repo, ["update-ref", name, a]);
@@ -1336,7 +1379,7 @@ fn ref_reads_see_what_git_wrote_since() {
         assert!(!loose(name));
         see(name, a, "packed again");
         git(repo, ["update-ref", "-d", name]);
-        let nothing = agree(repo, Expect::Own, |repo| repo.optional_oid(name));
+        let nothing = agree(repo, Expect::Same, |repo| repo.optional_oid(name));
         assert_eq!(nothing, Ok(None), "{format} deleted from the packed refs");
 
         // A reader that trusts the time of the file would keep the old value.

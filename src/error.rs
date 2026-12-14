@@ -44,6 +44,17 @@ pub enum Error {
         detail: String,
     },
 
+    /// An update of a ref that the program made in-process and that was
+    /// refused. `locked` says that another writer held the ref or that the
+    /// ref did not hold the value expected: the cases `git` words as
+    /// "cannot lock ref".
+    #[error("cannot update the ref {name}: {detail}")]
+    RefUpdate {
+        name: String,
+        detail: String,
+        locked: bool,
+    },
+
     /// A child that a signal ended has no exit code, and its partial output
     /// answers nothing, so no caller may read it as a result.
     #[error("{command} did not exit normally ({status}): {detail}")]
@@ -108,7 +119,7 @@ impl Error {
     /// that failure stays a plain one and says what to look at.
     pub fn remote_unreachable(self) -> Self {
         match self {
-            Self::Command { .. } if self.is_local_ref_lock() => Self::Message(format!(
+            _ if self.is_local_ref_lock() => Self::Message(format!(
                 "{self}\nA ref of this repository is locked, so this is not a failure to reach the Git remote: another Git process may be running in the repository. If none is, the lock file Git names is stale; remove it and retry. workspace-mgr never removes it."
             )),
             Self::Command { .. } | Self::Stopped { .. } | Self::Unfinished { .. } => {
@@ -121,16 +132,20 @@ impl Error {
         }
     }
 
-    /// Git failed because it could not take the lock file of a ref or of
-    /// another file of the local repository.
+    /// Git, or an update of a ref in-process, failed because it could not
+    /// take the lock file of a ref or of another file of the local
+    /// repository.
     pub fn is_local_ref_lock(&self) -> bool {
-        let Self::Command { detail, .. } = self else {
-            return false;
-        };
-        detail.contains("cannot lock ref")
-            || detail
-                .lines()
-                .any(|line| line.contains("Unable to create '") && line.contains(".lock'"))
+        match self {
+            Self::RefUpdate { locked, .. } => *locked,
+            Self::Command { detail, .. } => {
+                detail.contains("cannot lock ref")
+                    || detail
+                        .lines()
+                        .any(|line| line.contains("Unable to create '") && line.contains(".lock'"))
+            }
+            _ => false,
+        }
     }
 
     /// A transient failure after which the outcome of a write is unknown.
@@ -208,5 +223,18 @@ mod tests {
             detail: "no diagnostic output".into(),
         };
         assert!(unfinished.remote_unreachable().is_transient());
+        // An update of a ref in-process is never a remote that could not
+        // be reached; a lock is told as one.
+        let update = |locked| Error::RefUpdate {
+            name: "refs/heads/main".into(),
+            detail: "cannot lock ref 'refs/heads/main': is at 1 but expected 2".into(),
+            locked,
+        };
+        assert!(update(true).is_local_ref_lock());
+        let told = update(true).remote_unreachable();
+        assert!(!told.is_transient());
+        assert!(told.to_string().contains("stale; remove it and retry"));
+        assert!(!update(false).is_local_ref_lock());
+        assert!(!update(false).remote_unreachable().is_transient());
     }
 }

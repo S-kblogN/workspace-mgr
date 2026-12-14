@@ -65,7 +65,7 @@ pub(crate) trait Queries {
     fn common_dir(&self) -> Result<PathBuf>;
     fn git_dir(&self) -> Result<PathBuf>;
     fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool>;
-    fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>>;
+    fn merge_bases(&self, one: &str, two: &str) -> Result<Vec<String>>;
     fn changed_paths(&self, old: &str, new: &str) -> Result<Vec<String>>;
     fn tree_changes(&self, old: &str, new: &str, keep: Changed<'_>) -> Result<Vec<TreeChange>>;
     fn new_objects(&self, wanted: &[Start<'_>], known: &[Start<'_>]) -> Result<Vec<ListedObject>>;
@@ -328,8 +328,8 @@ impl Queries for GitRepo {
         GitRepo::is_ancestor(self, ancestor, descendant)
     }
 
-    fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
-        GitRepo::merge_base(self, one, two)
+    fn merge_bases(&self, one: &str, two: &str) -> Result<Vec<String>> {
+        GitRepo::merge_bases(self, one, two)
     }
 
     fn changed_paths(&self, old: &str, new: &str) -> Result<Vec<String>> {
@@ -594,8 +594,8 @@ impl Queries for Oracle<'_> {
         self.is_ancestor_git(ancestor, descendant)
     }
 
-    fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
-        self.merge_base_git(one, two)
+    fn merge_bases(&self, one: &str, two: &str) -> Result<Vec<String>> {
+        self.merge_bases_git(one, two)
     }
 
     fn changed_paths(&self, old: &str, new: &str) -> Result<Vec<String>> {
@@ -1180,11 +1180,15 @@ impl Oracle<'_> {
         }
     }
 
-    fn merge_base_git(&self, one: &str, two: &str) -> Result<Option<String>> {
-        let output = self.0.run_unchecked(["merge-base", one, two])?;
+    fn merge_bases_git(&self, one: &str, two: &str) -> Result<Vec<String>> {
+        let output = self.0.run_unchecked(["merge-base", "--all", one, two])?;
         match output.code {
-            0 => Ok(Some(output.stdout.trim().to_owned())),
-            1 => Ok(None),
+            0 => {
+                let mut bases: Vec<String> = output.stdout.lines().map(ToOwned::to_owned).collect();
+                bases.sort();
+                Ok(bases)
+            }
+            1 => Ok(Vec::new()),
             _ => Err(Error::message(command_detail(
                 &output.stderr,
                 &format!("cannot find a common ancestor of {one} and {two}"),

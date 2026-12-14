@@ -671,3 +671,34 @@ fn a_separate_git_directory_without_a_primary_worktree_pointer_refuses_migration
     assert!(!fixture.shared.join(LOCAL_STATE).exists());
     assert!(!git_directory.join(LOCAL_STATE).exists());
 }
+
+#[test]
+fn core_worktree_counts_only_in_the_configuration_file_of_the_git_directory() {
+    let (fixture, git_directory) = separate_git_fixture();
+    let legacy_index = git_directory.join("workspace-mgr/state/task/private.index");
+    write(&legacy_index, b"unmigrated private index");
+    // Git reads core.worktree of a Git directory from its own file alone,
+    // not from a file that one includes.
+    let included = fixture.root.join("included.config");
+    let setting = format!("[core]\n\tworktree = {}\n", fixture.shared.display());
+    fs::write(&included, setting).unwrap();
+    let include = ["config", "include.path", included.to_str().unwrap()];
+    command(&fixture.shared, "git", include);
+    let rejected = workspace_unchecked(&fixture.shared, ["manage"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("core.worktree"));
+    assert_eq!(
+        fs::read(&legacy_index).unwrap(),
+        b"unmigrated private index"
+    );
+    // In the file itself it names the checkout.
+    let own = ["config", "core.worktree", fixture.shared.to_str().unwrap()];
+    command(&fixture.shared, "git", own);
+    let accepted = workspace_unchecked(&fixture.shared, ["manage"]);
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(fixture.shared.join(LOCAL_STATE).exists());
+}

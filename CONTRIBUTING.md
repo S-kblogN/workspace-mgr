@@ -39,7 +39,7 @@ done in the process by the `gix` library (`src/git/library.rs`,
   with the `git` commands of `backend_tests/oracle.rs`, on the repository
   shapes of the `Lab`, in SHA-1 and SHA-256. `Expect::Unsupported` and
   `Expect::Refused` are for the setups that are refused, and `Expect::Own`
-  for a documented difference. A write is made once by the helper and once
+  for a documented difference, where the test states the program's answer. A write is made once by the helper and once
   by `git` on two equal copies of a repository (`compare_written` and
   `agree_written` in `backend_tests/written.rs`), which have to be equal
   afterwards. Each refused setup has a test in

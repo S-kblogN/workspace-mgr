@@ -2202,20 +2202,21 @@ fn check_untracked_ignore_sources(
     // into the directory itself, and a file-level rule such as `*.log` does not
     // match that directory, so the entry arrives with no rule at all — which is
     // exactly the shape this refusal exists for: a `results/` or `logs/` tree
-    // of by-products hidden by one personal rule. Only those directories are
+    // of by-products hidden by one personal rule. A directory that a negated
+    // rule re-includes is such an entry too. Only those directories are
     // expanded, and `--ignored=matching` leaves a directory that a directory
     // rule already covers collapsed, so a wholesale-ignored tree is still never
     // walked.
-    let decided: BTreeSet<&str> = rules.iter().map(|rule| rule.path.as_str()).collect();
-    let undecided: Vec<String> = ignored
-        .iter()
-        .filter(|path| path.ends_with('/') && !decided.contains(path.as_str()))
-        .cloned()
-        .collect();
-    if !undecided.is_empty() {
-        let expanded = matching_ignored_paths(repo, index, &undecided)?;
+    let undecided = unhidden(&ignored, &rules);
+    let (directories, others): (Vec<String>, Vec<String>) =
+        undecided.into_iter().partition(|path| path.ends_with('/'));
+    refuse_unexplained(&others)?;
+    if !directories.is_empty() {
+        let expanded = matching_ignored_paths(repo, index, &directories)?;
         if !expanded.is_empty() {
-            rules.extend(resolve_ignore_rules(repo, &expanded)?);
+            let found = resolve_ignore_rules(repo, &expanded)?;
+            refuse_unexplained(&unhidden(&expanded, &found))?;
+            rules.extend(found);
         }
     }
     let carried = carried_ignore_sources(repo, index, &rules)?;
@@ -2226,6 +2227,39 @@ fn check_untracked_ignore_sources(
     Err(Error::message(untracked_ignore_message(
         &machine_local,
         &ignore_rule_destination(task),
+    )))
+}
+
+/// The paths among `listed` that no rule of `rules` hides: none decides them,
+/// or a negated one does.
+fn unhidden(listed: &[String], rules: &[IgnoreRule]) -> Vec<String> {
+    let hidden: BTreeSet<&str> = rules
+        .iter()
+        .filter(|rule| !rule.pattern.starts_with('!'))
+        .map(|rule| rule.path.as_str())
+        .collect();
+    listed
+        .iter()
+        .filter(|path| !hidden.contains(path.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Refuses paths that Git lists as ignored where no rule the program reads
+/// hides them. The listing comes from Git and the rules are read in the
+/// process; where they part, the check would otherwise let pass what it
+/// cannot explain. An edit of an ignore file between the two can part them
+/// as well, and then a second attempt passes.
+fn refuse_unexplained(paths: &[String]) -> Result<()> {
+    let Some(first) = paths.first() else {
+        return Ok(());
+    };
+    let more = match paths.len() {
+        1 => String::new(),
+        count => format!(" and {} more", count - 1),
+    };
+    Err(Error::message(format!(
+        "Git lists {first:?}{more} as ignored, but workspace-mgr finds no ignore rule that hides it, so it cannot tell whether a rule this publication does not carry hides it; if an ignore file changed meanwhile, retry, otherwise report the ignore files on the way to that path"
     )))
 }
 
@@ -2430,8 +2464,7 @@ fn reconcile_repository_requirement(
     let needs = manifest_requirement(repo, index, inputs.own_manifest)?;
     let staged = staged_config(repo, index)?;
     if !inputs.config_in_scope {
-        let fork = fork_point(repo, inputs.base_oid, inputs.remote_base_oid)?;
-        let fork_config = tree_config(repo, &fork)?;
+        let fork_config = fork_point_config(repo, inputs.base_oid, inputs.remote_base_oid)?;
         if managed_since_fork_point(repo, staged.as_ref(), fork_config.as_ref())? {
             return reconcile_from_fork_point(
                 repo,
@@ -3071,18 +3104,33 @@ fn render_declaring(raw: &str, version: &Version) -> Result<String> {
 
 /// The commit where the task branch left the base branch; for a first
 /// publication both are the fetched base tip.
-fn fork_point(repo: &GitRepo, tip: &str, base: &str) -> Result<String> {
+/// The configuration where the task branch left the base branch: in the
+/// tree of their best common ancestor. Where the histories cross there are
+/// several, which serve alike when they hold one configuration and are
+/// refused otherwise. Unrelated histories share no fork point; the task
+/// branch is then the only reference.
+fn fork_point_config(repo: &GitRepo, tip: &str, base: &str) -> Result<Option<IndexEntry>> {
     if tip == base {
-        return Ok(tip.to_owned());
+        return tree_config(repo, tip);
     }
-    let shared = repo.merge_base(tip, base).map_err(|error| {
+    let shared = repo.merge_bases(tip, base).map_err(|error| {
         Error::message(format!(
             "failed to find where the task branch left the base branch: {error}"
         ))
     })?;
-    // Unrelated histories share no fork point; the task branch is then the
-    // only reference.
-    Ok(shared.unwrap_or_else(|| tip.to_owned()))
+    let Some((first, others)) = shared.split_first() else {
+        return tree_config(repo, tip);
+    };
+    let config = tree_config(repo, first)?;
+    for other in others {
+        if tree_config(repo, other)? != config {
+            return Err(Error::message(format!(
+                "the task branch left the base branch at several commits ({}) whose {CONFIG_NAME} differ, so workspace-mgr cannot tell which configuration the task branch started from; merge the base branch into the task branch first",
+                shared.join(", ")
+            )));
+        }
+    }
+    Ok(config)
 }
 
 fn staged_config(repo: &GitRepo, index: &Path) -> Result<Option<IndexEntry>> {
@@ -3548,6 +3596,48 @@ mod tests {
                 .unwrap()
                 .map(|entry| entry.oid)
         }
+    }
+
+    /// Where the histories cross, the branches share two best common
+    /// ancestors: one configuration in both serves, two are refused.
+    #[test]
+    fn a_crossed_history_serves_one_configuration_and_refuses_two() {
+        let fixture = Fixture::new(Some("[git]\nremote = \"origin\"\n"));
+        let repo = &fixture.repo;
+        let root = fixture.main.clone();
+        let tree = |commit: &str| {
+            let tree = repo.run(["rev-parse", &format!("{commit}^{{tree}}")]);
+            tree.unwrap().stdout.trim().to_owned()
+        };
+        let commit = |tree: &str, parents: &[&str], message: &str| {
+            let mut args = vec!["commit-tree", tree, "-m", message];
+            for parent in parents {
+                args.extend(["-p", parent]);
+            }
+            repo.run(args).unwrap().stdout.trim().to_owned()
+        };
+        let same = tree(&root);
+        let left = commit(&same, &[&root], "left");
+        let right = commit(&same, &[&root], "right");
+        let one = commit(&same, &[&left, &right], "one");
+        let two = commit(&same, &[&right, &left], "two");
+        let mut bases = vec![left.clone(), right.clone()];
+        bases.sort();
+        assert_eq!(repo.merge_bases(&one, &two).unwrap(), bases);
+        let config = fork_point_config(repo, &one, &two).unwrap();
+        assert_eq!(config, tree_config(repo, &root).unwrap());
+
+        fixture.write(CONFIG_NAME, "[git]\nremote = \"other\"\n");
+        let changed = tree(&fixture.commit());
+        let other = commit(&changed, &[&root], "other");
+        let one = commit(&same, &[&left, &other], "one again");
+        let two = commit(&same, &[&other, &left], "two again");
+        let refusal = fork_point_config(repo, &one, &two).unwrap_err().to_string();
+        assert!(refusal.contains("several commits"), "{refusal}");
+        assert!(
+            refusal.contains(&left) && refusal.contains(&other),
+            "{refusal}"
+        );
     }
 
     #[test]
@@ -5476,5 +5566,62 @@ mod ignore_query_tests {
                 format!("{}, and 2 more", listed.join(", "))
             );
         });
+    }
+
+    /// Machine-local rules that the process would once read otherwise than
+    /// Git: each is named, or the publication is refused as a setup that is
+    /// not handled. None lets the hidden content pass.
+    #[test]
+    fn a_rule_read_otherwise_than_git_never_lets_hidden_content_pass() {
+        if !twin::alone!() {
+            return;
+        }
+        for format in ["sha1", "sha256"] {
+            // The last line of `info/exclude` ends in a carriage return.
+            let fixture = Fixture::new(format, false);
+            fixture.exclude("*.local\r");
+            fixture.write(&format!("{TASK}/a.local"), "hidden\n");
+            let refusal = fixture.check().unwrap_err();
+            let source = ".git/info/exclude";
+            assert_eq!(named(&refusal), hidden("a.local", "*.local", source));
+
+            // Folded case and a class Git does not fold as the library does.
+            let fixture = Fixture::new(format, true);
+            fixture.user("[!X]y\n");
+            fixture.write(&format!("{TASK}/xy"), "hidden\n");
+            let refusal = fixture.check().unwrap_err();
+            assert!(refusal.contains("unsupported Git setup"), "{refusal}");
+
+            // A carried rule of that kind in front of a machine-local one.
+            let mut fixture = Fixture::new(format, true);
+            fixture.write(&format!("{TASK}/.gitignore"), "*.own\n[D]ata.log\n");
+            fixture.repo.run(["add", "-A"]).unwrap();
+            fixture.repo.run(["commit", "-q", "-m", "rule"]).unwrap();
+            fixture.base = fixture.repo.run(["rev-parse", "HEAD"]).unwrap().stdout;
+            fixture.base = fixture.base.trim().to_owned();
+            fixture.user("*.log\n");
+            fixture.write(&format!("{TASK}/Data.log"), "hidden\n");
+            let refusal = fixture.check().unwrap_err();
+            assert!(refusal.contains("unsupported Git setup"), "{refusal}");
+        }
+    }
+
+    /// A path Git lists as ignored that no rule the process reads hides is
+    /// refused, whatever made the two part.
+    #[test]
+    fn a_listed_path_no_rule_explains_is_refused() {
+        let listed = vec![format!("{TASK}/a"), format!("{TASK}/d/")];
+        let rules = vec![IgnoreRule {
+            source: ".gitignore".to_owned(),
+            pattern: "!a".to_owned(),
+            path: format!("{TASK}/a"),
+        }];
+        assert_eq!(unhidden(&listed, &rules), listed);
+        let refusal = refuse_unexplained(&listed).unwrap_err().to_string();
+        assert!(
+            refusal.contains(&format!("{:?} and 1 more", listed[0])),
+            "{refusal}"
+        );
+        assert!(refuse_unexplained(&[]).is_ok());
     }
 }

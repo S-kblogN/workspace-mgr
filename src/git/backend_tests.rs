@@ -32,6 +32,7 @@ mod objects_written;
 mod oracle;
 mod paths;
 mod ranges;
+mod ref_contention;
 mod ref_updates;
 mod refs;
 mod trees;

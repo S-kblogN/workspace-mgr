@@ -231,7 +231,7 @@ struct Answers {
     listing: Found<Vec<TreeRecord>>,
     peeled: Found<Vec<Option<(String, String)>>>,
     descends: Found<bool>,
-    base: Found<Option<String>>,
+    base: Found<Vec<String>>,
     directories: Found<(PathBuf, PathBuf)>,
     top: Found<PathBuf>,
 }
@@ -273,7 +273,9 @@ fn every_query(alone: bool, repo: &GitRepo, id: &dyn Fn(&str) -> String, who: Wh
         descends: ask(alone, repo, replaced, |repo| {
             repo.is_ancestor(&second, &third)
         }),
-        base: ask(alone, repo, replaced, |repo| repo.merge_base(&third, &side)),
+        base: ask(alone, repo, replaced, |repo| {
+            repo.merge_bases(&third, &side)
+        }),
         directories: ask(alone, repo, stored, |repo| {
             Ok((repo.git_dir()?, repo.common_dir()?))
         }),
@@ -461,7 +463,7 @@ fn assert_undisturbed(stage: &Stage, answers: &Answers) {
     let tree = (stage.id("tree"), "tree".to_owned());
     assert_eq!(answers.peeled, Ok(vec![Some(tree)]), "{at}");
     assert_eq!(answers.descends, Ok(true), "{at}");
-    assert_eq!(answers.base, Ok(Some(stage.id("first"))), "{at}");
+    assert_eq!(answers.base, Ok(vec![stage.id("first")]), "{at}");
     let store = stage.base.join("loose/.git");
     assert_eq!(answers.directories, Ok((store.clone(), store)), "{at}");
     assert_eq!(answers.top, Ok(stage.base.join("loose")), "{at}");
@@ -802,11 +804,12 @@ fn configuration_outside_the_repository_is_read() {
         }
         "decomposed" => {
             let repo = stage.repo("composed");
-            // Whether the other spelling finds the ref is the file
-            // system's matter.
-            let _ = agree(&repo, Expect::Own, |repo| {
+            // Whether the other spelling finds the loose ref is the file
+            // system's matter, for the two alike.
+            agree(&repo, Expect::Same, |repo| {
                 repo.optional_oid("refs/heads/a\u{308}")
-            });
+            })
+            .unwrap();
             let stored = agree(&repo, Expect::Same, |repo| {
                 repo.optional_oid("refs/heads/\u{e4}")
             });
@@ -891,7 +894,7 @@ fn the_in_process_queries_start_no_git_process() {
             assert!(before.0 > 1);
             let answers = every_query(true, &shape.repo, &|name| lab.id(name).to_owned(), who);
             assert_eq!((lines(&trace), lines(&starts)), before, "{}", shape.name);
-            assert_eq!(answers.base, Ok(Some(lab.id("first").to_owned())));
+            assert_eq!(answers.base, Ok(vec![lab.id("first").to_owned()]));
             assert_eq!(answers.branch, Ok(Some("main".to_owned())));
             let kinds = answers.kinds.unwrap();
             assert_eq!(kinds[lab.id("merge")].as_deref(), Some("commit"));

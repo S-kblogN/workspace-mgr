@@ -360,6 +360,11 @@ struct Tally {
     named_otherwise: usize,
     /// Patterns that hide other paths than with `git`.
     read_otherwise: usize,
+    /// Patterns the program refuses as a setup it does not handle.
+    refused: usize,
+    /// Patterns that differ only where `git check-ignore` matches an empty
+    /// pattern.
+    empty_in_git: usize,
     example: Option<String>,
 }
 
@@ -372,6 +377,8 @@ impl Tally {
         self.answered_pairs += other.answered_pairs;
         self.named_otherwise += other.named_otherwise;
         self.read_otherwise += other.read_otherwise;
+        self.refused += other.refused;
+        self.empty_in_git += other.empty_in_git;
         if other.example.is_some() {
             self.example = other.example;
         }
@@ -405,9 +412,14 @@ fn compare(repo: &GitRepo, at: &str, asked: &[Asked], paths: &[Vec<u8>]) -> Tall
         tally.patterns += 1;
         tally.pairs += paths.len();
         tally.matched += wanted.iter().flatten().count();
-        let found = repo
-            .ignore_rules(paths, "cannot ask")
-            .unwrap_or_else(|error| panic!("{}: {error}", described()));
+        let found = match repo.ignore_rules(paths, "cannot ask") {
+            Ok(found) => found,
+            Err(error) if error.to_string().contains(UNSUPPORTED) => {
+                tally.refused += 1;
+                continue;
+            }
+            Err(error) => panic!("{}: {error}", described()),
+        };
         let found: Vec<Row> = found.into_iter().map(row).collect();
         assert_eq!(found.len(), wanted.len(), "{}", described());
         let hidden = |rows: &[Row]| -> Vec<bool> {
@@ -417,9 +429,23 @@ fn compare(repo: &GitRepo, at: &str, asked: &[Asked], paths: &[Vec<u8>]) -> Tall
             };
             rows.iter().map(hides).collect()
         };
+        // `git check-ignore` matches an empty pattern (a line of spaces,
+        // `!` or `/` alone, an empty line that ends in a carriage return)
+        // against a path given with a slash at its end; `git status`
+        // never does, and the program never does.
+        let empty_in_git = |path: &[u8], wanted: &Row| {
+            let pattern = wanted.as_ref().map(|(_, _, pattern)| pattern.as_slice());
+            let pattern = pattern.map(|pattern| pattern.strip_prefix(b"!").unwrap_or(pattern));
+            let pattern = pattern.map(|pattern| pattern.strip_suffix(b"/").unwrap_or(pattern));
+            path.ends_with(b"/") && pattern.is_some_and(<[u8]>::is_empty)
+        };
+        let apart = paths.iter().zip(&found).zip(wanted);
+        let mut apart = apart.filter(|((_, found), wanted)| found != wanted);
         if found == wanted {
             tally.answered += 1;
             tally.answered_pairs += paths.len();
+        } else if apart.all(|((path, _), wanted)| empty_in_git(path, wanted)) {
+            tally.empty_in_git += 1;
         } else if hidden(&found) == hidden(wanted) {
             tally.named_otherwise += 1;
             tally.example.get_or_insert_with(described);
@@ -524,14 +550,16 @@ fn wildmatch(format: &'static str) {
             eprintln!(
                 "{format} {name} fold {fold}: {} patterns, {} pairs, {} matched by git, \
                  {} patterns and {} pairs read as git reads them, {} named otherwise, {} read \
-                 otherwise",
+                 otherwise, {} refused, {} apart where git matches an empty pattern",
                 tally.patterns,
                 tally.pairs,
                 tally.matched,
                 tally.answered,
                 tally.answered_pairs,
                 tally.named_otherwise,
-                tally.read_otherwise
+                tally.read_otherwise,
+                tally.refused,
+                tally.empty_in_git
             );
             if let Some(example) = &tally.example {
                 eprintln!("    as for {example}");
@@ -542,18 +570,25 @@ fn wildmatch(format: &'static str) {
             }
             assert!(tally.pairs >= 5 * PATTERNS, "{name} fold {fold}");
             assert!(tally.matched * 8 >= tally.pairs, "{name} fold {fold}");
-            // Whether a path is ignored is read as `git` reads it, but for
-            // the patterns the documentation names: a class that is not
-            // closed as `git` closes it, a line of white space or of a
-            // slash alone and, where case is folded, a capital letter
-            // that is escaped or stands alone in a class, and a range
-            // that runs backwards.
-            let allowed = if *fold { 30 } else { 3 };
-            assert!(
-                tally.read_otherwise * 100 <= tally.patterns * allowed,
-                "{name} fold {fold}: {} read otherwise, as for {:?}",
-                tally.read_otherwise,
+            // Every pattern is read as `git` reads it, rule and all, or
+            // refused; none is read in another way.
+            assert_eq!(
+                tally.read_otherwise + tally.named_otherwise,
+                0,
+                "{name} fold {fold}: as for {:?}",
                 tally.example
+            );
+            assert_eq!(
+                tally.answered + tally.refused + tally.empty_in_git,
+                tally.patterns,
+                "{name} fold {fold}"
+            );
+            // The refusals leave enough patterns to be compared; the
+            // alphabet of folded shapes is refused most often.
+            assert!(
+                tally.answered * 3 >= tally.patterns,
+                "{name} fold {fold}: {} refused",
+                tally.refused
             );
         }
         eprintln!(
@@ -629,6 +664,104 @@ fn deep_paths_asked_together_are_answered_as_git_answers_each_alone() {
     }
 }
 
+/// Whether the `git` of a user with this character type finds a rule for
+/// each path, asked as this program asks it.
+#[cfg(target_os = "macos")]
+fn ignored_in(repo: &GitRepo, character_type: &str, paths: &[&[u8]]) -> Vec<bool> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo.root)
+        .args(["check-ignore", "-v", "-z", "--non-matching", "--no-index"])
+        .arg("--stdin")
+        .env_remove("LC_ALL")
+        .env("LC_CTYPE", character_type)
+        .env("LC_MESSAGES", "C")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for path in paths {
+        input.write_all(&[path, &b"\0"[..]].concat()).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+    assert_eq!(fields.len(), 4 * paths.len() + 1, "{character_type}");
+    let sources = fields.iter().step_by(4).take(paths.len());
+    sources.map(|source| !source.is_empty()).collect()
+}
+
+/// `git` folds case by the table of the user's character type where it
+/// holds a name against a path, and the library folds ASCII. On macOS the
+/// table of a UTF-8 locale folds the bytes 0xc0 to 0xde as the capitals
+/// of Latin-1, and that of a character set of one byte may bring such a
+/// byte to an ASCII letter. A pattern with such a capital is refused, and
+/// so is folded case in such a locale. What is left is a path that is not
+/// UTF-8, which no file system of macOS holds: there `git` finds a rule
+/// that the program does not, so the program answers "not ignored", the
+/// answer that refuses.
+#[cfg(target_os = "macos")]
+#[test]
+fn git_folds_bytes_beyond_ascii_by_the_character_type_of_the_user() {
+    if !alone!() {
+        return;
+    }
+    /// A character type, a file and a path `git` matches there only.
+    type Case = (&'static str, &'static [u8], &'static [u8], bool);
+    let in_patterns: [Case; 5] = [
+        ("en_US.UTF-8", b"a\xc9\n", b"d/a\xe9", true),
+        ("en_US.UTF-8", b"*\xc9c\n", b"d/\xe9c", true),
+        ("UTF-8", b"/a\xc9\n", b"d/a\xe9", true),
+        // A pattern and a path that are both UTF-8.
+        ("zh_CN.UTF-8", b"/\xc3\x89*\n", b"d/\xe3\x89\x80", true),
+        // A path that is not UTF-8.
+        (
+            "en_US.UTF-8",
+            b"notes-\xe3\x81\x82.txt\n",
+            b"d/notes-\xc3\x81\x82.txt",
+            false,
+        ),
+    ];
+    let ground = Ground::new("sha1");
+    for (character_type, file, path, refused) in in_patterns {
+        let at = format!("\"{}\" ({character_type})", file.escape_ascii());
+        let (repo, _) = ground.repo(true, &[("d/.gitignore", file)]);
+        assert_eq!(ignored_in(&repo, character_type, &[path]), [true], "{at}");
+        assert_eq!(ignored_in(&repo, "C", &[path]), [false], "{at}");
+        let found = repo.ignore_rules(&[path], "cannot ask");
+        match refused {
+            true => {
+                let error = found.unwrap_err().to_string();
+                assert!(error.contains(UNSUPPORTED), "{at}: {error}");
+            }
+            false => assert_eq!(found.unwrap(), [None], "{at}"),
+        }
+        // Without folded case the bytes are held as they are by both.
+        let (repo, _) = ground.repo(false, &[("d/.gitignore", file)]);
+        assert_eq!(ignored_in(&repo, character_type, &[path]), [false], "{at}");
+        assert_eq!(repo.ignore_rules(&[path], "cannot ask").unwrap(), [None]);
+    }
+    // A pattern of ASCII alone: no scan of the file can tell, so folded
+    // case in such a locale is refused as a whole.
+    let (repo, _) = ground.repo(true, &[("d/.gitignore", b"ix\n")]);
+    let paths: [&[u8]; 3] = [b"d/\xddx", b"d/Ix", b"d/\xfdx"];
+    let turkish = "tr_TR.ISO8859-9";
+    assert_eq!(ignored_in(&repo, turkish, &paths), [true, true, false]);
+    let refusal = crate::git::library::character_type_refusal(true, Some(turkish.as_bytes()));
+    assert!(refusal.unwrap_err().to_string().contains(UNSUPPORTED));
+    // In the C locale and in the UTF-8 ones the program's answer is
+    // `git`'s for a pattern of ASCII.
+    let found = repo.ignore_rules(&paths, "cannot ask").unwrap();
+    let found: Vec<bool> = found.iter().map(Option::is_some).collect();
+    assert_eq!(found, [false, true, false]);
+    for sure in ["C", "UTF-8", "en_US.UTF-8", "tr_TR.UTF-8", "zh_CN.UTF-8"] {
+        assert_eq!(ignored_in(&repo, sure, &paths), found, "{sure}");
+        assert!(crate::git::library::character_type_refusal(true, Some(sure.as_bytes())).is_ok());
+    }
+}
+
 #[rustfmt::skip]
 const LINES: &[&str] = &[
     "a", "b", "c", "*", "*.log", "a/", "b/", "/a", "/b/", "a/b", "a/*", "**/c", "a/**", "!a", "!b",
@@ -676,6 +809,7 @@ fn random_repositories_are_walked_as_git_walks_them() {
         eprintln!("seed {seed}");
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let (mut asked, mut matched, mut answered, mut folded) = (0, 0, 0, 0);
+        let mut refused = 0;
         let mut otherwise: Vec<String> = Vec::new();
         for number in 0..REPOSITORIES {
             let format = FORMATS[number % 2];
@@ -741,7 +875,13 @@ fn random_repositories_are_walked_as_git_walks_them() {
             let rows = |rules: Result<Vec<Option<DecidingRule>>>| -> Vec<Row> {
                 rules.unwrap().into_iter().map(row).collect()
             };
-            let rules = rows(repo.ignore_rules(&paths, "cannot ask"));
+            let rules = match repo.ignore_rules(&paths, "cannot ask") {
+                Err(error) if error.to_string().contains(UNSUPPORTED) => {
+                    refused += 1;
+                    continue;
+                }
+                rules => rows(rules),
+            };
             let by_git = rows(Oracle(&repo).ignore_rules(&paths, "cannot ask"));
             assert_eq!(rules.len(), paths.len());
             asked += paths.len();
@@ -755,19 +895,18 @@ fn random_repositories_are_walked_as_git_walks_them() {
         }
         eprintln!(
             "{REPOSITORIES} repositories, {folded} with folded case, {asked} paths, {matched} \
-             with a rule, {answered} walked as git walks them"
+             with a rule, {answered} walked as git walks them, {refused} refused"
         );
         for other in &otherwise {
             eprintln!("    otherwise: {other}");
         }
         if own {
-            assert!(asked >= 35 * REPOSITORIES && matched * 4 >= asked);
+            assert!(asked >= 30 * REPOSITORIES && matched * 4 >= asked);
             assert!(folded * 4 >= REPOSITORIES);
-            // Folded case is where the two read some patterns apart.
-            assert!(
-                answered * 10 >= REPOSITORIES * 9,
-                "{answered} of {REPOSITORIES}: {otherwise:?}"
-            );
+            // Every repository is walked as `git` walks it, or refused.
+            assert!(otherwise.is_empty(), "{otherwise:?}");
+            assert_eq!(answered + refused, REPOSITORIES);
+            assert!(refused * 10 <= REPOSITORIES, "{refused} refused");
         }
     }
 }

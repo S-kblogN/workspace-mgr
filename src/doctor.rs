@@ -173,10 +173,14 @@ pub fn inspect(path: &Path, selector: Option<&str>) -> Result<DoctorReport> {
         });
         let remote = match repo.validate_remote_name(&config.git.remote) {
             Ok(()) => repo
-                .run_unchecked(["remote", "get-url", "--", &config.git.remote])?
-                .success()
-                .then_some(())
-                .ok_or_else(|| format!("configured remote {:?} does not exist", config.git.remote)),
+                .remote_urls(&config.git.remote, false, false)
+                .map(|_| ())
+                .map_err(|error| {
+                    format!(
+                        "configured remote {:?} does not exist or cannot be read: {error}",
+                        config.git.remote
+                    )
+                }),
             Err(error) => Err(error.to_string()),
         };
         checks.push(DoctorCheck {

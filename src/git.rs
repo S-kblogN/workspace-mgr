@@ -266,22 +266,7 @@ impl GitRepo {
                 })?;
                 match Self::discover(&root) {
                     Ok(repo) => repo,
-                    Err(_) => {
-                        let configured =
-                            library::Repo::configured_path(git_directory, "core.worktree")?;
-                        let Some(configured) = configured.filter(|path| !path.is_empty()) else {
-                            return Err(Error::message(
-                                "workspace-mgr cannot locate the primary checkout of a separate Git directory; configure Git core.worktree with the absolute primary checkout path",
-                            ));
-                        };
-                        let configured = PathBuf::from(configured);
-                        let root = if configured.is_absolute() {
-                            configured
-                        } else {
-                            git_directory.join(configured)
-                        };
-                        Self::discover(&root)?
-                    }
+                    Err(_) => Self::discover(&Self::configured_work_tree(git_directory)?)?,
                 }
             }
             Err(error) => return Err(error),
@@ -439,6 +424,11 @@ impl GitRepo {
                 stdout: found.map(|value| value + "\n").unwrap_or_default(),
                 stderr: String::new(),
             },
+            // A setup the program does not read fails the read; it is
+            // never printed as a key that is not set.
+            Err(refusal) if refusal.starts_with(library::UNSUPPORTED) => {
+                return Err(Error::message(refusal));
+            }
             // A name that is no key, or a value of another form.
             Err(refusal) => CommandOutput {
                 code: if refusal.starts_with("fatal:") {
@@ -1052,18 +1042,15 @@ impl GitRepo {
     /// `None` means the ref does not exist; a ref that cannot be read is an
     /// error.
     pub fn optional_oid(&self, reference: &str) -> Result<Option<String>> {
-        if reference != "HEAD" && !reference.starts_with("refs/") {
-            return Err(Error::message(format!(
-                "cannot resolve {reference:?}: expected HEAD or a full ref name"
-            )));
-        }
+        full_ref_name(reference)?;
         self.library(library::Purpose::Replaced)?.ref_id(reference)
     }
 
-    /// The full name of the ref that the symbolic ref `reference` points to,
-    /// whether or not that target exists. `None` means `reference` is a plain
-    /// ref or does not exist.
+    /// The full name of the ref that the symbolic ref `reference` (`HEAD`
+    /// or a full `refs/...` name) points to, whether or not that target
+    /// exists. `None` means `reference` is a plain ref or does not exist.
     pub fn symbolic_target(&self, reference: &str) -> Result<Option<String>> {
+        full_ref_name(reference)?;
         self.library(library::Purpose::Replaced)?
             .symbolic_target(reference)
     }
@@ -1126,11 +1113,12 @@ impl GitRepo {
             .is_ancestor(ancestor, descendant)
     }
 
-    /// A best common ancestor of two commits; `None` when their histories
-    /// are unrelated.
-    pub fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
+    /// The best common ancestors of two commits, sorted by id: what
+    /// `git merge-base --all` prints; none when their histories are
+    /// unrelated.
+    pub fn merge_bases(&self, one: &str, two: &str) -> Result<Vec<String>> {
         self.library(library::Purpose::Replaced)?
-            .merge_base(one, two)
+            .merge_bases(one, two)
     }
 
     /// The paths that differ between two trees, sorted. A rename is its two
@@ -1284,7 +1272,13 @@ impl GitRepo {
         );
         let settings = repo
             .facts()
-            .ignore_settings(home.as_deref(), xdg.as_deref());
+            .ignore_settings(home.as_deref(), xdg.as_deref())
+            .map_err(refused)?;
+        let character_type = crate::process::git_character_type();
+        let character_type = character_type
+            .as_deref()
+            .map(std::ffi::OsStr::as_encoded_bytes);
+        library::character_type_refusal(settings.fold, character_type).map_err(refused)?;
         let rules = repo.ignore_rules(&settings, paths).map_err(refused)?;
         let named = |(source, line, pattern)| DecidingRule {
             source,
@@ -1536,6 +1530,23 @@ impl GitRepo {
         }
     }
 
+    /// The primary checkout that `core.worktree` of the Git directory
+    /// `git_dir` names, as `git` finds it: in the configuration file of
+    /// that directory alone, relative to the directory unless absolute.
+    /// A separate Git directory records no other way back to its checkout.
+    pub fn configured_work_tree(git_dir: &Path) -> Result<PathBuf> {
+        let configured = library::Repo::own_configured_path(git_dir, "core.worktree")?;
+        let Some(configured) = configured.filter(|path| !path.as_os_str().is_empty()) else {
+            return Err(Error::message(
+                "workspace-mgr cannot locate the primary checkout of a separate Git directory; configure Git core.worktree with the absolute primary checkout path",
+            ));
+        };
+        Ok(match configured.is_absolute() {
+            true => configured,
+            false => git_dir.join(configured),
+        })
+    }
+
     pub fn validate_remote_name(&self, remote: &str) -> Result<()> {
         refuse_unsafe_remote_name(remote)?;
         let probe = format!("refs/remotes/{remote}/workspace-mgr-probe");
@@ -1544,6 +1555,18 @@ impl GitRepo {
             false => Err(invalid_remote_name(remote)),
         }
     }
+}
+
+/// Refuses a name that is neither `HEAD` nor a valid full ref name: `git`
+/// would read it as a revision or by its rules of abbreviation, or fail.
+fn full_ref_name(reference: &str) -> Result<()> {
+    let full = reference.starts_with("refs/") && library::valid_ref_name(reference);
+    if reference != "HEAD" && !full {
+        return Err(Error::message(format!(
+            "cannot resolve {reference:?}: expected HEAD or a full ref name"
+        )));
+    }
+    Ok(())
 }
 
 fn refuse_unsafe_remote_name(remote: &str) -> Result<()> {
@@ -2482,11 +2505,11 @@ mod tests {
             let (first, second, orphan) = (&fixture.first, &fixture.second, &fixture.orphan);
             for repo in fixture.checkouts() {
                 for (one, two, ancestor, base) in [
-                    (first, second, Some(true), Some(Some(first))),
-                    (second, first, Some(false), Some(Some(first))),
-                    (second, second, Some(true), Some(Some(second))),
-                    (orphan, second, Some(false), Some(None)),
-                    (second, orphan, Some(false), Some(None)),
+                    (first, second, Some(true), Some(vec![first.clone()])),
+                    (second, first, Some(false), Some(vec![first.clone()])),
+                    (second, second, Some(true), Some(vec![second.clone()])),
+                    (orphan, second, Some(false), Some(Vec::new())),
+                    (second, orphan, Some(false), Some(Vec::new())),
                     (&ABSENT_OID.to_owned(), second, None, None),
                     (second, &ABSENT_OID.to_owned(), None, None),
                     (&fixture.blob, second, None, None),
@@ -2502,13 +2525,17 @@ mod tests {
                             .map(|answer| answer.is_some()),
                         "{case}"
                     );
-                    let merge_base = repo.merge_base(one, two);
-                    assert_eq!(merge_base.as_ref().ok().map(Option::as_ref), base, "{case}");
-                    assert_eq!(
-                        merge_base.as_ref().ok().cloned(),
-                        answer(repo, &["merge-base", one, two]),
-                        "{case}"
-                    );
+                    let merge_bases = repo.merge_bases(one, two);
+                    assert_eq!(merge_bases.as_ref().ok(), base.as_ref(), "{case}");
+                    let by_git = answer(repo, &["merge-base", "--all", one, two]);
+                    let by_git = by_git.map(|printed| {
+                        let mut bases: Vec<String> = printed.map_or_else(Vec::new, |printed| {
+                            printed.lines().map(ToOwned::to_owned).collect()
+                        });
+                        bases.sort();
+                        bases
+                    });
+                    assert_eq!(merge_bases.as_ref().ok(), by_git.as_ref(), "{case}");
                     if ancestor.is_none() {
                         let stderr = repo
                             .run_unchecked(["merge-base", "--is-ancestor", one, two])

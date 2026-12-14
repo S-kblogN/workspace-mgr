@@ -11,6 +11,9 @@ use crate::error::{Error, Result};
 struct Entry {
     /// Whether the entry stands in a file of the repository itself.
     local: bool,
+    /// Whether the entry stands in the configuration file of the
+    /// repository itself and not in a file that one includes.
+    own: bool,
     /// Section and variable in lower case, the subsection as it is.
     key: Vec<u8>,
     /// `None` for a key that stands without `=`.
@@ -45,13 +48,11 @@ fn boolean_of(value: Option<&[u8]>) -> Option<bool> {
 /// `url` with the longest prefix a rule names replaced by the base of the
 /// rule, once; `None` when no rule matches. Of two rules with prefixes of
 /// one length the first wins.
+/// An empty prefix matches every URL, as in `git`.
 fn alias(url: &str, rules: &[(String, String)]) -> Option<String> {
     let mut best: Option<&(String, String)> = None;
     for rule in rules {
-        if !rule.0.is_empty()
-            && url.starts_with(rule.0.as_str())
-            && best.is_none_or(|best| best.0.len() < rule.0.len())
-        {
+        if url.starts_with(rule.0.as_str()) && best.is_none_or(|best| best.0.len() < rule.0.len()) {
             best = Some(rule);
         }
     }
@@ -78,20 +79,76 @@ fn canonical(key: &str) -> Option<Vec<u8>> {
     Some(canonical)
 }
 
+/// A refusal of a setup that `git` reads otherwise than this program could.
+fn refusal(setup: impl std::fmt::Display) -> String {
+    format!(
+        "{}{setup}; workspace-mgr reads Git repositories in-process and does not handle this",
+        super::library::UNSUPPORTED
+    )
+}
+
+/// The bytes of a configured value as a path, as `git` hands them to the
+/// system.
+#[cfg(unix)]
+fn value_path(bytes: &[u8]) -> std::result::Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(Path::new(OsStr::from_bytes(bytes)).to_path_buf())
+}
+
+#[cfg(not(unix))]
+fn value_path(bytes: &[u8]) -> std::result::Result<PathBuf, String> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(PathBuf::from(text)),
+        Err(_) => Err(refusal("a configured path that is not UTF-8")),
+    }
+}
+
 /// A configured path with a leading `~` replaced by the home of the user,
-/// as `git` reads a path value.
-fn expanded(path: &str, home: Option<&OsStr>) -> PathBuf {
-    let rest = match path.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
-        _ => return PathBuf::from(path),
+/// as `git` reads a path value: where `HOME` is not set `git` stops, and an
+/// empty one is joined as it is. A path in the home of another user
+/// (`~name`) or below the installation of `git` (`%(prefix)/`), which `git`
+/// finds from the system, is refused, and so is `:(optional)`, which only
+/// some releases of `git` read.
+fn expanded(value: &[u8], home: Option<&OsStr>) -> std::result::Result<PathBuf, String> {
+    let shown = String::from_utf8_lossy(value);
+    if value.starts_with(b"%(prefix)/") || value.starts_with(b":(optional)") {
+        return Err(refusal(format!("the configured path {shown:?}")));
+    }
+    let Some(rest) = value.strip_prefix(b"~") else {
+        return value_path(value);
     };
-    match home.filter(|home| !home.is_empty()) {
-        Some(home) => {
-            let mut expanded = home.to_owned();
-            expanded.push(rest);
-            PathBuf::from(expanded)
+    if !rest.is_empty() && !rest.starts_with(b"/") {
+        return Err(refusal(format!(
+            "the configured path {shown:?} in the home of another user"
+        )));
+    }
+    let Some(home) = home else {
+        return Err(format!("failed to expand user dir in: '{shown}'"));
+    };
+    let mut expanded = home.to_owned();
+    expanded.push(value_path(rest)?);
+    Ok(PathBuf::from(expanded))
+}
+
+/// `joined` without one leading `./` and the slashes after it, as `git`
+/// cleans a name it builds.
+#[cfg(unix)]
+fn cleaned(joined: std::ffi::OsString) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    match joined.as_bytes().strip_prefix(b"./") {
+        Some(rest) => {
+            let start = rest.iter().position(|byte| *byte != b'/');
+            std::ffi::OsString::from_vec(rest[start.unwrap_or(rest.len())..].to_vec())
         }
-        None => PathBuf::from(path),
+        None => joined,
+    }
+}
+
+#[cfg(not(unix))]
+fn cleaned(joined: std::ffi::OsString) -> std::ffi::OsString {
+    match joined.to_str().and_then(|text| text.strip_prefix("./")) {
+        Some(rest) => rest.trim_start_matches('/').into(),
+        None => joined,
     }
 }
 
@@ -111,7 +168,9 @@ impl Facts {
                 prefix.extend_from_slice(subsection);
                 prefix.push(b'.');
             }
-            let local = matches!(section.meta().source, Source::Local | Source::Worktree);
+            let meta = section.meta();
+            let local = matches!(meta.source, Source::Local | Source::Worktree);
+            let own = meta.source == Source::Local && meta.level == 0;
             let mut seen: Vec<String> = Vec::new();
             for name in section.value_names() {
                 let lower = name.to_ascii_lowercase();
@@ -134,6 +193,7 @@ impl Facts {
                 for value in values {
                     entries.push(Entry {
                         local,
+                        own,
                         key: key.clone(),
                         value,
                     });
@@ -190,19 +250,45 @@ impl Facts {
 
     /// The value of `key` as a path, a leading `~` expanded.
     pub(super) fn path(&self, key: &str) -> std::result::Result<Option<String>, String> {
-        let Some(value) = self.found(key).ok_or_else(|| invalid_key(key))? else {
+        let found = self.found(key).ok_or_else(|| invalid_key(key))?;
+        Self::as_path(key, found)
+    }
+
+    /// The value of `key` in the configuration file of the repository
+    /// itself, the files it includes and every other file left out, as a
+    /// path as it stands: where and how the setup of `git` reads
+    /// `core.worktree` of a Git directory, with no `~` expanded.
+    pub(super) fn own_path(&self, key: &str) -> std::result::Result<Option<PathBuf>, String> {
+        let canonical = canonical(key).ok_or_else(|| invalid_key(key))?;
+        let own = self.entries.iter().filter(|entry| entry.own);
+        let matching = own.filter(|entry| entry.key == canonical);
+        match matching.map(|entry| entry.value.as_deref()).next_back() {
+            None => Ok(None),
+            Some(None) => Err(format!("fatal: missing value for '{key}'")),
+            Some(Some(value)) => value_path(value).map(Some),
+        }
+    }
+
+    fn as_path(
+        key: &str,
+        found: Option<Option<&[u8]>>,
+    ) -> std::result::Result<Option<String>, String> {
+        let Some(value) = found else {
             return Ok(None);
         };
         let Some(value) = value else {
             return Err(format!("fatal: missing value for '{key}'"));
         };
-        let text = String::from_utf8_lossy(value);
         let home = std::env::var_os("HOME");
-        Ok(Some(
-            expanded(&text, home.as_deref())
-                .to_string_lossy()
-                .into_owned(),
-        ))
+        let path = expanded(value, home.as_deref()).map_err(|error| {
+            match error.starts_with(super::library::UNSUPPORTED) {
+                true => error,
+                false => format!("fatal: {error}"),
+            }
+        })?;
+        let text = path.into_os_string().into_string();
+        text.map(Some)
+            .map_err(|_| refusal(format!("the configured path of {key} that is not UTF-8")))
     }
 }
 
@@ -237,8 +323,13 @@ impl Facts {
         let directory = match self.last("core.hookspath").flatten() {
             Some(value) => {
                 let home = std::env::var_os("HOME");
-                let path = expanded(&String::from_utf8_lossy(value), home.as_deref());
-                root.join(path)
+                match expanded(value, home.as_deref()) {
+                    Ok(path) => root.join(path),
+                    // Where the directory cannot be told, a hook may be in it.
+                    Err(error) => {
+                        return Some(format!("a core.hooksPath that is not read: {error}"));
+                    }
+                }
             }
             None => common_dir.join("hooks"),
         };
@@ -309,48 +400,92 @@ pub(super) struct IgnoreSettings {
     pub fold: bool,
     /// The exclude file of the user; read below the root when it is
     /// relative.
-    pub global: Option<String>,
+    pub global: Option<std::ffi::OsString>,
 }
 
 impl Facts {
     /// The settings of an ignore query, with `HOME` and `XDG_CONFIG_HOME`
-    /// as the caller found them.
+    /// as the caller found them, read as `git` reads them: `git` stops at a
+    /// value of `core.ignoreCase` that is no boolean, at
+    /// `core.excludesFile` without a value and at one it cannot expand.
     pub(super) fn ignore_settings(
         &self,
         home: Option<&OsStr>,
         xdg: Option<&OsStr>,
-    ) -> IgnoreSettings {
-        let fold = boolean_of(self.last("core.ignorecase").unwrap_or(Some(b"false")));
-        let fold = fold.unwrap_or(false);
-        let text = |name: &OsStr| name.to_str().map(str::to_owned);
-        let global = match self.last("core.excludesfile") {
-            // An empty value disables the file.
-            Some(None | Some([])) => None,
-            Some(Some(value)) => Some(
-                expanded(&String::from_utf8_lossy(value), home)
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            None => match (xdg.filter(|value| !value.is_empty()), home) {
-                (Some(base), _) => text(base).map(|base| format!("{base}/git/ignore")),
-                (None, Some(base)) if !base.is_empty() => {
-                    text(base).map(|base| format!("{base}/.config/git/ignore"))
-                }
-                _ => None,
-            }
-            // `git` drops one leading `./` and the slashes after it from
-            // the name it builds, and none from a name that is configured.
-            .map(|joined| match joined.strip_prefix("./") {
-                Some(cleaned) => cleaned.trim_start_matches('/').to_owned(),
-                None => joined,
-            }),
+    ) -> Result<IgnoreSettings> {
+        let fold = match self.last("core.ignorecase") {
+            None => false,
+            Some(value) => boolean_of(value).ok_or_else(|| {
+                Error::message(format!(
+                    "bad boolean config value '{}' for 'core.ignorecase'",
+                    String::from_utf8_lossy(value.unwrap_or_default())
+                ))
+            })?,
         };
-        IgnoreSettings { fold, global }
+        let global = match self.last("core.excludesfile") {
+            Some(None) => {
+                return Err(Error::message(
+                    "missing value for 'core.excludesfile' in the Git configuration",
+                ));
+            }
+            // An empty value names no file.
+            Some(Some([])) => None,
+            // `git` finds no file by an empty name.
+            Some(Some(value)) => Some(expanded(value, home).map_err(Error::message)?)
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(PathBuf::into_os_string),
+            None => {
+                let joined = match (xdg.filter(|value| !value.is_empty()), home) {
+                    (Some(base), _) => Some((base, "/git/ignore")),
+                    (None, Some(base)) => Some((base, "/.config/git/ignore")),
+                    (None, None) => None,
+                };
+                joined.map(|(base, rest)| {
+                    let mut joined = base.to_owned();
+                    joined.push(rest);
+                    cleaned(joined)
+                })
+            }
+        };
+        Ok(IgnoreSettings { fold, global })
     }
 }
 
+/// The first release of `git` in which an empty URL of a remote clears the
+/// list of its URLs.
+const CLEARED_URLS: (u32, u32, u32) = (2, 46, 0);
+
 /// The URLs of a remote.
 impl Facts {
+    /// Refuses as `git`'s `remote.c` does a key without a value among those
+    /// that make the URLs of the remotes: `git` stops at such a key, for
+    /// every remote.
+    fn refuse_missing_values(&self) -> Result<()> {
+        for entry in self.entries.iter().filter(|entry| entry.value.is_none()) {
+            let key = entry.key.as_slice();
+            let first = key.iter().position(|byte| *byte == b'.');
+            let last = key.iter().rposition(|byte| *byte == b'.');
+            // A key without a subsection names no remote and no rule.
+            let Some((first, last)) = first.zip(last).filter(|(first, last)| first < last) else {
+                continue;
+            };
+            let (section, name, variable) =
+                (&key[..first], &key[first + 1..last], &key[last + 1..]);
+            let read = match section {
+                b"url" => matches!(variable, b"insteadof" | b"pushinsteadof"),
+                b"remote" => !name.starts_with(b"/") && matches!(variable, b"url" | b"pushurl"),
+                _ => false,
+            };
+            if read {
+                return Err(Error::message(format!(
+                    "missing value for '{}' in the Git configuration",
+                    String::from_utf8_lossy(&entry.key)
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// What `git remote get-url --all [--push] <remote>` prints, a line
     /// each, by the rules of `git`'s `remote.c`: the URLs of the remote
     /// with the `url.<base>.insteadOf` rewrites applied, for a push the
@@ -362,11 +497,29 @@ impl Facts {
         push: bool,
         common_dir: &Path,
     ) -> Result<Vec<String>> {
-        let no_such_remote = || Error::Command {
-            command: "git".to_owned(),
-            code: 2,
-            detail: format!("error: No such remote '{remote}'"),
+        let no_such_remote = || Error::message(format!("No such remote '{remote}'"));
+        self.refuse_missing_values()?;
+        // `git` reads no remote whose name begins with a slash from the
+        // configuration.
+        if remote.starts_with('/') {
+            return Err(no_such_remote());
+        }
+        // An empty value clears the list of URLs since Git 2.46; before,
+        // it was a URL of its own.
+        let emptied = |variable: &str| {
+            let key = format!("remote.{remote}.{variable}");
+            self.all(&key).any(|value| value == Some(&[][..]))
         };
+        if emptied("url") || emptied("pushurl") {
+            let version = crate::process::git_version(common_dir)?;
+            if version < CLEARED_URLS {
+                return super::library::unsupported(format!(
+                    "an empty URL of the remote {remote:?} clears the list since Git 2.46, \
+                     and this Git is {}",
+                    crate::process::git_version_text(version)
+                ));
+            }
+        }
         // For each kind of rule the bases in the order in which a rule of
         // that kind first names them, as `git` keeps and walks them.
         let mut rules: [Vec<(String, String)>; 2] = [Vec::new(), Vec::new()];
@@ -509,15 +662,58 @@ mod tests {
         assert_eq!(alias("https://a/b/c", &rules), Some("two:c".to_owned()));
         assert_eq!(alias("https://a/x", &rules), Some("one:x".to_owned()));
         assert_eq!(alias("ssh://a/x", &rules), None);
+        // An empty prefix matches every URL, and a longer one wins.
+        let rules = [
+            (String::new(), "base:".to_owned()),
+            ("https://a/".to_owned(), "one:".to_owned()),
+            (String::new(), "later:".to_owned()),
+        ];
+        assert_eq!(alias("https://a/x", &rules), Some("one:x".to_owned()));
+        assert_eq!(
+            alias("ssh://a/x", &rules),
+            Some("base:ssh://a/x".to_owned())
+        );
     }
 
     #[test]
     fn a_leading_tilde_is_the_home_of_the_user() {
         let home = Some(OsStr::new("/home/u"));
-        assert_eq!(expanded("~/x", home), PathBuf::from("/home/u/x"));
-        assert_eq!(expanded("~", home), PathBuf::from("/home/u"));
-        assert_eq!(expanded("~other/x", home), PathBuf::from("~other/x"));
-        assert_eq!(expanded("rel/x", home), PathBuf::from("rel/x"));
-        assert_eq!(expanded("~/x", None), PathBuf::from("~/x"));
+        let path = |value: &[u8], home| expanded(value, home);
+        assert_eq!(path(b"~/x", home), Ok(PathBuf::from("/home/u/x")));
+        assert_eq!(path(b"~", home), Ok(PathBuf::from("/home/u")));
+        assert_eq!(path(b"rel/x", home), Ok(PathBuf::from("rel/x")));
+        assert_eq!(path(b"x~/y", home), Ok(PathBuf::from("x~/y")));
+        // An empty home is joined as it is; none stops `git`.
+        assert_eq!(path(b"~/x", Some(OsStr::new(""))), Ok(PathBuf::from("/x")));
+        let failed = path(b"~/x", None).unwrap_err();
+        assert_eq!(failed, "failed to expand user dir in: '~/x'");
+        for refused in [
+            &b"~other/x"[..],
+            b"~other",
+            b"%(prefix)/x",
+            b":(optional)/x",
+        ] {
+            let error = path(refused, home).unwrap_err();
+            assert!(
+                error.starts_with(super::super::library::UNSUPPORTED),
+                "{error}"
+            );
+        }
+        // The bytes of a value are kept.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let odd = path(b"/x/\xff", home).unwrap();
+            assert_eq!(odd.as_os_str().as_bytes(), b"/x/\xff");
+        }
+    }
+
+    #[test]
+    fn a_leading_dot_is_cleaned_from_a_name_that_is_built() {
+        let clean = |name: &str| cleaned(name.into());
+        assert_eq!(clean("./.config/git/ignore"), ".config/git/ignore");
+        assert_eq!(clean(".//x/git/ignore"), "x/git/ignore");
+        assert_eq!(clean("././x"), "./x");
+        assert_eq!(clean("/h/.config/git/ignore"), "/h/.config/git/ignore");
     }
 }

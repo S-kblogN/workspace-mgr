@@ -814,6 +814,9 @@ mod ignore_query_tests {
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
 
+    /// How a setup the program does not handle is refused.
+    const UNSUPPORTED: &str = "unsupported Git setup: ";
+
     struct Fixture {
         _temp: tempfile::TempDir,
         repo: GitRepo,
@@ -952,8 +955,9 @@ mod ignore_query_tests {
                 found.unwrap(),
                 ["task/[literal]", "task/back\\slash", "task/with space"]
             );
-            // So is a class that holds a letter in both cases; one with
-            // a capital alone is not where case is folded.
+            // So is a class that holds a letter in both cases. An escaped
+            // capital or a class with a capital alone, which `git` does
+            // not fold, is refused where case is folded.
             fixture.marker("both/desktop");
             fixture.marker("both/Desktop.d");
             fixture.write("both/.gitignore", "/[Dd]esktop/\n/[Dd]esktop.[!Dd]/\n");
@@ -962,8 +966,7 @@ mod ignore_query_tests {
             fixture.write("both/.gitignore", "/[Dd]esktop/\n/\\Desktop.d/\n");
             let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "both"));
             match fold {
-                // `git` holds the lowered name against the escaped capital.
-                true => assert_eq!(opaque.unwrap(), set(&["both/desktop"])),
+                true => assert!(opaque.unwrap_err().contains(UNSUPPORTED)),
                 false => assert_eq!(opaque.unwrap(), set(&["both/Desktop.d", "both/desktop"])),
             }
             fixture.marker("classes/desktop");
@@ -972,11 +975,8 @@ mod ignore_query_tests {
             let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "classes"));
             let judged = fixture.ask(|repo| validate(repo, "classes"));
             if fold {
-                // `git`, which answers for the stand-in work tree, lowers
-                // the name and holds it against the capital letter of the
-                // class as it stands; the rules read in-process fold both.
-                assert_eq!(opaque.unwrap(), set(&["classes/desktop"]));
-                judged.unwrap();
+                assert!(opaque.unwrap_err().contains(UNSUPPORTED));
+                assert!(judged.unwrap_err().contains(UNSUPPORTED));
             } else {
                 assert_eq!(opaque.unwrap(), set(&["classes/Other", "classes/desktop"]));
                 judged.unwrap();

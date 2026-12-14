@@ -75,7 +75,53 @@ gives for ordinary repositories; error texts are the program's own.
   read by the operations done in the process, like the other
   `GIT_CONFIG_*` variables.
 - A `.gitignore` that begins with a byte order mark other than the one of
-  UTF-8 is read as Git reads it: the mark is part of the first pattern.
+  UTF-8 is read as Git reads it: the mark is part of the first pattern. A
+  carriage return at the end of the last line of an ignore file, without
+  a line feed, is dropped as Git drops it.
+- `publish` refuses a path that Git lists as ignored where no rule read in
+  the process hides it, or only a negated one does, instead of letting it
+  pass: the two readings parting is reported, never taken for "no machine
+  rule". A directory that a negated rule re-includes is looked into, as
+  one that no rule names already was.
+- The merge base is every best common ancestor (`merge_bases`, as
+  `git merge-base --all`), no longer one picked by commit time. Where a
+  task branch and its base branch cross and share several, a publication
+  reads the configuration they hold if it is the same in all, and
+  otherwise refuses and asks for the base branch to be merged first.
+- `core.worktree` of a separate Git directory is read from that
+  directory's own configuration file only, as Git reads it during setup,
+  by one function for the local state and for the infrastructure
+  manifest; a file that one includes, or the file of the user, no longer
+  counts, and a `~` in it is not expanded, as Git does not expand it.
+- `ignore_rules` stops where `git` stops: at `info/exclude` or the file of
+  `core.excludesFile` that is a directory (they used to count as no
+  file), at `core.excludesFile` without a value or with a `~` and no
+  `HOME`, and at a `core.ignoreCase` that is no boolean. An empty `HOME`
+  is joined as Git joins it, and a configured path keeps its bytes. Given
+  `GIT_DIR` or `GIT_COMMON_DIR`, `info/exclude` is named below the
+  directory as the variable spells it, as Git names it. A path with a
+  leading `:` is refused.
+- `optional_oid` and `symbolic_target` refuse a name that is neither
+  `HEAD` nor a valid full ref name, where they used to find nothing.
+- A ref update made in the process beside `git pack-refs` or `git gc` no
+  longer fails with `cannot lock ref` where the library compared the ref
+  with a `packed-refs` that the other process had just replaced: the ref
+  is read anew under the locks and the update is tried again, five times
+  at most. An update that takes any value (the remote-tracking branch
+  after a push) names in its reflog line the value it replaced, also
+  then. A ref lock that cannot be taken is reported with its causes.
+- Remote URLs follow `git` in three more ways: an `insteadOf` or
+  `pushInsteadOf` with an empty value rewrites every URL; a `url`,
+  `pushurl`, `insteadOf` or `pushInsteadOf` key without a value is an
+  error for every remote; a remote whose name begins with `/` is no
+  remote. `No such remote` is the program's own error, no longer one that
+  poses as an exit of `git`. `doctor` checks the remote in the process.
+- A ref update made in the process that is refused is reported as
+  `cannot update the ref <name>: ...`, no longer as an exit of `git`; a
+  locked ref is still told apart from a remote that cannot be reached.
+- An object that is not found at once is looked for in the repository
+  opened anew, with the same configuration (what `git -c` hands down
+  included), at most once in a query.
 
 ### Setups that are now an error
 
@@ -97,17 +143,37 @@ now fails with `unsupported Git setup: ...` and names the setup:
   `hook.<name>.event` setting), for ref updates, which are not made;
 - a remote that only a legacy `remotes/<name>` or `branches/<name>` file
   defines, for remote URLs;
-- a tree nested deeper than 128 directories.
+- a tree nested deeper than 128 directories;
+- an ignore file the pattern parser would read otherwise than Git, with
+  the file and the line: one larger than 100 MiB (Git 2.45.3 and later
+  pass over it); a NUL byte in a line; a pattern of white space other
+  than spaces alone; 64 asterisks or more, or more groups of `**` than
+  the library follows; a bracket and a colon that name no set; with a Git
+  older than 2.52, two asterisks beside other text or more than two in a
+  row; where `core.ignoreCase` is true, an escaped letter or a backslash
+  at the end of a pattern, a class whose letters Git does not fold
+  (`[O]ther`, `[!X]`, a range from one case into the other, a named class
+  of letters) and a byte of a Latin-1 capital letter; and folded case in
+  a locale whose character set is neither UTF-8 nor the one of the C
+  locale;
+- with a Git older than 2.46, an empty URL of a remote, which those
+  releases keep as a URL where later ones clear the list;
+- a ref file that is a symbolic link to a name below `refs/`, which Git
+  reads as a symbolic ref (`core.preferSymlinkRefs`), for every read of
+  that ref;
+- a configured path in the home of another user (`~name/`), below
+  `%(prefix)/` or marked `:(optional)`, wherever it is read as a path
+  (`core.excludesFile` for ignore rules among them), where such a read
+  used to give the value as it stands or, once refused, count as a key
+  that is not set; and, for ignore rules, `core.worktree` that names
+  another work tree than the checkout.
 
 ### Known differences
 
 `docs/architecture.md`, "Known differences from `git`", lists what is read
-differently from `git` and left so. The ones most likely to be met: on a
-case-folding checkout (`core.ignoreCase`, the default on macOS) an ignore
-pattern with an escaped capital letter or a capital alone in a class is
-folded where Git does not fold it; a `packed-refs.lock` left behind refuses
-a ref update; and a ref update writes a reflog only where
-`core.logAllRefUpdates` begins one.
+differently from `git` and left so. The ones most likely to be met: a
+`packed-refs.lock` left behind refuses a ref update; and a ref update
+writes a reflog only where `core.logAllRefUpdates` begins one.
 
 ## [0.8.19] - 2026-12-12
 
