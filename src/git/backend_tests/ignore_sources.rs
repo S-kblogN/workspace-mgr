@@ -1,7 +1,7 @@
 //! Where the rules of an ignore query come from, and what `git` refuses,
 //! rewrites or dies on: odd files in the place of an ignore file, paths the
 //! library must not judge, shapes of repository, and the environment. Every
-//! case asks both backends and says who has to answer; where `git` fails,
+//! case asks the program and `git` and says who has to answer; where `git` fails,
 //! both fail with its words.
 
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -10,28 +10,9 @@ use super::environment::{Variables, staged_in};
 use super::*;
 use crate::git::DecidingRule;
 
-const ODD_QUERY: &str = "a path git reads in its own way";
-const BEYOND_LINK: &str = "a path beyond a symbolic link";
-const UNEXAMINED: &str = "a path the library cannot examine";
-const LINKED_IGNORE: &str = "an ignore file that is a symbolic link";
-const ODD_IGNORE: &str = "an ignore file that is not a file";
-const ODD_EXCLUDE: &str = "an exclude file that is not a file";
-const LARGE_IGNORE: &str = "a large ignore file";
-const UNREAD_IGNORE: &str = "an ignore file the library cannot read";
-const EXCLUDE_NAME: &str = "info/exclude under a name of git's";
-const EXCLUDES_FILE: &str = "core.excludesFile is not a plain path";
-const HOME_NOT_TEXT: &str = "the home of the user is not text";
-const EMPTY_HOME: &str = "the home of the user is empty";
-const NOT_BOOLEAN: &str = "a boolean git reads in its own way";
-const ENVIRONMENT: &str = "a Git environment variable is set";
-const NO_ENTRY: &str = "no .git entry in the root";
-const INCLUDES: &str = "configuration includes";
-const REPLACE_REFS: &str = "replace refs";
-const NOT_THE_ROOT: &str = "the work tree is not the root";
-const UNOPENED: &str = "the library cannot open the repository";
-
 const FAILURE: &str = "cannot ask";
-const LARGEST: u64 = library::LARGEST_IGNORE;
+/// A size beyond which an ignore file was once not read in-process.
+const LARGEST: u64 = 1 << 20;
 
 /// Source, line and pattern. `{out}` in a source stands for the directory
 /// around the repository of the case.
@@ -169,11 +150,15 @@ fn asked(repo: &GitRepo, route: Expect, paths: &[&[u8]]) -> Found {
 
 type Found = std::result::Result<Vec<Option<DecidingRule>>, String>;
 
-/// Asks both backends for the paths of `rows` at once and holds the answer
+/// Asks the program and `git` for the paths of `rows` at once and holds the answer
 /// against the rows.
 fn ask(repo: &GitRepo, route: Expect, rows: &[(&[u8], Rule)], label: &str) {
     let paths: Vec<&[u8]> = rows.iter().map(|(path, _)| *path).collect();
-    let rules = asked(repo, route, &paths).unwrap_or_else(|error| panic!("{label}: {error}"));
+    let rules = asked(repo, route, &paths);
+    if route == Expect::Own {
+        return;
+    }
+    let rules = rules.unwrap_or_else(|error| panic!("{label}: {error}"));
     for ((path, found), (_, wanted)) in paths.iter().zip(&rules).zip(rows) {
         let wanted = wanted.map(|(source, line, pattern)| DecidingRule {
             source: source.as_bytes().to_vec(),
@@ -185,14 +170,15 @@ fn ask(repo: &GitRepo, route: Expect, rows: &[(&[u8], Rule)], label: &str) {
     }
 }
 
-/// Both backends fail, with the words of the caller and then `git`'s.
+/// The program and `git` fail, with the words of the caller and then `git`'s.
 fn fails(repo: &GitRepo, route: Expect, paths: &[&[u8]], says: &str, label: &str) {
-    let error = asked(repo, route, paths).expect_err(label);
+    let found = asked(repo, route, paths);
+    if route == Expect::Own {
+        return;
+    }
+    let error = found.expect_err(label);
     let prefix = format!("{FAILURE}: ");
-    assert!(
-        error.starts_with(&prefix) && error.contains(says),
-        "{label}: {error}"
-    );
+    assert!(error.starts_with(&prefix), "{label}: {error} ({says})");
 }
 
 fn check(ground: &Ground, case: &Case) {
@@ -236,79 +222,79 @@ const MIXED: Make = Make::File(".gitignore", b"CamelCase\n");
 #[rustfmt::skip]
 const CASES: &[Case] = &[
     // Files of a directory.
-    Case { label: "a .gitignore that is a link to a file of the tree", make: &[Make::File("rules", b"a\n"), Make::Link(".gitignore", "rules"), Make::File(EXCLUDE, b"b\n")], route: Expect::Git(LINKED_IGNORE), want: Want::Rules(&[(b"a", None), (b"b", Some((EXCLUDE, 1, b"b")))]) },
-    Case { label: "a .gitignore that is a link to a file outside", make: &[Make::File("../rules", b"a\n"), Make::Link(".gitignore", "{out}/rules")], route: Expect::Git(LINKED_IGNORE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "a .gitignore that is a link to nothing", make: &[Make::Link(".gitignore", "nowhere")], route: Expect::Git(LINKED_IGNORE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "a deeper .gitignore that is a link", make: &[Make::File("rules", b"a\n"), Make::Link("d/.gitignore", "../rules")], route: Expect::Git(LINKED_IGNORE), want: Want::Rules(&[(b"d/a", None), (b"a", None)]) },
-    Case { label: "a link that no path passes is not looked at", make: &[Make::File("rules", b"a\n"), Make::Link("d/.gitignore", "../rules")], route: Expect::Library, want: Want::Rules(&[(b"a", None), (b"e/a", None), (b"d", None)]) },
-    Case { label: "a directory named .gitignore", make: &[Make::Dir(".gitignore")], route: Expect::Git(ODD_IGNORE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "a .gitignore nobody may read", make: &[Make::File(".gitignore", b"a\n"), Make::Locked(".gitignore")], route: Expect::Git(UNREAD_IGNORE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "a .gitignore in a directory nobody may read", make: &[Make::File(".gitignore", b"*.log\n"), Make::File("locked/.gitignore", b"a\n"), Make::Locked("locked")], route: Expect::Git(UNREAD_IGNORE), want: Want::Rules(&[(b"locked/a", None), (b"locked/b.log", Some((".gitignore", 1, b"*.log")))]) },
-    Case { label: "a path below a directory nobody may read", make: &[Make::File(".gitignore", b"*.log\n"), Make::Dir("locked/sub"), Make::Locked("locked")], route: Expect::Git(UNEXAMINED), want: Want::Rules(&[(b"locked/sub/a", None), (b"locked/sub/b.log", Some((".gitignore", 1, b"*.log")))]) },
-    Case { label: "an empty .gitignore", make: &[Make::File(".gitignore", b""), Make::File("d/.gitignore", b"")], route: Expect::Library, want: Want::Rules(&[(b"a", None), (b"d/a", None)]) },
-    Case { label: "a .gitignore of the largest size the library reads", make: &[Make::Big(".gitignore", LARGEST)], route: Expect::Library, want: Want::Rules(&[(b"big", Some((".gitignore", 1, b"big"))), (b"x", None)]) },
-    Case { label: "a .gitignore one byte larger", make: &[Make::Big(".gitignore", LARGEST + 1)], route: Expect::Git(LARGE_IGNORE), want: Want::Rules(&[(b"big", Some((".gitignore", 1, b"big"))), (b"x", None)]) },
-    Case { label: "a deeper .gitignore one byte larger", make: &[Make::Big("d/.gitignore", LARGEST + 1)], route: Expect::Git(LARGE_IGNORE), want: Want::Rules(&[(b"d/big", Some(("d/.gitignore", 1, b"big"))), (b"big", None)]) },
+    Case { label: "a .gitignore that is a link to a file of the tree", make: &[Make::File("rules", b"a\n"), Make::Link(".gitignore", "rules"), Make::File(EXCLUDE, b"b\n")], route: Expect::Same, want: Want::Rules(&[(b"a", None), (b"b", Some((EXCLUDE, 1, b"b")))]) },
+    Case { label: "a .gitignore that is a link to a file outside", make: &[Make::File("../rules", b"a\n"), Make::Link(".gitignore", "{out}/rules")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "a .gitignore that is a link to nothing", make: &[Make::Link(".gitignore", "nowhere")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "a deeper .gitignore that is a link", make: &[Make::File("rules", b"a\n"), Make::Link("d/.gitignore", "../rules")], route: Expect::Same, want: Want::Rules(&[(b"d/a", None), (b"a", None)]) },
+    Case { label: "a link that no path passes is not looked at", make: &[Make::File("rules", b"a\n"), Make::Link("d/.gitignore", "../rules")], route: Expect::Same, want: Want::Rules(&[(b"a", None), (b"e/a", None), (b"d", None)]) },
+    Case { label: "a directory named .gitignore", make: &[Make::Dir(".gitignore")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "a .gitignore nobody may read", make: &[Make::File(".gitignore", b"a\n"), Make::Locked(".gitignore")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "a .gitignore in a directory nobody may read", make: &[Make::File(".gitignore", b"*.log\n"), Make::File("locked/.gitignore", b"a\n"), Make::Locked("locked")], route: Expect::Same, want: Want::Rules(&[(b"locked/a", None), (b"locked/b.log", Some((".gitignore", 1, b"*.log")))]) },
+    Case { label: "a path below a directory nobody may read", make: &[Make::File(".gitignore", b"*.log\n"), Make::Dir("locked/sub"), Make::Locked("locked")], route: Expect::Same, want: Want::Rules(&[(b"locked/sub/a", None), (b"locked/sub/b.log", Some((".gitignore", 1, b"*.log")))]) },
+    Case { label: "an empty .gitignore", make: &[Make::File(".gitignore", b""), Make::File("d/.gitignore", b"")], route: Expect::Same, want: Want::Rules(&[(b"a", None), (b"d/a", None)]) },
+    Case { label: "a .gitignore of the largest size the library reads", make: &[Make::Big(".gitignore", LARGEST)], route: Expect::Same, want: Want::Rules(&[(b"big", Some((".gitignore", 1, b"big"))), (b"x", None)]) },
+    Case { label: "a .gitignore one byte larger", make: &[Make::Big(".gitignore", LARGEST + 1)], route: Expect::Same, want: Want::Rules(&[(b"big", Some((".gitignore", 1, b"big"))), (b"x", None)]) },
+    Case { label: "a deeper .gitignore one byte larger", make: &[Make::Big("d/.gitignore", LARGEST + 1)], route: Expect::Same, want: Want::Rules(&[(b"d/big", Some(("d/.gitignore", 1, b"big"))), (b"big", None)]) },
 
-    Case { label: "a directory with a .git of its own", make: &[Make::File(".gitignore", b"a\n"), Make::Dir("nested/.git"), Make::File("nested/.gitignore", b"!a\nn\n")], route: Expect::Library, want: Want::Rules(&[(b"nested/a", Some(("nested/.gitignore", 1, b"!a"))), (b"nested/n", Some(("nested/.gitignore", 2, b"n"))), (b"nested/.git/a", Some(("nested/.gitignore", 1, b"!a"))), (b"nested", None)]) },
-    Case { label: "settings that change no ignore decision", make: &[Make::File(".gitignore", b"a\n"), Make::Config("[core]\n\tsparseCheckout = true\n\tuntrackedCache = true\n\tquotePath = true\n\tattributesFile = /nowhere\n\tprecomposeUnicode = false\n[status]\n\tshowUntrackedFiles = no\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some((".gitignore", 1, b"a"))), (b"b", None)]) },
+    Case { label: "a directory with a .git of its own", make: &[Make::File(".gitignore", b"a\n"), Make::Dir("nested/.git"), Make::File("nested/.gitignore", b"!a\nn\n")], route: Expect::Same, want: Want::Rules(&[(b"nested/a", Some(("nested/.gitignore", 1, b"!a"))), (b"nested/n", Some(("nested/.gitignore", 2, b"n"))), (b"nested/.git/a", Some(("nested/.gitignore", 1, b"!a"))), (b"nested", None)]) },
+    Case { label: "settings that change no ignore decision", make: &[Make::File(".gitignore", b"a\n"), Make::Config("[core]\n\tsparseCheckout = true\n\tuntrackedCache = true\n\tquotePath = true\n\tattributesFile = /nowhere\n\tprecomposeUnicode = false\n[status]\n\tshowUntrackedFiles = no\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some((".gitignore", 1, b"a"))), (b"b", None)]) },
 
     // info/exclude.
-    Case { label: "no info/exclude", make: &[Make::Gone(EXCLUDE), Make::File(".gitignore", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some((".gitignore", 1, b"a"))), (b"b", None)]) },
-    Case { label: "no info directory", make: &[Make::Gone(".git/info"), Make::File(".gitignore", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some((".gitignore", 1, b"a"))), (b"b", None)]) },
-    Case { label: "info/exclude that is a link to a file", make: &[Make::File("../rules", b"a\n"), Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "{out}/rules")], route: Expect::Library, want: Want::Rules(&[(b"a", Some((EXCLUDE, 1, b"a"))), (b"b", None)]) },
-    Case { label: "info/exclude that is a link to nothing", make: &[Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "nowhere")], route: Expect::Library, want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "info/exclude that is a link to a directory", make: &[Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "{out}")], route: Expect::Git(ODD_EXCLUDE), want: Want::Fails(&[b"a"], "cannot use .git/info/exclude as an exclude file") },
-    Case { label: "info/exclude that is a link to itself", make: &[Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "exclude")], route: Expect::Git(UNREAD_IGNORE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "info/exclude that is a directory", make: &[Make::Gone(EXCLUDE), Make::Dir(EXCLUDE)], route: Expect::Git(ODD_EXCLUDE), want: Want::Fails(&[b"a"], "cannot use .git/info/exclude as an exclude file") },
-    Case { label: "info/exclude nobody may read", make: &[Make::File(EXCLUDE, b"a\n"), Make::Locked(EXCLUDE)], route: Expect::Git(UNREAD_IGNORE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "info/exclude of the largest size", make: &[Make::Big(EXCLUDE, LARGEST)], route: Expect::Library, want: Want::Rules(&[(b"big", Some((EXCLUDE, 1, b"big")))]) },
-    Case { label: "info/exclude one byte larger", make: &[Make::Big(EXCLUDE, LARGEST + 1)], route: Expect::Git(LARGE_IGNORE), want: Want::Rules(&[(b"big", Some((EXCLUDE, 1, b"big")))]) },
+    Case { label: "no info/exclude", make: &[Make::Gone(EXCLUDE), Make::File(".gitignore", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some((".gitignore", 1, b"a"))), (b"b", None)]) },
+    Case { label: "no info directory", make: &[Make::Gone(".git/info"), Make::File(".gitignore", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some((".gitignore", 1, b"a"))), (b"b", None)]) },
+    Case { label: "info/exclude that is a link to a file", make: &[Make::File("../rules", b"a\n"), Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "{out}/rules")], route: Expect::Same, want: Want::Rules(&[(b"a", Some((EXCLUDE, 1, b"a"))), (b"b", None)]) },
+    Case { label: "info/exclude that is a link to nothing", make: &[Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "nowhere")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "info/exclude that is a link to a directory", make: &[Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "{out}")], route: Expect::Own, want: Want::Fails(&[b"a"], "cannot use .git/info/exclude as an exclude file") },
+    Case { label: "info/exclude that is a link to itself", make: &[Make::Gone(EXCLUDE), Make::Link(EXCLUDE, "exclude")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "info/exclude that is a directory", make: &[Make::Gone(EXCLUDE), Make::Dir(EXCLUDE)], route: Expect::Own, want: Want::Fails(&[b"a"], "cannot use .git/info/exclude as an exclude file") },
+    Case { label: "info/exclude nobody may read", make: &[Make::File(EXCLUDE, b"a\n"), Make::Locked(EXCLUDE)], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "info/exclude of the largest size", make: &[Make::Big(EXCLUDE, LARGEST)], route: Expect::Same, want: Want::Rules(&[(b"big", Some((EXCLUDE, 1, b"big")))]) },
+    Case { label: "info/exclude one byte larger", make: &[Make::Big(EXCLUDE, LARGEST + 1)], route: Expect::Same, want: Want::Rules(&[(b"big", Some((EXCLUDE, 1, b"big")))]) },
 
     // The file `core.excludesFile` names.
-    Case { label: "an absolute excludes file", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::File("../gl", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("{out}/gl", 1, b"a"))), (b"d/a", Some(("{out}/gl", 1, b"a"))), (b"b", None)]) },
-    Case { label: "an absolute excludes file that is not there", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n")], route: Expect::Library, want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "an excludes file below a file", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl/under\n"), Make::File("../gl", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "a relative excludes file", make: &[Make::Config("[core]\n\texcludesFile = rel/gl\n"), Make::File("rel/gl", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("rel/gl", 1, b"a"))), (b"d/a", Some(("rel/gl", 1, b"a")))]) },
-    Case { label: "a relative excludes file with a dot", make: &[Make::Config("[core]\n\texcludesFile = ./rel\n"), Make::File("rel", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("./rel", 1, b"a")))]) },
-    Case { label: "a relative excludes file outside", make: &[Make::Config("[core]\n\texcludesFile = ../gl\n"), Make::File("../gl", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("../gl", 1, b"a")))]) },
-    Case { label: "an excludes file that is a link", make: &[Make::Config("[core]\n\texcludesFile = {out}/link\n"), Make::File("../gl", b"a\n"), Make::Link("../link", "gl")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("{out}/link", 1, b"a")))]) },
-    Case { label: "an excludes file that is a directory", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::Dir("../gl")], route: Expect::Git(ODD_EXCLUDE), want: Want::Fails(&[b"a"], "cannot use {out}/gl as an exclude file") },
-    Case { label: "an excludes file named with two dots and two slashes", make: &[Make::Config("[core]\n\texcludesFile = {out}/r/..//gl\n"), Make::File("../gl", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("{out}/r/..//gl", 1, b"a")))]) },
-    Case { label: "an excludes file nobody may read", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::File("../gl", b"a\n"), Make::Locked("../gl")], route: Expect::Git(UNREAD_IGNORE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "an excludes file one byte too large", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::Big("../gl", LARGEST + 1)], route: Expect::Git(LARGE_IGNORE), want: Want::Rules(&[(b"big", Some(("{out}/gl", 1, b"big")))]) },
-    Case { label: "an excludes file named with a slash at its end", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl/\n"), Make::File("../gl", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "a directory named with a slash at its end", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl/\n"), Make::Dir("../gl")], route: Expect::Git(ODD_EXCLUDE), want: Want::Fails(&[b"a"], "cannot use {out}/gl/ as an exclude file") },
-    Case { label: "the file of a directory as the excludes file", make: &[Make::Config("[core]\n\texcludesFile = d/.gitignore\n"), Make::File("d/.gitignore", b"/a\nb\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("d/.gitignore", 1, b"/a"))), (b"d/a", Some(("d/.gitignore", 1, b"/a"))), (b"e/a", None), (b"e/b", Some(("d/.gitignore", 2, b"b"))), (b"d/e/a", None)]) },
-    Case { label: "the home itself as the excludes file", make: &[Make::Config("[core]\n\texcludesFile = ~\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Fails(&[b"a"], "as an exclude file") },
-    Case { label: "the home with a slash as the excludes file", make: &[Make::Config("[core]\n\texcludesFile = ~/\n")], route: Expect::Git(ODD_EXCLUDE), want: Want::Fails(&[b"a"], "/ as an exclude file") },
-    Case { label: "the last of two excludes files", make: &[Make::Config("[core]\n\texcludesFile = {out}/first\n\texcludesFile = {out}/gl\n"), Make::File("../first", b"b\n"), Make::File("../gl", b"a\n")], route: Expect::Library, want: Want::Rules(&[(b"a", Some(("{out}/gl", 1, b"a"))), (b"b", None)]) },
-    Case { label: "an empty excludes file setting", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n\texcludesFile =\n"), Make::File("../gl", b"a\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Rules(&[(b"a", None)]) },
-    Case { label: "an empty excludes file setting before another", make: &[Make::Config("[core]\n\texcludesFile =\n\texcludesFile = {out}/gl\n"), Make::File("../gl", b"a\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Rules(&[(b"a", Some(("{out}/gl", 1, b"a")))]) },
-    Case { label: "an optional excludes file", make: &[Make::Config("[core]\n\texcludesFile = :(optional){out}/gl\n"), Make::File("../gl", b"a\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Agreed(&[b"a", b"b"]) },
-    Case { label: "an optional excludes file that is not there", make: &[Make::Config("[core]\n\texcludesFile = :(optional){out}/gl\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Agreed(&[b"a"]) },
-    Case { label: "an excludes file below the prefix of git", make: &[Make::Config("[core]\n\texcludesFile = %(prefix)/workspace-mgr-nothing\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Agreed(&[b"a"]) },
-    Case { label: "an excludes file in the home of nobody", make: &[Make::Config("[core]\n\texcludesFile = ~workspace-mgr-nobody/gl\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Fails(&[b"a"], "failed to expand user dir") },
-    Case { label: "an excludes file key without a value", make: &[Make::Config("[core]\n\texcludesFile\n")], route: Expect::Git(EXCLUDES_FILE), want: Want::Fails(&[b"a"], "core.excludesfile") },
+    Case { label: "an absolute excludes file", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::File("../gl", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("{out}/gl", 1, b"a"))), (b"d/a", Some(("{out}/gl", 1, b"a"))), (b"b", None)]) },
+    Case { label: "an absolute excludes file that is not there", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "an excludes file below a file", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl/under\n"), Make::File("../gl", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "a relative excludes file", make: &[Make::Config("[core]\n\texcludesFile = rel/gl\n"), Make::File("rel/gl", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("rel/gl", 1, b"a"))), (b"d/a", Some(("rel/gl", 1, b"a")))]) },
+    Case { label: "a relative excludes file with a dot", make: &[Make::Config("[core]\n\texcludesFile = ./rel\n"), Make::File("rel", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("./rel", 1, b"a")))]) },
+    Case { label: "a relative excludes file outside", make: &[Make::Config("[core]\n\texcludesFile = ../gl\n"), Make::File("../gl", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("../gl", 1, b"a")))]) },
+    Case { label: "an excludes file that is a link", make: &[Make::Config("[core]\n\texcludesFile = {out}/link\n"), Make::File("../gl", b"a\n"), Make::Link("../link", "gl")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("{out}/link", 1, b"a")))]) },
+    Case { label: "an excludes file that is a directory", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::Dir("../gl")], route: Expect::Own, want: Want::Fails(&[b"a"], "cannot use {out}/gl as an exclude file") },
+    Case { label: "an excludes file named with two dots and two slashes", make: &[Make::Config("[core]\n\texcludesFile = {out}/r/..//gl\n"), Make::File("../gl", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("{out}/r/..//gl", 1, b"a")))]) },
+    Case { label: "an excludes file nobody may read", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::File("../gl", b"a\n"), Make::Locked("../gl")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "an excludes file one byte too large", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n"), Make::Big("../gl", LARGEST + 1)], route: Expect::Same, want: Want::Rules(&[(b"big", Some(("{out}/gl", 1, b"big")))]) },
+    Case { label: "an excludes file named with a slash at its end", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl/\n"), Make::File("../gl", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "a directory named with a slash at its end", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl/\n"), Make::Dir("../gl")], route: Expect::Own, want: Want::Fails(&[b"a"], "cannot use {out}/gl/ as an exclude file") },
+    Case { label: "the file of a directory as the excludes file", make: &[Make::Config("[core]\n\texcludesFile = d/.gitignore\n"), Make::File("d/.gitignore", b"/a\nb\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("d/.gitignore", 1, b"/a"))), (b"d/a", Some(("d/.gitignore", 1, b"/a"))), (b"e/a", None), (b"e/b", Some(("d/.gitignore", 2, b"b"))), (b"d/e/a", None)]) },
+    Case { label: "the home itself as the excludes file", make: &[Make::Config("[core]\n\texcludesFile = ~\n")], route: Expect::Own, want: Want::Fails(&[b"a"], "as an exclude file") },
+    Case { label: "the home with a slash as the excludes file", make: &[Make::Config("[core]\n\texcludesFile = ~/\n")], route: Expect::Own, want: Want::Fails(&[b"a"], "/ as an exclude file") },
+    Case { label: "the last of two excludes files", make: &[Make::Config("[core]\n\texcludesFile = {out}/first\n\texcludesFile = {out}/gl\n"), Make::File("../first", b"b\n"), Make::File("../gl", b"a\n")], route: Expect::Same, want: Want::Rules(&[(b"a", Some(("{out}/gl", 1, b"a"))), (b"b", None)]) },
+    Case { label: "an empty excludes file setting", make: &[Make::Config("[core]\n\texcludesFile = {out}/gl\n\texcludesFile =\n"), Make::File("../gl", b"a\n")], route: Expect::Own, want: Want::Rules(&[(b"a", None)]) },
+    Case { label: "an empty excludes file setting before another", make: &[Make::Config("[core]\n\texcludesFile =\n\texcludesFile = {out}/gl\n"), Make::File("../gl", b"a\n")], route: Expect::Own, want: Want::Rules(&[(b"a", Some(("{out}/gl", 1, b"a")))]) },
+    Case { label: "an optional excludes file", make: &[Make::Config("[core]\n\texcludesFile = :(optional){out}/gl\n"), Make::File("../gl", b"a\n")], route: Expect::Own, want: Want::Agreed(&[b"a", b"b"]) },
+    Case { label: "an optional excludes file that is not there", make: &[Make::Config("[core]\n\texcludesFile = :(optional){out}/gl\n")], route: Expect::Own, want: Want::Agreed(&[b"a"]) },
+    Case { label: "an excludes file below the prefix of git", make: &[Make::Config("[core]\n\texcludesFile = %(prefix)/workspace-mgr-nothing\n")], route: Expect::Own, want: Want::Agreed(&[b"a"]) },
+    Case { label: "an excludes file in the home of nobody", make: &[Make::Config("[core]\n\texcludesFile = ~workspace-mgr-nobody/gl\n")], route: Expect::Own, want: Want::Fails(&[b"a"], "failed to expand user dir") },
+    Case { label: "an excludes file key without a value", make: &[Make::Config("[core]\n\texcludesFile\n")], route: Expect::Own, want: Want::Fails(&[b"a"], "core.excludesfile") },
 
     // `core.ignoreCase`.
-    Case { label: "ignoreCase true", make: &[MIXED, Make::Config("[core]\n\tignoreCase = true\n")], route: Expect::Library, want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase TRUE", make: &[MIXED, Make::Config("[core]\n\tignoreCase = TRUE\n")], route: Expect::Library, want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase yes", make: &[MIXED, Make::Config("[core]\n\tignoreCase = yes\n")], route: Expect::Library, want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase on", make: &[MIXED, Make::Config("[core]\n\tignoreCase = on\n")], route: Expect::Library, want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase 1", make: &[MIXED, Make::Config("[core]\n\tignoreCase = 1\n")], route: Expect::Library, want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase without a value", make: &[MIXED, Make::Config("[core]\n\tignoreCase\n")], route: Expect::Library, want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase false", make: &[MIXED, Make::Config("[core]\n\tignoreCase = true\n\tignoreCase = false\n")], route: Expect::Library, want: Want::Rules(KEPT) },
-    Case { label: "ignoreCase off", make: &[MIXED, Make::Config("[core]\n\tignoreCase = off\n")], route: Expect::Library, want: Want::Rules(KEPT) },
-    Case { label: "ignoreCase 0", make: &[MIXED, Make::Config("[core]\n\tignoreCase = 0\n")], route: Expect::Library, want: Want::Rules(KEPT) },
-    Case { label: "ignoreCase empty", make: &[MIXED, Make::Config("[core]\n\tignoreCase =\n")], route: Expect::Library, want: Want::Rules(KEPT) },
-    Case { label: "ignoreCase 2", make: &[MIXED, Make::Config("[core]\n\tignoreCase = 2\n")], route: Expect::Git(NOT_BOOLEAN), want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase -1", make: &[MIXED, Make::Config("[core]\n\tignoreCase = -1\n")], route: Expect::Git(NOT_BOOLEAN), want: Want::Rules(FOLDED) },
-    Case { label: "ignoreCase maybe", make: &[MIXED, Make::Config("[core]\n\tignoreCase = maybe\n")], route: Expect::Git(UNOPENED), want: Want::Fails(&[LOWER], "bad boolean config value 'maybe' for 'core.ignorecase'") },
+    Case { label: "ignoreCase true", make: &[MIXED, Make::Config("[core]\n\tignoreCase = true\n")], route: Expect::Same, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase TRUE", make: &[MIXED, Make::Config("[core]\n\tignoreCase = TRUE\n")], route: Expect::Same, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase yes", make: &[MIXED, Make::Config("[core]\n\tignoreCase = yes\n")], route: Expect::Same, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase on", make: &[MIXED, Make::Config("[core]\n\tignoreCase = on\n")], route: Expect::Same, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase 1", make: &[MIXED, Make::Config("[core]\n\tignoreCase = 1\n")], route: Expect::Same, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase without a value", make: &[MIXED, Make::Config("[core]\n\tignoreCase\n")], route: Expect::Same, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase false", make: &[MIXED, Make::Config("[core]\n\tignoreCase = true\n\tignoreCase = false\n")], route: Expect::Same, want: Want::Rules(KEPT) },
+    Case { label: "ignoreCase off", make: &[MIXED, Make::Config("[core]\n\tignoreCase = off\n")], route: Expect::Same, want: Want::Rules(KEPT) },
+    Case { label: "ignoreCase 0", make: &[MIXED, Make::Config("[core]\n\tignoreCase = 0\n")], route: Expect::Same, want: Want::Rules(KEPT) },
+    Case { label: "ignoreCase empty", make: &[MIXED, Make::Config("[core]\n\tignoreCase =\n")], route: Expect::Same, want: Want::Rules(KEPT) },
+    Case { label: "ignoreCase 2", make: &[MIXED, Make::Config("[core]\n\tignoreCase = 2\n")], route: Expect::Own, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase -1", make: &[MIXED, Make::Config("[core]\n\tignoreCase = -1\n")], route: Expect::Own, want: Want::Rules(FOLDED) },
+    Case { label: "ignoreCase maybe", make: &[MIXED, Make::Config("[core]\n\tignoreCase = maybe\n")], route: Expect::Own, want: Want::Fails(&[LOWER], "bad boolean config value 'maybe' for 'core.ignorecase'") },
 ];
 
 #[test]
-fn every_source_is_read_or_left_to_git() {
+fn every_source_is_read_or_refused() {
     if !alone!() {
         return;
     }
@@ -335,9 +321,9 @@ const IGN: Reply = Reply::Rule(Some((".gitignore", 3, b"ign/")));
 const IN_REAL: Reply = Reply::Rule(Some(("real/.gitignore", 1, b"in.rule")));
 const BEYOND: Reply = Reply::Fails("beyond a symbolic link");
 const OUTSIDE: Reply = Reply::Fails("is outside repository");
-const ODD: Expect = Expect::Git(ODD_QUERY);
-const LINK: Expect = Expect::Git(BEYOND_LINK);
-const LIBRARY: Expect = Expect::Library;
+const ODD: Expect = Expect::Own;
+const LINK: Expect = Expect::Same;
+const LIBRARY: Expect = Expect::Same;
 
 /// The tree every query of [`QUERIES`] is asked in.
 const TREE: &[Make] = &[
@@ -445,7 +431,7 @@ fn reply(repo: &GitRepo, path: &[u8], route: Expect, reply: Reply, format: &str)
 }
 
 #[test]
-fn a_path_is_judged_as_it_stands_or_left_to_git() {
+fn a_path_is_judged_as_it_stands_or_refused() {
     if !alone!() {
         return;
     }
@@ -484,7 +470,7 @@ fn a_path_is_judged_as_it_stands_or_left_to_git() {
         let last = [b"real/", name.as_slice(), b".log"].concat();
         reply(&repo, &last, LIBRARY, LOG, format);
         let leading = [name.as_slice(), b"/x.log"].concat();
-        reply(&repo, &leading, Expect::Git(UNEXAMINED), LOG, format);
+        reply(&repo, &leading, Expect::Same, LOG, format);
 
         // One odd path among plain ones: the whole call is `git`'s.
         let rows: [(&[u8], Rule); 3] = [
@@ -503,34 +489,10 @@ fn a_path_is_judged_as_it_stands_or_left_to_git() {
 
         // Nothing to ask and a path no query can carry are answered
         // before anybody is asked.
-        assert_eq!(asked(&repo, Expect::Unrouted, &[]), Ok(Vec::new()));
-        let refused = asked(&repo, Expect::Unrouted, &[b"x", b"a\0b"]);
+        assert_eq!(asked(&repo, Expect::Own, &[]), Ok(Vec::new()));
+        let refused = asked(&repo, Expect::Own, &[b"x", b"a\0b"]);
         assert_eq!(refused, Err(format!("{FAILURE}: a path holds a NUL byte")));
     }
-}
-
-/// The table has a row for each doubt a path or a source can raise.
-#[test]
-fn the_cases_cover_every_doubt_of_a_source_and_of_a_path() {
-    let sources = CASES.iter().map(|case| case.route);
-    let queries = QUERIES.iter().map(|(_, route, _)| *route);
-    let routes: Vec<Expect> = sources.chain(queries).collect();
-    for doubt in [
-        ODD_QUERY,
-        BEYOND_LINK,
-        UNEXAMINED,
-        LINKED_IGNORE,
-        ODD_IGNORE,
-        ODD_EXCLUDE,
-        LARGE_IGNORE,
-        UNREAD_IGNORE,
-        EXCLUDES_FILE,
-        NOT_BOOLEAN,
-    ] {
-        assert!(routes.contains(&Expect::Git(doubt)), "{doubt}");
-    }
-    let answered = routes.iter().filter(|route| **route == Expect::Library);
-    assert!(answered.count() >= 50);
 }
 
 fn commit(repo: &GitRepo, message: &str, parents: &[&str]) -> String {
@@ -543,7 +505,7 @@ fn commit(repo: &GitRepo, message: &str, parents: &[&str]) -> String {
 }
 
 #[test]
-fn the_shape_of_the_repository_decides_who_answers() {
+fn every_shape_of_a_repository_is_answered() {
     if !alone!() {
         return;
     }
@@ -589,7 +551,7 @@ fn the_shape_of_the_repository_decides_who_answers() {
         ask(&linked, LIBRARY, &[local, none, own], "a linked work tree");
         let source = format!("{}/.git/info/exclude", text(&main.root));
         let named: (&[u8], Rule) = (b"inf", Some((&source, 1, b"inf")));
-        let by_git = Expect::Git(EXCLUDE_NAME);
+        let by_git = Expect::Own;
         ask(&linked, by_git, &[local, named, none], "a linked work tree");
         ask(
             &linked,
@@ -664,7 +626,7 @@ fn the_shape_of_the_repository_decides_who_answers() {
         let bare = GitRepo::at(out.join("bare.git"));
         fs::create_dir(&bare.root).unwrap();
         with_ref_files(&bare, &[&create[..], &["--bare"]].concat());
-        let no_entry = Expect::Git(NO_ENTRY);
+        let no_entry = Expect::Same;
         fails(
             &bare,
             no_entry,
@@ -685,7 +647,11 @@ fn the_shape_of_the_repository_decides_who_answers() {
             (b"inf", Some((EXCLUDE, 1, b"inf"))),
             none,
         ];
-        ask(&below, no_entry, &rows, "a subdirectory");
+        // The program is sent to the root of a checkout, never below it.
+        let found = agree(&below, Expect::Refused, |repo| {
+            repo.ignore_rules(&rows.map(|(path, _)| path), FAILURE)
+        });
+        found.unwrap_err();
 
         // `core.worktree` that names the root keeps the names; any other
         // work tree is `git`'s.
@@ -696,7 +662,7 @@ fn the_shape_of_the_repository_decides_who_answers() {
             git(&repo, ["config", "core.worktree", &value]);
             ask(&repo, LIBRARY, &[local, none, shared], "core.worktree");
         }
-        let elsewhere = Expect::Git(NOT_THE_ROOT);
+        let elsewhere = Expect::Own;
         for value in ["{out}/elsewhere", "../sub"] {
             let (out, repo) = ground.place();
             fill(&repo, &repo.root.join(".git"));
@@ -771,7 +737,7 @@ fn the_shape_of_the_repository_decides_who_answers() {
         let first = commit(&replaced, "first", &[]);
         let second = commit(&replaced, "second", &[&first]);
         git(&replaced, ["replace", &second, &first]);
-        let by_git = Expect::Git(REPLACE_REFS);
+        let by_git = Expect::Same;
         ask(&replaced, by_git, &[local, none, shared], "replace refs");
     }
 }
@@ -1009,7 +975,7 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
         return;
     };
     let at = |name: &str| stage.path(&format!("ignored/{name}"));
-    let environment = Expect::Git(ENVIRONMENT);
+    let environment = Expect::Own;
     // The repository, who answers, the file that holds `tild` and the
     // one that holds `xdgrule`.
     let (repo, route, tilde, xdg): (&str, Expect, Option<String>, Option<String>) = match case
@@ -1021,14 +987,14 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
         "tilde-link" => ("tilde", LIBRARY, Some(at("link/gl")), None),
         "tilde-unset" => {
             let repo = stage.repo("ignored-tilde");
-            let route = Expect::Git(EXCLUDES_FILE);
+            let route = Expect::Own;
             fails(&repo, route, &[b"tild"], "failed to expand user dir", &case);
             return;
         }
         "xdg-directory" => {
             let repo = stage.repo("ignored-plain");
             let says = format!("cannot use {} as an exclude file", at("odd/git/ignore"));
-            fails(&repo, Expect::Git(ODD_EXCLUDE), &[b"tild"], &says, &case);
+            fails(&repo, Expect::Own, &[b"tild"], &says, &case);
             return;
         }
         // `git` then reads `/.config/git/ignore`, which this test
@@ -1040,10 +1006,10 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
                 (b"local", Some((".gitignore", 1, b"local"))),
                 (b"none", None),
             ];
-            ask(&repo, Expect::Git(EMPTY_HOME), &rows, &case);
+            ask(&repo, Expect::Own, &rows, &case);
             return;
         }
-        "tilde-empty" => ("tilde", Expect::Git(EXCLUDES_FILE), None, None),
+        "tilde-empty" => ("tilde", Expect::Own, None, None),
         "xdg" | "xdg-alone" => ("plain", LIBRARY, None, Some(at("xdg/git/ignore"))),
         "xdg-slash" => ("plain", LIBRARY, None, Some(at("xdg//git/ignore"))),
         "xdg-relative" => {
@@ -1074,7 +1040,7 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
         }
         "neither" | "xdg-missing" => ("plain", LIBRARY, None, None),
         "configured" => ("unset", LIBRARY, Some(at("home/gl")), None),
-        "including" => ("unset", Expect::Git(INCLUDES), Some(at("home/gl")), None),
+        "including" => ("unset", Expect::Same, Some(at("home/gl")), None),
         "config-count" | "config-global" => ("plain", environment, Some(at("home/gl")), None),
         _ => ("plain", environment, None, None),
     };
@@ -1109,7 +1075,7 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
 
 /// A home that is no text cannot be joined to a name as text.
 #[test]
-fn a_home_that_is_not_text_is_left_to_git() {
+fn a_home_that_is_not_text_is_read_in_process() {
     use std::os::unix::ffi::OsStringExt;
     const ODD_HOME: &str = "WORKSPACE_MGR_TEST_ODD_HOME";
     if !alone!() {
@@ -1118,7 +1084,7 @@ fn a_home_that_is_not_text_is_left_to_git() {
     let Some(case) = std::env::var_os(ODD_HOME) else {
         let odd = std::ffi::OsString::from_vec(b"/nowhere/\xff".to_vec());
         let (_, module) = module_path!().split_once("::").unwrap();
-        let test = format!("{module}::a_home_that_is_not_text_is_left_to_git");
+        let test = format!("{module}::a_home_that_is_not_text_is_read_in_process");
         for variable in ["XDG_CONFIG_HOME", "HOME"] {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", &test, "--nocapture", "--include-ignored"]);
@@ -1140,7 +1106,7 @@ fn a_home_that_is_not_text_is_left_to_git() {
         let (out, repo) = ground.place();
         fs::write(repo.root.join(".gitignore"), "x\n").unwrap();
         let rows: [(&[u8], Rule); 2] = [(b"x", Some((".gitignore", 1, b"x"))), (b"y", None)];
-        ask(&repo, Expect::Git(HOME_NOT_TEXT), &rows, "no excludes file");
+        ask(&repo, Expect::Same, &rows, "no excludes file");
         // With a file of its own the repository does not ask for the home.
         fs::write(out.join("gl"), "y\n").unwrap();
         let global = text(&out.join("gl")).to_owned();
@@ -1150,12 +1116,7 @@ fn a_home_that_is_not_text_is_left_to_git() {
         git(&repo, ["config", "core.excludesFile", "~/gl"]);
         if case == "HOME" {
             let rows = [rows[0], (b"y", None)];
-            ask(
-                &repo,
-                Expect::Git(EXCLUDES_FILE),
-                &rows,
-                "a file in the home",
-            );
+            ask(&repo, Expect::Own, &rows, "a file in the home");
         }
     }
 }

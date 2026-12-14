@@ -521,15 +521,17 @@ fn a_git_older_than_the_minimum_is_one_reported_check_and_one_clear_error() {
         "{detail}"
     );
 
-    for args in [&["setup"][..], &["task", "list"][..]] {
-        let output = workspace_env_unchecked(temp.path(), args, &[("PATH", path)]);
-        assert!(!output.status.success(), "{args:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(refusal), "{args:?}: {stderr}");
-        assert!(
-            stderr.contains("Upgrade Git and retry."),
-            "{args:?}: {stderr}"
-        );
-    }
+    let output = workspace_env_unchecked(temp.path(), ["setup"], &[("PATH", path)]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(refusal), "{stderr}");
+    assert!(stderr.contains("Upgrade Git and retry."), "{stderr}");
+
+    // Finding the repository is done in the process, so a command outside
+    // one fails on that before it would start Git at all.
+    let output = workspace_env_unchecked(temp.path(), ["task", "list"], &[("PATH", path)]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not inside a Git repository"), "{stderr}");
     assert!(!marker.exists(), "an unsupported Git was asked to work");
 }

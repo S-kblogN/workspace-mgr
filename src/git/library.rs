@@ -1,42 +1,88 @@
-//! Local read-only queries answered by the Git library instead of a `git`
-//! process. A body here returns a value only when it is the one `git` would
-//! print; everything else is a [`Doubt`], and the caller then runs `git`.
+//! The local Git queries workspace-mgr answers in-process, with the Git
+//! library, instead of starting a `git` process. Each query here has this
+//! one body: there is no `git` to fall back on. What the library cannot
+//! answer rightly is an error that names the setup, and a query that could
+//! not be answered rightly for ordinary repositories is not here at all but
+//! runs `git` in `git.rs`.
 //!
 //! A repository is opened for one call and dropped with it, as a `git`
 //! process would be: no handle is kept, so nothing read here can be stale and
-//! nothing is shared between threads.
+//! nothing is shared between threads. The library reads the configuration
+//! as `git` does: the files of the system, of the user and of the
+//! repository, their includes, and the environment.
 
-use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
 
-use super::facts::{Facts, IgnoreSettings, Reads};
+use super::facts::{Facts, IgnoreSettings};
+use crate::error::{Error, Result};
 
-/// Why the library does not answer. It is never shown to the user: the answer
-/// and any error then come from `git`.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Doubt(pub(super) &'static str);
+/// How the error for a setup the library does not handle starts.
+pub(super) const UNSUPPORTED: &str = "unsupported Git setup: ";
 
-impl<E: std::error::Error> From<E> for Doubt {
-    fn from(_: E) -> Self {
-        Self("the library reported an error")
-    }
+/// The error for a repository set up in a way these in-process queries do
+/// not handle. It names the setup, so that the user can change it.
+pub(super) fn unsupported<T>(setup: impl std::fmt::Display) -> Result<T> {
+    Err(Error::message(format!(
+        "{UNSUPPORTED}{setup}; workspace-mgr reads Git repositories in-process and does not handle this"
+    )))
 }
 
-pub(super) type Answer<T> = Result<T, Doubt>;
+/// The settings of `GIT_CONFIG_PARAMETERS`, each as `key=value` or as a
+/// key alone: words in single quotes, as `git` writes them.
+fn config_parameters(handed: &str) -> Vec<String> {
+    let mut settings = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut begun) = (false, false);
+    let mut characters = handed.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\'' => {
+                quoted = !quoted;
+                begun = true;
+            }
+            '\\' if !quoted => {
+                word.extend(characters.next());
+                begun = true;
+            }
+            character if !quoted && character.is_whitespace() => {
+                if begun {
+                    settings.push(std::mem::take(&mut word));
+                }
+                begun = false;
+            }
+            character => {
+                word.push(character);
+                begun = true;
+            }
+        }
+    }
+    if begun {
+        settings.push(word);
+    }
+    settings
+}
 
-fn doubt<T>(reason: &'static str) -> Answer<T> {
-    Err(Doubt(reason))
+fn failed<T>(text: impl Into<String>) -> Result<T> {
+    Err(Error::message(text))
+}
+
+/// Turns an error of the library into one of this crate.
+pub(super) trait Lib<T> {
+    fn lib(self) -> Result<T>;
+}
+
+impl<T, E: std::fmt::Display> Lib<T> for std::result::Result<T, E> {
+    fn lib(self) -> Result<T> {
+        self.map_err(|error| Error::message(format!("Git library: {error}")))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
-    /// Objects are read as `git` shows them, so a repository with replace
-    /// refs is left to `git`.
+    /// Objects are read as `git` shows them, through replace refs.
     Replaced,
     /// Objects are read as stored, as with `git --no-replace-objects`.
     Unreplaced,
@@ -45,205 +91,112 @@ pub(super) enum Purpose {
 pub(super) struct Repo {
     inner: gix::Repository,
     root: PathBuf,
-    /// Why a pack did not pass [`packs_are_sound`], once that was asked.
-    packs_unsound: OnceCell<Option<&'static str>>,
-    /// The packed refs as this call last read them.
-    packed: RefCell<Option<Rc<Packed>>>,
-    /// Orders the reads of ref files within this call.
-    clock: Cell<u64>,
-    /// When each name was first found to have no loose file.
-    missed: RefCell<HashMap<String, u64>>,
-    /// Whether an answer needs the repository to have no replace ref.
-    replaced: bool,
+    facts: OnceCell<Facts>,
+    /// The commits at which a shallow history ends, once they were asked
+    /// for.
+    shallow: OnceCell<HashSet<gix::ObjectId>>,
 }
 
-/// Variables that cannot change what a read answers. Any other `GIT_` name,
-/// also one this list has never heard of, leaves the query to `git`: the
-/// library reads none of them.
-const HARMLESS_PREFIXES: &[&str] = &[
-    "GIT_TRACE",
-    "GIT_AUTHOR_",
-    "GIT_COMMITTER_",
-    "GIT_SSH",
-    "GIT_HTTP_",
-    "GIT_SSL_",
+/// The extensions of a repository these queries read rightly.
+const EXTENSIONS: &[&str] = &[
+    "noop",
+    "preciousobjects",
+    "objectformat",
+    "refstorage",
+    "worktreeconfig",
+    "partialclone",
+    "relativeworktrees",
 ];
-const HARMLESS: &[&str] = &[
-    "GIT_ASKPASS",
-    "GIT_TERMINAL_PROMPT",
-    "GIT_EDITOR",
-    "GIT_SEQUENCE_EDITOR",
-    "GIT_PAGER",
-    "GIT_CURL_VERBOSE",
-    "GIT_PROGRESS_DELAY",
-    "GIT_FLUSH",
-    "GIT_OPTIONAL_LOCKS",
-    "GIT_DEFAULT_HASH",
-    "GIT_DEFAULT_REF_FORMAT",
-];
-
-/// The size from which `git` itself treats a file as big
-/// (`core.bigFileThreshold`).
-const LARGEST_OBJECT: usize = 512 * 1024 * 1024;
-
-const ENVIRONMENT: &str = "a Git environment variable is set";
-
-fn unsupported_variable(names: impl Iterator<Item = OsString>) -> Option<&'static str> {
-    for name in names {
-        let harmless = match name.to_str() {
-            Some(name) => {
-                !name.starts_with("GIT_")
-                    || HARMLESS.contains(&name)
-                    || HARMLESS_PREFIXES
-                        .iter()
-                        .any(|prefix| name.starts_with(prefix))
-            }
-            None => !name.as_encoded_bytes().starts_with(b"GIT_"),
-        };
-        if !harmless {
-            return Some(ENVIRONMENT);
-        }
-    }
-    None
-}
-
-/// The verdict on this process's environment, which it never changes.
-pub(super) fn environment() -> Option<&'static str> {
-    static VERDICT: OnceLock<Option<&'static str>> = OnceLock::new();
-    *VERDICT.get_or_init(|| unsupported_variable(std::env::vars_os().map(|(name, _)| name)))
-}
 
 impl Repo {
-    /// Opens the checkout at `root` reading only the repository's own
-    /// configuration. Whatever `git` would take from elsewhere, or would
-    /// treat in a way the library does not, is a doubt.
-    pub(super) fn open(root: &Path, purpose: Purpose) -> Answer<Self> {
-        if let Some(reason) = environment() {
-            return doubt(reason);
+    /// Opens the checkout at `root` with the configuration `git` would
+    /// read for it.
+    pub(super) fn open(root: &Path, purpose: Purpose) -> Result<Self> {
+        // What `git -c` hands to the commands it starts, a hook or an
+        // alias among them.
+        let handed = std::env::var("GIT_CONFIG_PARAMETERS").unwrap_or_default();
+        let options = gix::open::Options::default().cli_overrides(config_parameters(&handed));
+        let mut inner = gix::open_opts(root, options).map_err(|error| {
+            Error::message(format!(
+                "cannot open the Git repository at {}: {error}",
+                root.display()
+            ))
+        })?;
+        if purpose == Purpose::Unreplaced {
+            inner.objects.ignore_replacements = true;
         }
-        // Every `git` gets the root as text, and fails for another one.
-        if root.to_str().is_none() {
-            return doubt("the root is not text");
-        }
-        // Without it `git` searches upwards, or is in a bare repository
-        // where `safe.bareRepository` decides.
-        let entry = root.join(".git");
-        let Ok(entry_kind) = entry.metadata() else {
-            return doubt("no .git entry in the root");
-        };
-        // The index of a damaged pack can name a place where the library
-        // reads any size at all for an object, and it would fill that much
-        // memory before it finds out. Larger objects are left to `git`.
-        let limit = format!("gitoxide.objects.allocLimit={LARGEST_OBJECT}");
-        let Ok(mut inner) = gix::open::Options::isolated()
-            .strict_config(true)
-            .config_overrides([limit])
-            .open(root)
-        else {
-            return doubt("the library cannot open the repository");
-        };
-        if !is_root(inner.workdir(), root) {
-            return doubt("the work tree is not the root");
-        }
-        // `git` refuses a repository of another user unless `safe.directory`
-        // names it, and that key is not in the repository's own file.
-        let owned =
-            |path: &Path| gix::sec::identity::is_path_owned_by_current_user(path).unwrap_or(false);
-        if inner.git_dir_trust() != gix::sec::Trust::Full
-            || !owned(root)
-            || (entry_kind.is_file() && !owned(&entry))
-        {
-            return doubt("ownership");
-        }
-        check_config(&inner)?;
-        // `git` takes a directory for a repository only when its `HEAD`
-        // names a ref below `refs/` or holds an id; the library opens it
-        // whatever `HEAD` holds.
-        let head = inner.git_dir().join("HEAD");
-        let content = match head.symlink_metadata() {
-            Ok(entry) if entry.is_file() => std::fs::read(&head).ok(),
-            _ => None,
-        };
-        let hex = inner.object_hash().len_in_hex();
-        match content.and_then(|content| parse_loose(&content, hex)) {
-            Some(Loose::Id(_)) => {}
-            Some(Loose::Symbolic(target)) if target.starts_with("refs/") => {}
-            _ => return doubt("HEAD is not one the library vouches for"),
-        }
-        let common = inner.common_dir();
-        if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
-            return doubt("no objects or no refs directory");
-        }
-        if !matches!(common.join("reftable").try_exists(), Ok(false)) {
-            return doubt("reftable directory");
-        }
-        if !matches!(common.join("info/grafts").try_exists(), Ok(false)) {
-            return doubt("grafts file");
-        }
-        shallow_file_is_sound(&common.join("shallow"), hex)?;
-        // `git` follows a chain of alternates for a few stores only and
-        // reads the file of a borrowed store by rules of its own. One
-        // level is read alike.
-        if !matches!(
-            common.join("objects/info/alternates").try_exists(),
-            Ok(false)
-        ) {
-            for store in inner.objects.store_ref().alternate_db_paths()? {
-                if !matches!(store.join("info/alternates").try_exists(), Ok(false)) {
-                    return doubt("nested alternates");
-                }
-            }
-        }
-        // The library's own list of replace refs is read in an order that
-        // can miss one while `git` packs the refs, so it is never used.
-        inner.objects.ignore_replacements = true;
+        // `GIT_NAMESPACE` moves the refs a transfer shows, not the ones
+        // `git rev-parse` or `git update-ref` name.
+        inner.refs.namespace = None;
         let repo = Self {
             inner,
             root: root.to_path_buf(),
-            packs_unsound: OnceCell::new(),
-            packed: RefCell::new(None),
-            clock: Cell::new(0),
-            missed: RefCell::new(HashMap::new()),
-            replaced: purpose == Purpose::Replaced,
+            facts: OnceCell::new(),
+            shallow: OnceCell::new(),
         };
-        // Without a replace ref `core.useReplaceRefs`, wherever it is set,
-        // changes nothing. Replace refs are looked for as `git` reads refs,
-        // the loose files first and the packed file after them:
-        // `git pack-refs` writes the packed file before it removes the
-        // loose ones, so in this order a ref that exists is found.
-        if repo.replaced {
-            match std::fs::read_dir(repo.inner.common_dir().join("refs/replace")) {
-                Ok(mut entries) => {
-                    if entries.next().is_some() {
-                        return doubt(REPLACE_REFS);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return doubt(REPLACE_REFS),
-            }
-        }
+        repo.is_supported()?;
         Ok(repo)
     }
 
-    /// The second half of the look for replace refs, to be passed before an
-    /// object is read and before an answer leaves: no packed ref is one.
-    /// Any reading of the packed refs in this call came after the look at
-    /// the loose files.
-    pub(super) fn no_replace_refs(&self) -> Answer<()> {
-        if self.replaced && self.packed_since(0)?.replace {
-            return doubt(REPLACE_REFS);
+    /// Refuses the setups the library reads differently from `git`: a
+    /// repository format or extension it does not know, refs kept in a
+    /// reftable, and an environment that sends `git` to another repository
+    /// than the one opened.
+    fn is_supported(&self) -> Result<()> {
+        let facts = self.facts();
+        let text = |key: &str| facts.text(key).ok().flatten();
+        let version = text("core.repositoryformatversion");
+        let version = version.as_deref().map(str::trim).unwrap_or("0");
+        if !matches!(version, "0" | "1") {
+            return unsupported(format!("repository format version {version}"));
+        }
+        for name in facts.variables("extensions") {
+            if !EXTENSIONS.contains(&name.as_str()) {
+                return unsupported(format!("the repository extension `{name}`"));
+            }
+        }
+        let storage = text("extensions.refstorage");
+        let in_files = storage
+            .as_deref()
+            .is_none_or(|storage| storage.eq_ignore_ascii_case("files"));
+        if !in_files || self.inner.common_dir().join("reftable").is_dir() {
+            return unsupported("refs stored in a reftable (extensions.refStorage)");
+        }
+        for variable in ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] {
+            if std::env::var_os(variable).is_some_and(|value| !value.is_empty()) {
+                return unsupported(format!(
+                    "{variable} is set, which places objects outside the repository"
+                ));
+            }
+        }
+        let real = |path: &Path| path.canonicalize().ok();
+        for (variable, opened) in [
+            ("GIT_DIR", Some(self.inner.git_dir())),
+            ("GIT_COMMON_DIR", Some(self.inner.common_dir())),
+            // The library takes the variable for the work tree itself.
+            ("GIT_WORK_TREE", Some(self.root.as_path())),
+        ] {
+            let Some(named) = std::env::var_os(variable).filter(|value| !value.is_empty()) else {
+                continue;
+            };
+            // `git` reads a relative one from the directory it runs in.
+            let named = self.root.join(named);
+            if opened
+                .and_then(real)
+                .is_none_or(|opened| Some(opened) != real(&named))
+            {
+                return unsupported(format!(
+                    "{variable} names {}, which is not the repository at {}",
+                    named.display(),
+                    self.root.display()
+                ));
+            }
         }
         Ok(())
     }
 
-    /// The configuration files of this repository that `git` reads.
-    pub(super) fn config_files(&self) -> Vec<PathBuf> {
-        let (own, common) = (self.inner.git_dir(), self.inner.common_dir());
-        vec![
-            common.join("config"),
-            common.join("config.worktree"),
-            own.join("config.worktree"),
-        ]
+    pub(super) fn facts(&self) -> &Facts {
+        self.facts.get_or_init(|| Facts::of(&self.inner))
     }
 
     /// The directory the repository shares with its linked checkouts.
@@ -251,54 +204,29 @@ impl Repo {
         self.inner.common_dir()
     }
 
-    pub(super) fn hex_length(&self) -> usize {
+    fn hex_length(&self) -> usize {
         self.inner.object_hash().len_in_hex()
     }
 
     #[cfg(test)]
-    pub(super) fn object_format(&self) -> Answer<&'static str> {
+    pub(super) fn object_format(&self) -> &'static str {
         match self.inner.object_hash() {
-            gix::hash::Kind::Sha1 => Ok("sha1"),
-            gix::hash::Kind::Sha256 => Ok("sha256"),
-            _ => doubt("object format"),
+            gix::hash::Kind::Sha1 => "sha1",
+            _ => "sha256",
         }
     }
-}
 
-const REPLACE_REFS: &str = "replace refs";
-const MISSING: &str = "the library does not find the object";
-const LARGE_OBJECT: &str = "the kind of a large object";
-
-/// To know the kind of an object the library reads all of it and hashes
-/// it, where `git` reads its header. Above this size that is left to `git`.
-const KIND_WHOLE: u64 = 1024 * 1024;
-
-/// `git` reads the `shallow` file when it parses a commit and fails on a
-/// line that is no object id. A file of full ids, one a line, is read alike.
-fn shallow_file_is_sound(file: &Path, hex: usize) -> Answer<()> {
-    const UNSOUND: &str = "a shallow file the library does not vouch for";
-    let content = match std::fs::read(file) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return doubt(UNSOUND),
-    };
-    let Some(lines) = content.strip_suffix(b"\n") else {
-        return if content.is_empty() {
-            Ok(())
-        } else {
-            doubt(UNSOUND)
-        };
-    };
-    if lines
-        .split(|byte| *byte == b'\n')
-        .all(|line| lower_hex(line, hex))
-    {
-        Ok(())
-    } else {
-        doubt(UNSOUND)
+    /// The error for an object that is not stored. In a partial clone
+    /// `git` would fetch it; these queries never contact a remote.
+    fn missing<T>(&self, id: impl std::fmt::Display) -> Result<T> {
+        if self.facts().has_promisor() {
+            return unsupported(format!(
+                "object {id} is not stored locally and the repository is a partial clone (it has a promisor remote); fetch the object with `git` first"
+            ));
+        }
+        failed(format!("Git object {id} is missing locally"))
     }
 }
-const UNSOUND_PACK: &str = "a pack does not match its index";
 
 fn kind_name(kind: gix::objs::Kind) -> &'static str {
     match kind {
@@ -309,1064 +237,354 @@ fn kind_name(kind: gix::objs::Kind) -> &'static str {
     }
 }
 
+fn kind_of(name: &[u8]) -> Option<gix::objs::Kind> {
+    match name {
+        b"blob" => Some(gix::objs::Kind::Blob),
+        b"tree" => Some(gix::objs::Kind::Tree),
+        b"commit" => Some(gix::objs::Kind::Commit),
+        b"tag" => Some(gix::objs::Kind::Tag),
+        _ => None,
+    }
+}
+
 impl Repo {
-    /// The library panics when it is asked for an id of the other length;
-    /// `git` reports such an object as missing.
-    fn id(&self, hex: &str) -> Answer<gix::ObjectId> {
-        let id = gix::ObjectId::from_hex(hex.as_bytes())?;
-        if id.kind() != self.inner.object_hash() {
-            return doubt("object id of the other format");
-        }
-        Ok(id)
+    /// The id a full hexadecimal name stands for; `None` for one of the
+    /// other object format, which names no object here.
+    fn id(&self, hex: &str) -> Option<gix::ObjectId> {
+        let id = gix::ObjectId::from_hex(hex.as_bytes()).ok()?;
+        (id.kind() == self.inner.object_hash()).then_some(id)
     }
 
-    /// The kind of an object, known once its content hashes to the id: the
-    /// index of a pack may name a place where another object is, or none,
-    /// and what `git` makes of that place is for `git` to say.
-    pub(super) fn object_kind(&self, hex: &str) -> Answer<&'static str> {
-        self.no_replace_refs()?;
-        let id = self.id(hex)?;
-        let Some(header) = self.inner.try_find_header(id)? else {
-            return doubt(MISSING);
+    /// The kind of an object, from its header; `None` for one that is not
+    /// stored.
+    pub(super) fn object_kind(&self, hex: &str) -> Result<Option<&'static str>> {
+        let Some(id) = self.id(hex) else {
+            return Ok(None);
         };
-        if header.size() > KIND_WHOLE {
-            return doubt(LARGE_OBJECT);
-        }
-        match self.inner.try_find_object(id)? {
-            Some(object) => {
-                self.vouch_content(&id, object.kind, &object.data)?;
-                Ok(kind_name(object.kind))
-            }
-            None => doubt(MISSING),
+        match self.header(id)? {
+            Some(header) => Ok(Some(kind_name(header.kind()))),
+            None if self.facts().has_promisor() => self.missing(hex),
+            None => Ok(None),
         }
     }
 
     /// The kind and the body of an object.
-    pub(super) fn object(&self, hex: &str) -> Answer<(&'static str, Vec<u8>)> {
-        self.no_replace_refs()?;
-        let id = self.id(hex)?;
-        match self.inner.try_find_object(id)? {
-            Some(object) => {
-                self.vouch_content(&id, object.kind, &object.data)?;
-                Ok((kind_name(object.kind), object.detach().data))
-            }
-            None => doubt(MISSING),
-        }
+    pub(super) fn object(&self, hex: &str) -> Result<(&'static str, Vec<u8>)> {
+        let Some(id) = self.id(hex) else {
+            return self.missing(hex);
+        };
+        let (kind, data) = self.read(id)?;
+        Ok((kind_name(kind), data))
     }
 
     /// Hands each blob to `visit` in order, under its id in lower case, and
-    /// returns the first error of `visit`. `visited` counts the blobs handed
-    /// over, also when a doubt ends the call early.
+    /// stops at the first error: of `visit`, or for an object that is
+    /// missing or no blob.
     pub(super) fn visit_blobs(
         &self,
         ids: &[&String],
-        visited: &mut usize,
-        visit: &mut impl FnMut(&str, &[u8]) -> crate::error::Result<()>,
-    ) -> Answer<crate::error::Result<()>> {
-        self.no_replace_refs()?;
+        visit: &mut impl FnMut(&str, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         for hex in ids {
-            let id = self.id(hex)?;
-            let Some(object) = self.inner.try_find_object(id)? else {
-                return doubt(MISSING);
+            let Some(id) = self.id(hex) else {
+                return self.missing(hex);
             };
-            if object.kind != gix::objs::Kind::Blob {
-                return doubt("the object is not a blob");
+            let (kind, data) = self.read(id)?;
+            if kind != gix::objs::Kind::Blob {
+                return failed(format!(
+                    "Git object {hex} is a {}, not a blob",
+                    kind_name(kind)
+                ));
             }
-            self.vouch_content(&id, object.kind, &object.data)?;
-            let outcome = visit(&id.to_hex().to_string(), &object.data);
-            *visited += 1;
-            if outcome.is_err() {
-                return Ok(outcome);
-            }
-        }
-        Ok(Ok(()))
-    }
-
-    /// The object directories of the repository, when every pack in them
-    /// passes the checks `git` makes when it opens one.
-    fn sound_packs(&self) -> Answer<Vec<PathBuf>> {
-        let store = self.inner.objects.store_ref();
-        let mut directories = vec![store.path().to_path_buf()];
-        directories.extend(store.alternate_db_paths()?);
-        let hash = self.inner.object_hash();
-        let unsound = self.packs_unsound.get_or_init(|| {
-            directories
-                .iter()
-                .find_map(|directory| packs_are_sound(&directory.join("pack"), hash).err())
-                .map(|doubt| doubt.0)
-        });
-        match unsound {
-            Some(reason) => doubt(reason),
-            None => Ok(directories),
-        }
-    }
-
-    fn vouch_content(&self, id: &gix::oid, kind: gix::objs::Kind, data: &[u8]) -> Answer<()> {
-        self.vouch(id, kind, data.len() as u64, Some(data))
-    }
-
-    /// Whether `git` would say of this object what the library has read.
-    /// The library is less strict than `git` with a damaged store: it reads
-    /// a pack that `git` refuses, and from a loose object it takes as many
-    /// bytes as the header announces without looking at the checksum that
-    /// ends the stream or at what follows. So every pack has to pass the
-    /// checks `git` makes when it opens one, a loose file of the object has
-    /// to be one whole stream that hashes to the id, and content the library
-    /// hands out has to hash to the id wherever it came from.
-    fn vouch(
-        &self,
-        id: &gix::oid,
-        kind: gix::objs::Kind,
-        size: u64,
-        data: Option<&[u8]>,
-    ) -> Answer<()> {
-        let directories = self.sound_packs()?;
-        let hex = id.to_hex().to_string();
-        let header = format!("{} {size}\0", kind_name(kind));
-        let Some(length) = usize::try_from(size)
-            .ok()
-            .and_then(|size| size.checked_add(header.len()))
-        else {
-            return doubt("object size");
-        };
-        let mut hashed = false;
-        for directory in directories {
-            let file = match std::fs::read(directory.join(&hex[..2]).join(&hex[2..])) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return doubt("a loose object cannot be read"),
-            };
-            // One byte more than the object needs shows a longer stream.
-            let mut inflated = vec![0; length + 1];
-            let (status, consumed, written) =
-                gix::zlib::Inflate::default().once(&file, &mut inflated)?;
-            inflated.truncate(written);
-            let mut hasher = gix::hash::hasher(id.kind());
-            hasher.update(&inflated);
-            if status != gix::zlib::Status::StreamEnd
-                || consumed != file.len()
-                || written != length
-                || !inflated.starts_with(header.as_bytes())
-                || data.is_some_and(|data| data != &inflated[header.len()..])
-                || hasher.try_finalize()? != id
-            {
-                return doubt("a damaged loose object");
-            }
-            hashed = true;
-        }
-        if let Some(data) = data
-            && !hashed
-            && gix::objs::compute_hash(id.kind(), kind, data)? != id
-        {
-            return doubt("the content does not hash to the id");
+            visit(&id.to_hex().to_string(), &data)?;
         }
         Ok(())
     }
-}
 
-const CHECKED_INPUT: &str = "an object git checks before it takes it";
-const LARGE_WRITE: &str = "a large object to write";
-const STORED_ELSEWHERE: &str = "the object is in a pack or in a borrowed store";
-const UNWRITTEN: &str = "the library cannot write the object";
-const UNFRESHENED: &str = "the library cannot freshen the object";
-
-/// Far below the size from which `git` writes a blob into a pack.
-const LARGEST_WRITE: usize = 32 * 1024 * 1024;
-
-/// What the library did with a write it had begun. A doubt is for before
-/// the first byte only: once the library writes, `git` is not asked to do
-/// the same again.
-pub(super) enum Outcome<T> {
-    Done(T),
-    /// Why what was written cannot be reported as done.
-    Failed(String),
-}
-
-/// `<name> <<email>> <seconds> <zone>` in the one form `git` takes without
-/// a complaint whatever its version.
-fn plain_ident(ident: &[u8]) -> bool {
-    let Some((name, rest)) = split_at_text(ident, b" <") else {
-        return false;
-    };
-    let Some((email, rest)) = split_at_text(rest, b"> ") else {
-        return false;
-    };
-    let Some((seconds, zone)) = split_at_text(rest, b" ") else {
-        return false;
-    };
-    let named = |byte: &u8| byte.is_ascii_alphanumeric() || b"._ -".contains(byte);
-    let mailed = |byte: &u8| byte.is_ascii_alphanumeric() || b"._@-".contains(byte);
-    !name.is_empty()
-        && name.iter().all(named)
-        && name[0] != b' '
-        && name[name.len() - 1] != b' '
-        && !email.is_empty()
-        && email.iter().all(mailed)
-        && !seconds.is_empty()
-        && seconds.len() <= 12
-        && seconds.iter().all(u8::is_ascii_digit)
-        && (seconds[0] != b'0' || seconds.len() == 1)
-        && zone.len() == 5
-        && matches!(zone[0], b'+' | b'-')
-        && zone[1..].iter().all(u8::is_ascii_digit)
-}
-
-fn split_at_text<'a>(bytes: &'a [u8], mark: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
-    let at = bytes.windows(mark.len()).position(|part| part == mark)?;
-    Some((&bytes[..at], &bytes[at + mark.len()..]))
-}
-
-/// The kind of an object `git hash-object` takes as it is. `git` checks a
-/// tree and a commit as `fsck` does, in strict mode, and those checks
-/// differ between its versions; one shape of each is known to pass: a tree
-/// of one regular file with a plain name, and a commit without parents
-/// that has nothing but a tree, an author, a committer and a message.
-fn hashable(kind: &str, bytes: &[u8], hex: usize) -> Answer<gix::objs::Kind> {
-    let raw = hex / 2;
-    match kind {
-        "blob" => Ok(gix::objs::Kind::Blob),
-        "tree" => {
-            let entry = bytes.strip_prefix(b"100644 ").and_then(|rest| {
-                let end = rest.iter().position(|byte| *byte == 0)?;
-                Some((&rest[..end], &rest[end + 1..]))
-            });
-            match entry {
-                Some((name, id))
-                    if name.first().is_some_and(u8::is_ascii_alphanumeric)
-                        && name
-                            .iter()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(byte))
-                        && id.len() == raw
-                        && id.iter().any(|byte| *byte != 0) =>
-                {
-                    Ok(gix::objs::Kind::Tree)
-                }
-                _ => doubt(CHECKED_INPUT),
-            }
-        }
-        "commit" => {
-            let mut rest = bytes;
-            let mut line = |start: &[u8]| {
-                let line = rest.strip_prefix(start)?;
-                let end = line.iter().position(|byte| *byte == b'\n')?;
-                rest = &line[end + 1..];
-                Some(&line[..end])
-            };
-            let (tree, author, committer) = (line(b"tree "), line(b"author "), line(b"committer "));
-            let message = rest.strip_prefix(b"\n");
-            match (tree, author, committer, message) {
-                (Some(tree), Some(author), Some(committer), Some(message))
-                    if lower_hex(tree, hex)
-                        && tree.iter().any(|byte| *byte != b'0')
-                        && plain_ident(author)
-                        && plain_ident(committer)
-                        && !message.contains(&0) =>
-                {
-                    Ok(gix::objs::Kind::Commit)
-                }
-                _ => doubt(CHECKED_INPUT),
-            }
-        }
-        _ => doubt(CHECKED_INPUT),
+    /// The size of a blob from its header; `None` for one that is not
+    /// stored.
+    fn blob_size(&self, id: gix::ObjectId) -> Result<Option<u64>> {
+        Ok(self
+            .header(id)?
+            .filter(|header| header.kind() == gix::objs::Kind::Blob)
+            .map(|header| header.size()))
     }
 }
 
 impl Repo {
+    /// The kind `git hash-object -t` takes, and the bytes as an object of
+    /// it: `git` refuses a tree, a commit or a tag it cannot parse.
+    fn hashable(&self, kind: &str, bytes: &[u8]) -> Result<gix::objs::Kind> {
+        let Some(kind) = kind_of(kind.as_bytes()) else {
+            return failed(format!("invalid Git object type {kind:?}"));
+        };
+        if kind != gix::objs::Kind::Blob
+            && gix::objs::ObjectRef::from_bytes(bytes, kind, self.inner.object_hash()).is_err()
+        {
+            return failed(format!(
+                "refusing to hash a malformed Git {}",
+                kind_name(kind)
+            ));
+        }
+        Ok(kind)
+    }
+
     /// The id `git hash-object -t <kind>` gives the bytes.
-    pub(super) fn object_id(&self, kind: &str, bytes: &[u8]) -> Answer<String> {
-        let kind = hashable(kind, bytes, self.hex_length())?;
-        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes)?;
+    pub(super) fn object_id(&self, kind: &str, bytes: &[u8]) -> Result<String> {
+        let kind = self.hashable(kind, bytes)?;
+        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes).lib()?;
         Ok(id.to_hex().to_string())
     }
 
-    /// Stores the bytes as a loose object, as `git hash-object -w` does
-    /// where it neither syncs nor packs what it writes.
-    pub(super) fn write_object(
-        &self,
-        kind: &str,
-        bytes: &[u8],
-        facts: &Facts,
-    ) -> Answer<Outcome<String>> {
-        let kind = hashable(kind, bytes, self.hex_length())?;
-        if bytes.len() > LARGEST_WRITE {
-            return doubt(LARGE_WRITE);
-        }
-        facts.unsynced()?;
-        facts.own_store_settings(&self.inner.common_dir().join("config"))?;
-        // What would keep the object from being read back is asked first.
-        self.sound_packs()?;
-        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes)?;
+    /// Stores the bytes as a loose object, as `git hash-object -w` does,
+    /// and gives the id. An object that is stored already is not written
+    /// again; its loose file is given the time of now, which keeps it from
+    /// a prune that has begun.
+    pub(super) fn write_object(&self, kind: &str, bytes: &[u8]) -> Result<String> {
+        let kind = self.hashable(kind, bytes)?;
+        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes).lib()?;
         let hex = id.to_hex().to_string();
-        match gix::prelude::Header::try_header(&self.inner.objects, &id)? {
-            None => {
-                // The library writes a temporary file and renames it, so
-                // after an error the object is not there and `git` may
-                // write it.
-                let written = gix::objs::Write::write_buf(&self.inner.objects, kind, bytes);
-                let Ok(written) = written else {
-                    return doubt(UNWRITTEN);
-                };
-                #[cfg(test)]
-                super::after_object_write(
-                    &self
-                        .inner
-                        .objects
-                        .store_ref()
-                        .path()
-                        .join(&hex[..2])
-                        .join(&hex[2..]),
-                );
-                let unreadable = || {
-                    Outcome::Failed(format!(
-                        "object {hex} written by the Git library cannot be read back"
-                    ))
-                };
-                if written != id {
-                    return Ok(unreadable());
+        if self.header(id)?.is_some() {
+            let store = self.inner.objects.store_ref();
+            let mut stores = vec![store.path().to_path_buf()];
+            stores.extend(store.alternate_db_paths().unwrap_or_default());
+            for objects in stores {
+                if let Ok(file) = std::fs::File::open(objects.join(&hex[..2]).join(&hex[2..])) {
+                    let now = std::time::SystemTime::now();
+                    let times = std::fs::FileTimes::new()
+                        .set_accessed(now)
+                        .set_modified(now);
+                    // The file is read-only; where its times cannot be
+                    // set the object is stored all the same.
+                    let _ = file.set_times(times);
+                    break;
                 }
-                Ok(match self.read(id) {
-                    Ok((found, stored)) if found == kind && stored == bytes => Outcome::Done(hex),
-                    _ => unreadable(),
-                })
             }
-            // `git` gives an object it is asked to write again the time
-            // of now, which keeps it from a prune that has begun.
-            Some(gix::odb::find::Header::Loose { .. }) => {
-                let own = self.inner.objects.store_ref().path();
-                let file = own.join(&hex[..2]).join(&hex[2..]);
-                match file.symlink_metadata() {
-                    Ok(entry) if entry.is_file() => {}
-                    _ => return doubt(STORED_ELSEWHERE),
-                }
-                // What `git` says of a file that does not hold the object
-                // is for `git` to say.
-                match self.read(id)? {
-                    (found, stored) if found == kind && stored == bytes => {}
-                    _ => return doubt(UNFRESHENED),
-                }
-                // The file is read-only; its owner may still set its times.
-                let Ok(opened) = std::fs::File::open(&file) else {
-                    return doubt(UNFRESHENED);
-                };
-                let now = std::time::SystemTime::now();
-                let times = std::fs::FileTimes::new()
-                    .set_accessed(now)
-                    .set_modified(now);
-                if opened.set_times(times).is_err() {
-                    return doubt(UNFRESHENED);
-                }
-                Ok(Outcome::Done(hex))
-            }
-            Some(_) => doubt(STORED_ELSEWHERE),
+            return Ok(hex);
         }
+        // A collection that runs meanwhile removes a directory it finds
+        // empty, between its creation here and the file that goes into it.
+        let mut tries = 0;
+        let written = loop {
+            match gix::objs::Write::write_buf(&self.inner.objects, kind, bytes) {
+                Ok(written) => break written,
+                Err(_) if tries < 3 => tries += 1,
+                Err(error) => {
+                    return failed(format!("cannot write Git object {hex}: {error}"));
+                }
+            }
+        };
+        let stored = self.header(id)?;
+        if written != id || stored.is_none_or(|header| header.kind() != kind) {
+            return failed(format!(
+                "Git object {hex} written by the Git library cannot be read back"
+            ));
+        }
+        Ok(hex)
     }
 }
-
-const NOT_A_REF: &str = "not a full ref name";
-const BROKEN_REF: &str = "a ref file the library does not vouch for";
-const REF_DISAGREES: &str = "two readings of a ref disagree";
-const PACKED_REFS: &str = "a packed-refs file the library does not vouch for";
-const NO_REF: &str = "the library does not find the ref";
-const DEEP: &str = "a chain of symbolic refs is too long";
-const NOT_A_BRANCH: &str = "HEAD does not name a branch";
-const AMBIGUOUS: &str = "the branch name may be ambiguous";
 
 /// `git` reads at most this many refs to resolve one name.
 const CHAIN: usize = 5;
 
-/// What a loose ref file holds: an object id in lower case, or the name of
-/// another ref.
-#[derive(Debug, PartialEq, Eq)]
-enum Loose {
-    Id(String),
-    Symbolic(String),
-}
-
-/// Where a chain of symbolic refs that starts at a name ends.
-enum End {
-    /// The name has no loose file, so it is no symbolic ref.
-    Missing,
-    Direct,
-    /// The last name in the chain, which may not exist.
-    Symbolic(String),
-}
-
-/// `HEAD` or a full name below `refs/`, spelled as `git` would look it up.
-fn ref_name(name: &str) -> Answer<()> {
-    if name != "HEAD" && !(name.starts_with("refs/") && valid_ref_name(name)) {
-        return doubt(NOT_A_REF);
-    }
-    plain(name)
-}
-
-fn lower_hex(bytes: &[u8], length: usize) -> bool {
-    bytes.len() == length
-        && bytes
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// The content of a loose ref file when `git` and the library read it alike.
-/// They differ on what may follow an id or a target, so only the plain forms
-/// are taken: an id followed by nothing or by white space, and `ref: ` with
-/// a name and at most a line end.
-fn parse_loose(content: &[u8], hex: usize) -> Option<Loose> {
-    if let Some(target) = content.strip_prefix(b"ref: ") {
-        let target = target.strip_suffix(b"\n").unwrap_or(target);
-        return Some(Loose::Symbolic(
-            std::str::from_utf8(target).ok()?.to_owned(),
-        ));
-    }
-    let id = content.get(..hex)?;
-    if !id.iter().all(u8::is_ascii_hexdigit)
-        || !matches!(content.get(hex), None | Some(b' ' | b'\t' | b'\n' | b'\r'))
-    {
-        return None;
-    }
-    Some(Loose::Id(
-        std::str::from_utf8(id).ok()?.to_ascii_lowercase(),
-    ))
-}
-
-/// A packed-refs file read once: its bytes, checked, and where its records
-/// are.
-struct Packed {
-    content: Vec<u8>,
-    /// The start of each record's line, in ascending order of the names.
-    records: Vec<usize>,
-    /// The library's reading of the same bytes; none for no file.
-    theirs: Option<gix::refs::packed::Buffer>,
-    /// Whether a record is a replace ref.
-    replace: bool,
-    /// When the file was read.
-    taken: u64,
-}
-
-impl Packed {
-    fn name(&self, record: usize, hex: usize) -> &[u8] {
-        let rest = &self.content[record + hex + 1..];
-        let end = rest.iter().position(|byte| *byte == b'\n');
-        &rest[..end.unwrap_or(rest.len())]
-    }
-
-    /// The id of the record of exactly this name.
-    fn find(&self, name: &[u8], hex: usize) -> Option<String> {
-        let at = self
-            .records
-            .binary_search_by(|record| self.name(*record, hex).cmp(name))
-            .ok()?;
-        let record = self.records[at];
-        std::str::from_utf8(&self.content[record..record + hex])
-            .ok()
-            .map(str::to_owned)
-    }
-}
-
-/// Where the records of a packed-refs file start, when every line of the
-/// file is one `git` writes: an optional header, then records in ascending
-/// order of their names, each optionally followed by the peeled id. `git`
-/// fails on some damaged files, sorts others and reads some differently
-/// from the library, so any other file is a doubt.
-fn packed_records(content: &[u8], hex: usize) -> Answer<Vec<usize>> {
-    let Some(lines) = content.strip_suffix(b"\n") else {
-        return if content.is_empty() {
-            Ok(Vec::new())
-        } else {
-            doubt(PACKED_REFS)
-        };
-    };
-    let mut records = Vec::new();
-    let mut previous: Option<&[u8]> = None;
-    let mut peelable = false;
-    let mut start = 0;
-    for (index, line) in lines.split(|byte| *byte == b'\n').enumerate() {
-        let at = start;
-        start += line.len() + 1;
-        if line.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
-            return doubt(PACKED_REFS);
-        }
-        if index == 0 && line.starts_with(b"# pack-refs with: ") {
-            continue;
-        }
-        if let Some(peeled) = line.strip_prefix(b"^") {
-            if !peelable || !lower_hex(peeled, hex) {
-                return doubt(PACKED_REFS);
-            }
-            peelable = false;
-            continue;
-        }
-        let Some((id, [b' ', record @ ..])) = line.split_at_checked(hex) else {
-            return doubt(PACKED_REFS);
-        };
-        if !lower_hex(id, hex) || record.is_empty() || previous.is_some_and(|name| name >= record) {
-            return doubt(PACKED_REFS);
-        }
-        records.push(at);
-        previous = Some(record);
-        peelable = true;
-    }
-    Ok(records)
-}
-
 impl Repo {
-    fn tick(&self) -> u64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
-    /// The file a loose ref of this name is, in this checkout: `HEAD` and
-    /// three hierarchies belong to the checkout, all else to the repository.
-    fn loose_path(&self, name: &str) -> PathBuf {
-        let own = name == "HEAD"
-            || ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix));
-        let base = if own {
-            self.inner.git_dir()
-        } else {
-            self.inner.common_dir()
-        };
-        base.join(name)
-    }
-
-    /// The loose ref of exactly this name; `None` when there is no such
-    /// file. The file is read here and by the library, which parse it
-    /// independently, and only what both read is an answer.
-    fn loose(&self, name: &str) -> Answer<Option<Loose>> {
-        ref_name(name)?;
-        let path = self.loose_path(name);
-        let own = match path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            // A directory holds refs below this name; `git` then looks
-            // among the packed refs as for a missing file.
-            Ok(entry) if entry.is_dir() => None,
-            // `git` may read a symbolic link as a symbolic ref.
-            Ok(entry) if entry.is_file() => {
-                let Ok(content) = std::fs::read(&path) else {
-                    return doubt(BROKEN_REF);
-                };
-                match parse_loose(&content, self.hex_length()) {
-                    Some(Loose::Symbolic(target)) => {
-                        ref_name(&target)?;
-                        Some(Loose::Symbolic(target))
-                    }
-                    Some(id) => Some(id),
-                    None => return doubt(BROKEN_REF),
-                }
-            }
-            _ => return doubt(BROKEN_REF),
-        };
-        // The library also tries other names when this one has no file.
-        let theirs = match self.inner.refs.try_find_loose(name)? {
-            Some(found) if found.name.as_bstr() != name => return doubt(REF_DISAGREES),
-            Some(found) => Some(match found.target {
-                gix::refs::Target::Object(id) => Loose::Id(id.to_hex().to_string()),
-                gix::refs::Target::Symbolic(target) => {
-                    Loose::Symbolic(target.as_bstr().to_string())
-                }
-            }),
-            None => None,
-        };
-        if own != theirs {
-            return doubt(REF_DISAGREES);
+    /// The ref of exactly this name, which is `HEAD` or a full name below
+    /// `refs/`; `None` when there is none, also for a name no ref can
+    /// have. Loose files, packed refs of any size and the refs of a linked
+    /// checkout are read by the library.
+    fn find_ref(&self, name: &str) -> Result<Option<gix::refs::Reference>> {
+        if name != "HEAD" && !(name.starts_with("refs/") && valid_ref_name(name)) {
+            return Ok(None);
         }
-        if own.is_none() {
-            let now = self.tick();
-            self.missed
-                .borrow_mut()
-                .entry(name.to_owned())
-                .or_insert(now);
-        }
-        Ok(own)
+        let found =
+            self.inner.refs.try_find(name).map_err(|error| {
+                Error::message(format!("cannot read the Git ref {name}: {error}"))
+            })?;
+        // The library also tries longer names when this one is no ref.
+        Ok(found.filter(|found| found.name.as_bstr() == name))
     }
 
-    /// The packed refs, read and checked after the moment `since`. The file
-    /// is large in a repository with many refs, so one reading serves every
-    /// question of this call that it may answer.
-    fn packed_since(&self, since: u64) -> Answer<Rc<Packed>> {
-        if let Some(packed) = self.packed.borrow().as_ref()
-            && packed.taken > since
-        {
-            return Ok(Rc::clone(packed));
-        }
-        let taken = self.tick();
-        let (content, theirs) = match std::fs::read(self.inner.refs.packed_refs_path()) {
-            Ok(content) => {
-                let hash = self.inner.object_hash();
-                let theirs = gix::refs::packed::Buffer::from_bytes(&content, hash)?;
-                (content, Some(theirs))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
-            Err(_) => return doubt(PACKED_REFS),
-        };
-        let hex = self.hex_length();
-        let records = packed_records(&content, hex)?;
-        let mut packed = Packed {
-            content,
-            records,
-            theirs,
-            replace: false,
-            taken,
-        };
-        packed.replace = packed
-            .records
-            .iter()
-            .any(|record| packed.name(*record, hex).starts_with(b"refs/replace/"));
-        let packed = Rc::new(packed);
-        *self.packed.borrow_mut() = Some(Rc::clone(&packed));
-        Ok(packed)
-    }
-
-    /// The id of the packed ref of exactly this name, to be asked only
-    /// after [`Self::loose`] found no file: `git pack-refs` writes the
-    /// packed file before it removes the loose one, so in this order a ref
-    /// that exists is always found. A reading of the file answers only for
-    /// names whose loose file was missed before it.
-    fn packed(&self, name: &str) -> Answer<Option<String>> {
-        ref_name(name)?;
-        if name == "HEAD" {
-            return doubt(NO_REF);
-        }
-        let missed = self.missed.borrow().get(name).copied();
-        let packed = self.packed_since(missed.unwrap_or(self.clock.get()))?;
-        let own = packed.find(name.as_bytes(), self.hex_length());
-        let theirs = match &packed.theirs {
-            Some(theirs) => theirs
-                .try_find(name)?
-                .map(|record| record.target.to_string()),
-            None => None,
-        };
-        if own != theirs {
-            return doubt(REF_DISAGREES);
-        }
-        Ok(own)
-    }
-
-    /// `git` reads the packed refs for nearly every question about a ref,
-    /// also when a loose file answers it, and fails when it cannot. So an
-    /// answer found without that file still needs the file to be sound,
-    /// whenever in this call it was read.
-    fn packed_refs_are_sound(&self) -> Answer<()> {
-        self.packed_since(0).map(drop)
-    }
-
-    /// Looks for the loose files of the refs among `revisions` before any
-    /// of them is resolved, so that one reading of the packed refs answers
-    /// for all of them. What is found is asked again by who resolves.
-    fn prime(&self, revisions: &[&str]) {
-        for revision in revisions {
-            if *revision == "HEAD" || revision.starts_with("refs/") {
-                let _ = self.chain(revision);
-            }
-        }
-    }
-
-    /// The id a ref resolves to, as `git rev-parse --verify` prints it: a
-    /// tag is not peeled and the object is not looked up. A name that
-    /// resolves to nothing is a doubt: `git` then tries other names, tells
-    /// an unborn `HEAD` from a dangling ref, and says what is absent.
-    pub(super) fn ref_id(&self, name: &str) -> Answer<String> {
+    /// The id a ref resolves to through symbolic refs, as `git rev-parse
+    /// --verify` prints it: a tag is not peeled and the object is not
+    /// looked up. `None` for a ref that does not exist or points at one
+    /// that does not, such as an unborn `HEAD`.
+    pub(super) fn ref_id(&self, name: &str) -> Result<Option<String>> {
+        let asked = name;
         let mut name = name.to_owned();
         for _ in 0..CHAIN {
-            match self.loose(&name)? {
-                Some(Loose::Id(id)) => {
-                    self.packed_refs_are_sound()?;
-                    return Ok(id);
-                }
-                Some(Loose::Symbolic(target)) => name = target,
-                None => return self.packed(&name)?.ok_or(Doubt(NO_REF)),
-            }
-        }
-        doubt(DEEP)
-    }
-
-    fn chain_end(&self, name: &str) -> Answer<End> {
-        let end = self.chain(name)?;
-        self.packed_refs_are_sound()?;
-        Ok(end)
-    }
-
-    /// [`Self::chain_end`] without the look at the packed refs.
-    fn chain(&self, name: &str) -> Answer<End> {
-        let mut last = None;
-        let mut name = name.to_owned();
-        for _ in 0..CHAIN {
-            match self.loose(&name)? {
-                Some(Loose::Symbolic(target)) => {
-                    last = Some(target.clone());
-                    name = target;
-                }
-                found => {
-                    return Ok(match (last, found) {
-                        (Some(last), _) => End::Symbolic(last),
-                        (None, Some(_)) => End::Direct,
-                        (None, None) => End::Missing,
-                    });
+            match self.find_ref(&name)?.map(|found| found.target) {
+                Some(gix::refs::Target::Object(id)) => return Ok(Some(id.to_hex().to_string())),
+                Some(gix::refs::Target::Symbolic(target)) => name = target.as_bstr().to_string(),
+                // An unborn `HEAD` is no ref yet; any other symbolic ref
+                // without its target is one `git` warns about and skips.
+                None if name == asked || asked == "HEAD" => return Ok(None),
+                None => {
+                    return failed(format!(
+                        "failed to resolve {asked}: a dangling symbolic ref, {name} does not exist"
+                    ));
                 }
             }
         }
-        doubt(DEEP)
+        failed(format!("the symbolic Git ref {name} is nested too deeply"))
     }
 
     /// The name a symbolic ref finally points to, whether or not that ref
-    /// exists; `None` for a name that is no symbolic ref. A symbolic ref is
-    /// always a loose file, so a name without one is none.
-    pub(super) fn symbolic_target(&self, name: &str) -> Answer<Option<String>> {
-        Ok(match self.chain_end(name)? {
-            End::Symbolic(last) => Some(last),
-            // A directory without `HEAD` is no repository to `git`.
-            End::Missing if name == "HEAD" => return doubt(NO_REF),
-            End::Direct | End::Missing => None,
-        })
-    }
-
-    /// The branch `HEAD` names, as `git symbolic-ref --short` prints it;
-    /// `None` for a detached `HEAD`. `git` prints a longer name when the
-    /// short one could be read as another ref, so the branch is an answer
-    /// only when nothing exists that it could be taken for.
-    pub(super) fn current_branch(&self) -> Answer<Option<String>> {
-        let target = match self.chain("HEAD")? {
-            End::Missing => return doubt(NO_REF),
-            End::Direct => {
-                self.packed_refs_are_sound()?;
-                return Ok(None);
-            }
-            End::Symbolic(target) => target,
-        };
-        let Some(branch) = target.strip_prefix("refs/heads/") else {
-            return doubt(NOT_A_BRANCH);
-        };
-        for directory in [self.inner.git_dir(), self.inner.common_dir()] {
-            match directory.join(branch).symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return doubt(AMBIGUOUS),
-            }
-        }
-        let candidates = [
-            format!("refs/{branch}"),
-            format!("refs/tags/{branch}"),
-            format!("refs/remotes/{branch}"),
-            format!("refs/remotes/{branch}/HEAD"),
-        ];
-        // Every loose file first: the packed refs are then read once, which
-        // also shows them to be sound.
-        for candidate in &candidates {
-            if self.loose(candidate)?.is_some() {
-                return doubt(AMBIGUOUS);
-            }
-        }
-        for candidate in &candidates {
-            if self.packed(candidate)?.is_some() {
-                return doubt(AMBIGUOUS);
-            }
-        }
-        Ok(Some(branch.to_owned()))
-    }
-}
-
-const REF_NAMESPACE: &str = "a ref outside refs/heads and refs/remotes";
-const ODD_ID: &str = "an object id git reads in its own way";
-const SHORT_ZERO: &str = "git takes forty zeros for an absent ref";
-const ODD_MESSAGE: &str = "a reflog message git would rewrite or refuse";
-const HOOK: &str = "a reference-transaction hook";
-const NOT_FOR_A_BRANCH: &str = "a branch holds a commit only";
-const SYMBOLIC: &str = "the ref is symbolic";
-const UNEXPECTED: &str = "the ref does not hold what is expected";
-const HEAD_CHAIN: &str = "HEAD reaches the ref through another symbolic ref";
-const HEAD_STATE: &str = "the state of HEAD cannot be told";
-const IN_THE_WAY: &str = "a file or a directory is in the way of the ref";
-const PACKED_IN_THE_WAY: &str = "a packed ref is in the way of the ref";
-const LOCKED: &str = "a lock file of the ref store exists";
-const UNLOCKED: &str = "the library cannot lock the ref";
-const HEAD_CHANGED: &str = "HEAD changed while the ref was locked";
-const REF_CHANGED: &str = "the ref changed before it was locked";
-const CLOCK: &str = "the clock is before 1970";
-const SAME_THROUGH_HEAD: &str = "HEAD names the ref, which holds the value already";
-const UNREADY_LOG: &str = "a reflog of HEAD or of its branch is not there to append to";
-const EMPTY_TOP: &str = "no loose ref keeps the directory of the refs";
-const MANY_PACKED_REFS: &str = "a large packed-refs file";
-
-/// The library reads the packed refs in full, twice for an update and once
-/// of that under the locks; `git` searches the file in place. Above this
-/// size the library is the slower one and holds the locks for longer.
-pub(super) const LARGEST_PACKED_REFS: u64 = 1024 * 1024;
-
-/// A message `git` writes into a reflog as it is given: `git` turns every
-/// run of white space into one space, cuts the ends and refuses an empty
-/// message.
-fn plain_message(message: &str) -> bool {
-    !message.is_empty()
-        && !message.starts_with(' ')
-        && !message.ends_with(' ')
-        && !message.contains("  ")
-        && message.bytes().all(|byte| byte >= 0x20 && byte != 0x7f)
-}
-
-/// The paths above `path` and below `base`, the nearest first.
-fn parents<'a>(path: &'a Path, base: &'a Path) -> impl Iterator<Item = &'a Path> {
-    path.ancestors()
-        .skip(1)
-        .take_while(move |parent| *parent != base && parent.starts_with(base))
-}
-
-fn lock_of(path: &Path) -> PathBuf {
-    let mut lock = path.as_os_str().to_owned();
-    lock.push(".lock");
-    PathBuf::from(lock)
-}
-
-fn missing(path: &Path) -> bool {
-    matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// Where an update of one ref writes.
-struct Way {
-    /// The loose file of the ref and the file of its reflog, each with the
-    /// directory `git` keeps such files below.
-    files: [(PathBuf, PathBuf); 2],
-    /// The reflogs that have to be there already.
-    appended: Vec<PathBuf>,
-    locks: Vec<PathBuf>,
-}
-
-impl Way {
-    /// Whether the two files can be written where they belong: neither is
-    /// a directory, also an empty one that `git` would remove, and nothing
-    /// above them is a file. For an update through `HEAD` both reflogs
-    /// are files that can be opened: the library appends to the one of
-    /// `HEAD` first and `git` to the one of the branch, so where the
-    /// second cannot be written they would leave different lines behind.
-    fn is_clear(&self) -> Answer<()> {
-        for log in &self.appended {
-            let is_file = log.symlink_metadata().is_ok_and(|entry| entry.is_file());
-            if !is_file || std::fs::OpenOptions::new().append(true).open(log).is_err() {
-                return doubt(UNREADY_LOG);
-            }
-        }
-        for (file, base) in &self.files {
-            match file.symlink_metadata() {
-                Ok(entry) if entry.is_file() => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return doubt(IN_THE_WAY),
-            }
-            for parent in parents(file, base) {
-                match parent.symlink_metadata() {
-                    Ok(entry) if entry.is_dir() => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return doubt(IN_THE_WAY),
+    /// exists; `None` for a name that is no symbolic ref.
+    pub(super) fn symbolic_target(&self, name: &str) -> Result<Option<String>> {
+        let mut last = None;
+        let mut name = name.to_owned();
+        for _ in 0..CHAIN {
+            match self.find_ref(&name)?.map(|found| found.target) {
+                Some(gix::refs::Target::Symbolic(target)) => {
+                    name = target.as_bstr().to_string();
+                    last = Some(name.clone());
                 }
+                _ => return Ok(last),
             }
         }
-        Ok(())
+        failed(format!("the symbolic Git ref {name} is nested too deeply"))
     }
 
-    /// Whether a file keeps the directory `top`, which is above the ref
-    /// file, from becoming empty. The library removes the directories that
-    /// are empty once it gives up a lock, up to `refs`; `git` always keeps
-    /// `refs/heads` and `refs/remotes`. So one of the directories from the
-    /// ref file up to `top` has to hold something that is not on the way
-    /// to the ref file, or the ref file itself.
-    fn is_kept(&self, top: &Path) -> Answer<()> {
-        let (ref_file, _) = &self.files[0];
-        // Compared without case: a file system may fold it.
-        let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
-        let mut below: Option<String> = None;
-        for directory in ref_file.ancestors().skip(1) {
-            let holds_another = std::fs::read_dir(directory).is_ok_and(|entries| {
-                entries
-                    .into_iter()
-                    .any(|entry| entry.is_ok_and(|entry| Some(folded(&entry.file_name())) != below))
-            });
-            if holds_another {
-                return Ok(());
-            }
-            if directory == top {
-                break;
-            }
-            below = directory.file_name().map(folded);
-        }
-        doubt(EMPTY_TOP)
+    /// The branch `HEAD` names; `None` for a detached `HEAD` and for one
+    /// that names a ref outside `refs/heads/`.
+    pub(super) fn current_branch(&self) -> Result<Option<String>> {
+        let target = self.symbolic_target("HEAD")?;
+        Ok(target.and_then(|target| target.strip_prefix("refs/heads/").map(str::to_owned)))
     }
+}
 
-    /// Whether no lock is held or left behind. What `git` says of one is
-    /// for `git` to say, and it goes on where the library would wait.
-    fn is_unlocked(&self) -> Answer<()> {
-        match self.locks.iter().all(|lock| missing(lock)) {
-            true => Ok(()),
-            false => doubt(LOCKED),
-        }
-    }
+/// A message as `git` writes it into a reflog: every run of white space
+/// is one space and the ends are cut.
+fn reflog_message(message: &str) -> String {
+    message.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Repo {
-    /// Makes the next question about a ref read the files again.
-    fn forget_refs(&self) {
-        self.packed.replace(None);
-        self.missed.borrow_mut().clear();
-    }
-
-    /// The id the ref of exactly this name holds, `None` when there is no
-    /// such ref. A symbolic ref is a doubt.
-    fn direct(&self, name: &str) -> Answer<Option<String>> {
-        match self.loose(name)? {
-            Some(Loose::Id(id)) => {
-                self.packed_refs_are_sound()?;
-                Ok(Some(id))
-            }
-            Some(Loose::Symbolic(_)) => doubt(SYMBOLIC),
-            None => self.packed(name),
-        }
-    }
-
-    /// The library creates `refs/x/y` beside a packed `refs/x` and the
-    /// other way round; `git` refuses both.
-    fn no_packed_ref_in_the_way(&self, name: &str) -> Answer<()> {
-        let packed = self.packed_since(0)?;
-        let hex = self.hex_length();
+    /// The refs a packed ref of this name cannot stand beside: `git`
+    /// keeps no `refs/x` together with a `refs/x/y`.
+    fn packed_ref_in_the_way(&self, name: &str) -> Result<Option<String>> {
+        let Some(packed) = self.inner.refs.cached_packed_buffer().lib()? else {
+            return Ok(None);
+        };
         let below = format!("{name}/");
-        let at = packed
-            .records
-            .partition_point(|record| packed.name(*record, hex) < below.as_bytes());
-        let first_below = packed.records.get(at);
-        if first_below.is_some_and(|record| packed.name(*record, hex).starts_with(below.as_bytes()))
-        {
-            return doubt(PACKED_IN_THE_WAY);
+        if let Some(found) = packed.iter_prefixed(below.into()).lib()?.next() {
+            return Ok(Some(found.lib()?.name.as_bstr().to_string()));
         }
         let mut above = name;
         while let Some((parent, _)) = above.rsplit_once('/') {
-            if packed.find(parent.as_bytes(), hex).is_some() {
-                return doubt(PACKED_IN_THE_WAY);
+            if parent != "refs" && packed.try_find(parent).lib()?.is_some() {
+                return Ok(Some(parent.to_owned()));
             }
             above = parent;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Sets the ref `name` to `new` when it holds what is `expected`, as
-    /// `git update-ref` does where it runs no hook, syncs nothing and
-    /// writes the reflog by its default rule. Everything `git` would
-    /// refuse, or do in a way of its own, is found before the first byte
-    /// is written and is a doubt, so the refusal is the one of `git`.
+    /// `git update-ref` does: under the locks of the ref store, with a
+    /// line in the reflog where the repository keeps one, and in the one
+    /// of `HEAD` as well when `HEAD` names the ref. An error is the class
+    /// and the exit code `git` gives a ref it could not write.
     pub(super) fn update_ref(
         &self,
         name: &str,
         new: &str,
         expected: super::Expected<'_>,
         message: Option<&str>,
-        facts: &Facts,
-    ) -> Answer<Outcome<()>> {
+    ) -> Result<()> {
+        // The library removes the directories its lock leaves empty, up
+        // to `refs` itself, without which `git` takes the directory for
+        // no repository. The deepest one that was there is put back.
+        let refs = self.common_dir().join("refs");
+        let mut kept = self.common_dir().join(name);
+        while kept.pop() && kept.starts_with(&refs) && !kept.is_dir() {}
+        let result = self.update_ref_under_locks(name, new, expected, message);
+        if kept.starts_with(&refs) {
+            let _ = std::fs::create_dir_all(&kept);
+        }
+        result
+    }
+
+    fn update_ref_under_locks(
+        &self,
+        name: &str,
+        new: &str,
+        expected: super::Expected<'_>,
+        message: Option<&str>,
+    ) -> Result<()> {
         use super::Expected;
         use gix::refs::Target;
         use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 
-        // Elsewhere `git` writes no reflog, or one the library would not.
-        if !name.starts_with("refs/heads/") && !name.starts_with("refs/remotes/") {
-            return doubt(REF_NAMESPACE);
-        }
-        ref_name(name)?;
-        let hex = self.hex_length();
-        // `git` also takes short ids and names of revisions, and reads an
-        // id of zeros as "no ref".
-        let full = |id: &str| lower_hex(id.as_bytes(), hex) && id.bytes().any(|byte| byte != b'0');
-        if !full(new) {
-            return doubt(ODD_ID);
-        }
-        match expected {
-            Expected::Value(old) if !full(old) => return doubt(ODD_ID),
-            Expected::Absent if hex != 40 => return doubt(SHORT_ZERO),
-            _ => {}
-        }
-        if message.is_some_and(|message| !plain_message(message)) {
-            return doubt(ODD_MESSAGE);
-        }
-        let common = self.inner.common_dir();
-        facts.plain_ref_log()?;
-        facts.unsynced()?;
-        facts.default_locks()?;
-        facts.own_store_settings(&common.join("config"))?;
-        let (committer, email) = facts.committer()?;
-        facts.zone()?;
-        // `git` runs the hook, or says that it is not executable.
-        facts.no_configured_hooks()?;
-        if !missing(&facts.hooks(common)?.join("reference-transaction")) {
-            return doubt(HOOK);
-        }
-        match std::fs::metadata(self.inner.refs.packed_refs_path()) {
-            Ok(file) if file.len() <= LARGEST_PACKED_REFS => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return doubt(MANY_PACKED_REFS),
-        }
-        let id = self.id(new)?;
-        let (kind, _) = self.read(id)?;
-        if name.starts_with("refs/heads/") && kind != gix::objs::Kind::Commit {
-            return doubt(NOT_FOR_A_BRANCH);
-        }
-        // `git` also writes the reflog of `HEAD` when `HEAD` names the
-        // ref. The library does that for an update addressed to `HEAD`,
-        // and then it is the library that reads which ref `HEAD` names.
-        // The state of the file is taken before it is read here and
-        // compared once `HEAD` is locked: unchanged, both read the same.
-        let own = self.inner.git_dir();
-        let head_file = own.join("HEAD");
-        let Some(head_state) = super::FileState::of(&head_file) else {
-            return doubt(HEAD_STATE);
+        let refused = |text: String| Error::Command {
+            command: "git".to_owned(),
+            code: 128,
+            detail: format!("fatal: update_ref failed for ref '{name}': {text}"),
         };
-        let through_head = match self.loose("HEAD")? {
-            Some(Loose::Symbolic(target)) if target == name => true,
-            Some(Loose::Symbolic(_)) => match self.chain("HEAD")? {
-                End::Symbolic(last) if last == name => return doubt(HEAD_CHAIN),
-                _ => false,
-            },
-            Some(Loose::Id(_)) => false,
-            None => return doubt(NO_REF),
-        };
-
-        let ref_file = self.loose_path(name);
-        let logs = common.join("logs");
-        let log_file = logs.join(name);
-        let packed_lock = lock_of(&self.inner.refs.packed_refs_path());
-        let mut way = Way {
-            locks: vec![packed_lock, lock_of(&ref_file)],
-            appended: Vec::new(),
-            files: [(ref_file, common.join("refs")), (log_file.clone(), logs)],
-        };
-        if through_head {
-            way.locks.push(lock_of(&head_file));
-            way.appended = vec![own.join("logs/HEAD"), log_file];
+        let unlockable = |text: String| refused(format!("cannot lock ref '{name}': {text}"));
+        if !name.starts_with("refs/") || !valid_ref_name(name) {
+            return Err(refused(format!(
+                "refusing to update ref with bad name '{name}'"
+            )));
         }
-        way.is_clear()?;
-        way.is_unlocked()?;
-        let heads = name.starts_with("refs/heads/");
-        way.is_kept(&common.join(if heads { "refs/heads" } else { "refs/remotes" }))?;
-
-        // Through `HEAD`, `git` notes in the reflog of `HEAD` also an
-        // update to the value the branch has; the library notes nothing.
-        let holds = |found: Option<String>, otherwise: &'static str| {
-            let expected = match expected {
-                Expected::Any => true,
-                Expected::Absent => found.is_none(),
-                Expected::Value(old) => found.as_deref() == Some(old),
+        let object = |revision: &str| -> Result<gix::ObjectId> {
+            let id = self.commitish(revision)?;
+            if id.is_null() {
+                return Err(refused(format!("'{revision}' names no object")));
+            }
+            Ok(id)
+        };
+        let id = object(new)?;
+        let Some(header) = self.header(id)? else {
+            return match self.facts().has_promisor() {
+                true => self.missing(id),
+                false => Err(refused(format!(
+                    "trying to write ref '{name}' with nonexistent object {id}"
+                ))),
             };
-            if !expected {
-                return doubt(otherwise);
-            }
-            if through_head && found.as_deref() == Some(new) {
-                return doubt(SAME_THROUGH_HEAD);
-            }
-            Ok(())
         };
-        holds(self.direct(name)?, UNEXPECTED)?;
-        self.no_packed_ref_in_the_way(name)?;
-
+        if name.starts_with("refs/heads/") && header.kind() != gix::objs::Kind::Commit {
+            return Err(refused(format!(
+                "trying to write non-commit object {id} to branch '{name}'"
+            )));
+        }
+        let empty = message == Some("");
+        let message = message.map(reflog_message);
+        if empty {
+            return Err(refused(
+                "refusing to perform update with empty message".to_owned(),
+            ));
+        }
+        // An id of zeros stands for a ref that is not there, as for `git`.
+        let expected = match expected {
+            Expected::Value(old)
+                if old.len() == self.hex_length() && old.bytes().all(|digit| digit == b'0') =>
+            {
+                Expected::Absent
+            }
+            other => other,
+        };
         let previous = match expected {
             Expected::Any => PreviousValue::Any,
             Expected::Absent => PreviousValue::MustNotExist,
-            Expected::Value(old) => PreviousValue::MustExistAndMatch(Target::Object(self.id(old)?)),
+            Expected::Value(old) => PreviousValue::MustExistAndMatch(Target::Object(object(old)?)),
         };
-        let Ok(edited) = gix::refs::FullName::try_from(if through_head { "HEAD" } else { name })
-        else {
-            return doubt(NOT_A_REF);
-        };
+        let facts = self.facts();
+        // `git` runs this hook for every update of a ref, and the hook may
+        // refuse the update. Nothing here runs hooks.
+        if let Some(hook) = facts.hook("reference-transaction", &self.root, self.common_dir()) {
+            return unsupported(format!(
+                "a reference-transaction hook ({hook}), which an in-process ref update cannot run"
+            ));
+        }
+        // `git` also writes the reflog of `HEAD` when `HEAD` names the
+        // ref. The library does that for an update addressed to `HEAD`.
+        let through_head = matches!(
+            self.find_ref("HEAD")?.map(|head| head.target),
+            Some(Target::Symbolic(target)) if target.as_bstr() == name
+        );
+        let edited = gix::refs::FullName::try_from(if through_head { "HEAD" } else { name })
+            .map_err(|error| refused(error.to_string()))?;
         let edit = RefEdit {
             change: Change::Update {
                 log: LogChange {
@@ -1380,106 +598,104 @@ impl Repo {
             name: edited,
             deref: through_head,
         };
-        #[cfg(test)]
-        super::before_ref_locks(&self.root);
-        // The library takes the lock of the packed refs first, then the
-        // one of `HEAD`, then the one of the ref; `git` takes them the
-        // other way round. Waiting for one while holding another, the two
-        // could keep each other out until both give up. So a lock that is
-        // not free at once is left to `git`, which waits in its order.
-        let at_once = gix::lock::acquire::Fail::Immediately;
-        let Ok(transaction) = self
-            .inner
-            .refs
-            .transaction()
-            .prepare([edit], at_once, at_once)
-        else {
-            return doubt(UNLOCKED);
-        };
-        #[cfg(test)]
-        super::after_ref_locks(&self.root);
-
-        // The locks are held and nothing is written. The library compared
-        // the ref with what is expected; it is compared once more here, by
-        // the reading `git` and the library share, because the library
-        // takes an existing ref of the new value for an absent one, reads
-        // a broken file as none, and looks for no packed ref in the way.
-        let locked = || -> Answer<String> {
-            if super::FileState::of(&head_file).as_ref() != Some(&head_state) {
-                return doubt(HEAD_CHANGED);
-            }
-            self.forget_refs();
-            holds(self.direct(name)?, REF_CHANGED)?;
-            self.no_packed_ref_in_the_way(name)?;
-            way.is_clear()?;
-            let zone = facts.zone()?;
-            let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-                return doubt(CLOCK);
-            };
-            Ok(format!("{} {zone}", now.as_secs()))
-        };
-        let time = match locked() {
-            Ok(time) => time,
-            Err(reason) => {
-                // Removes the locks and nothing else.
-                drop(transaction);
-                return Err(reason);
-            }
-        };
-
-        #[cfg(test)]
-        super::before_ref_commit(&self.root);
-
-        // From here on `git` is not asked: the library has begun to write.
-        let signature = gix::actor::SignatureRef {
-            name: committer.as_str().into(),
-            email: email.as_str().into(),
-            time: &time,
-        };
-        match transaction.commit(signature) {
-            Ok(edits) => {
-                let written = edits.iter().map(|edit| edit.name.as_bstr().to_string());
-                let meant: &[&str] = if through_head {
-                    &["HEAD", name]
-                } else {
-                    &[name]
-                };
-                if written.clone().eq(meant.iter().copied()) {
-                    Ok(Outcome::Done(()))
-                } else {
-                    let written: Vec<String> = written.collect();
-                    Ok(Outcome::Failed(format!(
-                        "the Git library wrote {}",
-                        written.join(", ")
-                    )))
+        // The ref is compared with what is expected once more under the
+        // locks: the library takes an existing ref of the new value for an
+        // absent one and looks for no packed ref in the way.
+        let locked = || -> Result<()> {
+            let found = match self.find_ref(name)?.map(|found| found.target) {
+                Some(Target::Object(found)) => Some(found),
+                Some(Target::Symbolic(_)) => {
+                    return Err(unlockable("the ref is symbolic".to_owned()));
                 }
-            }
-            // The ref file is renamed last. Whether it was is read, not
-            // concluded from the error.
-            Err(error) => {
-                self.forget_refs();
-                match self.direct(name) {
-                    Ok(Some(found)) if found == new => Ok(Outcome::Done(())),
-                    _ => {
-                        let causes: Vec<String> =
-                            error.iter_errors().map(|cause| cause.to_string()).collect();
-                        Ok(Outcome::Failed(causes.join(": ").replace('\n', " ")))
+                None => None,
+            };
+            match (expected, found) {
+                (Expected::Any, _) | (Expected::Absent, None) => {}
+                (Expected::Absent, Some(_)) => {
+                    return Err(unlockable("reference already exists".to_owned()));
+                }
+                (Expected::Value(old), None) => {
+                    return Err(unlockable(format!(
+                        "unable to resolve reference '{name}', expected {old}"
+                    )));
+                }
+                (Expected::Value(old), Some(found)) => {
+                    if found != object(old)? {
+                        return Err(unlockable(format!("is at {found} but expected {old}")));
                     }
                 }
             }
+            if let Some(other) = self.packed_ref_in_the_way(name)? {
+                return Err(unlockable(format!(
+                    "'{other}' exists; cannot create '{name}'"
+                )));
+            }
+            Ok(())
+        };
+        let transaction = self
+            .inner
+            .refs
+            .transaction()
+            .prepare(
+                [edit],
+                facts.lock_timeout("core.filesreflocktimeout", 100),
+                facts.lock_timeout("core.packedrefstimeout", 1000),
+            )
+            // The library compares the ref with what is expected as it
+            // takes the locks; what it found is said in the words below.
+            .map_err(|error| match locked() {
+                Err(precise) => precise,
+                Ok(()) => unlockable(error.to_string()),
+            })?;
+
+        if let Err(error) = locked() {
+            // Removes the locks and nothing else.
+            drop(transaction);
+            return Err(error);
+        }
+
+        let committer = self.inner.committer().and_then(std::result::Result::ok);
+        let account = std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
+        let address = format!("{account}@localhost");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let time = format!("{now} {}", Facts::zone());
+        let dated = std::env::var_os("GIT_COMMITTER_DATE").is_some();
+        let signature = match &committer {
+            Some(committer) => gix::actor::SignatureRef {
+                name: committer.name,
+                email: committer.email,
+                time: if dated { committer.time } else { &time },
+            },
+            None => gix::actor::SignatureRef {
+                name: account.as_str().into(),
+                email: address.as_str().into(),
+                time: &time,
+            },
+        };
+        match transaction.commit(signature) {
+            Ok(_) => Ok(()),
+            // The ref file is renamed last. Whether it was is read, not
+            // concluded from the error.
+            Err(error) => match self.find_ref(name) {
+                Ok(Some(found)) if found.target == Target::Object(id) => Ok(()),
+                _ => Err(refused(error.to_string().replace('\n', " "))),
+            },
         }
     }
 }
 
-const NOT_A_REVISION: &str = "not a full object id or ref name";
-const NOT_A_TREE: &str = "the revision does not name a tree";
-const UNCLEAN_PATH: &str = "a path git would rewrite";
-const ODD_TREE: &str = "a tree the library does not vouch for";
-const ODD_OBJECT: &str = "a commit or tag the library does not vouch for";
-const DEEP_TREE: &str = "a tree is too deep";
-/// By default `git` stops much deeper, so no tree it would refuse is walked
-/// here. A repository that sets `core.maxTreeDepth` is left to `git`.
-const TREE_DEPTH: usize = 256;
+/// The deepest tree these queries walk. `git` stops at 2048 by default
+/// (`core.maxTreeDepth`); a walk here keeps a frame of the stack for each
+/// level.
+const TREE_DEPTH: usize = 128;
+
+fn too_deep<T>() -> Result<T> {
+    unsupported(format!(
+        "a tree nested deeper than {TREE_DEPTH} directories"
+    ))
+}
 
 type EntryKind = gix::objs::tree::EntryKind;
 
@@ -1501,105 +717,63 @@ fn entry_text(kind: EntryKind) -> (&'static str, &'static str) {
     }
 }
 
-/// A path `git` compares as it is given. From others it removes a trailing
-/// slash and `.` components, and an empty one it reads as the whole tree.
-fn clean_path(path: &str) -> Answer<()> {
-    plain(path)?;
+/// Whether a path names an entry as it stands: no component is empty, `.`
+/// or `..`. No tree has an entry at another path.
+fn clean_path(path: &str) -> bool {
     let odd = |component: &str| matches!(component, "" | "." | "..");
-    if path.len() > 4096 || path.contains('\0') || path.split('/').any(odd) {
-        return doubt(UNCLEAN_PATH);
-    }
-    Ok(())
+    !path.contains('\0') && !path.split('/').any(odd)
 }
 
-/// The entries of a tree `git` writes: the modes it writes (and the mode of
-/// a group-writable file, which old versions wrote), names without a slash,
-/// each once, in the order of `git`. `git` reads other trees too, and what
-/// it lists of them depends on how it walks them.
-fn parse_tree(data: &[u8], hash: gix::hash::Kind) -> Answer<Vec<Entry>> {
+/// The entries of a tree in the order they are stored.
+fn parse_tree(data: &[u8], hash: gix::hash::Kind) -> Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = Vec::new();
-    let mut names = HashSet::new();
-    let mut rest = data;
     for entry in gix::objs::TreeRefIter::from_bytes(data, hash) {
-        let entry = entry?;
-        let mode: &[u8] = match entry.mode.value() {
-            0o040000 => b"40000",
-            0o100644 => b"100644",
-            0o100664 => b"100664",
-            0o100755 => b"100755",
-            0o120000 => b"120000",
-            0o160000 => b"160000",
-            _ => return doubt(ODD_TREE),
-        };
-        let name: &[u8] = entry.filename;
-        // What the library read has to be what is stored, byte for byte.
-        let stored = [mode, b" ", name, b"\0", entry.oid.as_bytes()].concat();
-        let Some(after) = rest.strip_prefix(stored.as_slice()) else {
-            return doubt(ODD_TREE);
-        };
-        rest = after;
-        let kind = entry.mode.kind();
-        let ordered = entries.last().is_none_or(|last| {
-            let (last_tree, tree) = (last.kind == EntryKind::Tree, kind == EntryKind::Tree);
-            gix::objs::tree::name_order(&last.name, last_tree, name, tree).is_lt()
-        });
-        if name.is_empty() || name.contains(&b'/') || !ordered || !names.insert(name) {
-            return doubt(ODD_TREE);
+        let entry =
+            entry.map_err(|error| Error::message(format!("malformed Git tree: {error}")))?;
+        if entry.filename.is_empty() {
+            return failed("malformed Git tree: an entry without a name");
         }
         entries.push(Entry {
-            kind,
-            name: name.to_vec(),
+            kind: entry.mode.kind(),
+            name: entry.filename.to_vec(),
             id: entry.oid.to_owned(),
         });
-    }
-    if !rest.is_empty() {
-        return doubt(ODD_TREE);
     }
     Ok(entries)
 }
 
-fn kind_of(name: &[u8]) -> Option<gix::objs::Kind> {
-    match name {
-        b"blob" => Some(gix::objs::Kind::Blob),
-        b"tree" => Some(gix::objs::Kind::Tree),
-        b"commit" => Some(gix::objs::Kind::Commit),
-        b"tag" => Some(gix::objs::Kind::Tag),
-        _ => None,
-    }
-}
+/// The tree, the parents and the committer time of a commit. A commit
+/// whose committer line holds no time counts as of time zero, as for
+/// `git`.
+fn commit_head(data: &[u8], id: &gix::oid) -> Result<(gix::ObjectId, Vec<gix::ObjectId>, i64)> {
+    use gix::objs::commit::ref_iter::Token;
 
-/// The tree a commit names, when the commit starts as `git` requires of
-/// one it parses: the tree, then the parents, then something more.
-fn commit_tree(data: &[u8], hex: usize) -> Option<&[u8]> {
-    let (tree, mut rest) = data.strip_prefix(b"tree ")?.split_at_checked(hex)?;
-    rest = rest.strip_prefix(b"\n")?;
-    while let Some(parent) = rest.strip_prefix(b"parent ") {
-        let (parent, after) = parent.split_at_checked(hex)?;
-        rest = after.strip_prefix(b"\n")?;
-        if !lower_hex(parent, hex) {
-            return None;
+    let mut tree = None;
+    let mut parents = Vec::new();
+    let mut seconds = 0;
+    for token in gix::objs::CommitRefIter::from_bytes(data, id.kind()) {
+        match token {
+            Ok(Token::Tree { id }) => tree = Some(id),
+            Ok(Token::Parent { id }) => parents.push(id),
+            Ok(Token::Committer { signature }) => {
+                seconds = signature.seconds();
+                break;
+            }
+            Ok(Token::Author { .. }) => {}
+            // Past the parents nothing but the time is read.
+            Ok(_) | Err(_) => break,
         }
     }
-    (lower_hex(tree, hex) && !rest.is_empty()).then_some(tree)
-}
-
-/// The object a tag names and the kind the tag says it has, when the tag
-/// starts as `git` requires of one it parses.
-fn tag_target(data: &[u8], hex: usize) -> Option<(&[u8], gix::objs::Kind)> {
-    let (target, rest) = data.strip_prefix(b"object ")?.split_at_checked(hex)?;
-    let rest = rest.strip_prefix(b"\ntype ")?;
-    let end = rest.iter().position(|byte| *byte == b'\n')?;
-    let kind = kind_of(&rest[..end])?;
-    let name = rest[end + 1..].strip_prefix(b"tag ")?;
-    (lower_hex(target, hex) && name.contains(&b'\n')).then_some((target, kind))
+    match tree {
+        Some(tree) => Ok((tree, parents, seconds)),
+        None => failed(format!("malformed Git commit {id}")),
+    }
 }
 
 /// One call's view of the trees it looks paths up in, each read once.
 struct Lookup<'repo> {
     repo: &'repo Repo,
     trees: HashMap<gix::ObjectId, HashMap<Vec<u8>, (EntryKind, gix::ObjectId)>>,
-    /// Trees known to be readable with all that is below them.
-    whole: HashSet<gix::ObjectId>,
 }
 
 impl Lookup<'_> {
@@ -1609,8 +783,10 @@ impl Lookup<'_> {
         &mut self,
         root: gix::ObjectId,
         path: &str,
-    ) -> Answer<Option<(EntryKind, gix::ObjectId)>> {
-        clean_path(path)?;
+    ) -> Result<Option<(EntryKind, gix::ObjectId)>> {
+        if !clean_path(path) {
+            return Ok(None);
+        }
         let mut tree = root;
         let mut components = path.split('/').peekable();
         while let Some(component) = components.next() {
@@ -1629,25 +805,7 @@ impl Lookup<'_> {
                 Some(_) => return Ok(None),
             }
         }
-        doubt(UNCLEAN_PATH)
-    }
-
-    /// Reads every tree below `tree`, as a recursive listing by `git` does,
-    /// which fails when one of them is missing.
-    fn read_whole(&mut self, tree: gix::ObjectId, depth: usize) -> Answer<()> {
-        if depth > TREE_DEPTH {
-            return doubt(DEEP_TREE);
-        }
-        if self.whole.contains(&tree) {
-            return Ok(());
-        }
-        for entry in self.repo.tree(tree)? {
-            if entry.kind == EntryKind::Tree {
-                self.read_whole(entry.id, depth + 1)?;
-            }
-        }
-        self.whole.insert(tree);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1655,13 +813,14 @@ struct Listing<'a> {
     repo: &'a Repo,
     under: &'a [String],
     with_trees: bool,
+    with_sizes: bool,
     records: Vec<super::TreeRecord>,
 }
 
 impl Listing<'_> {
-    fn walk(&mut self, tree: gix::ObjectId, path: &mut Vec<u8>, depth: usize) -> Answer<()> {
+    fn walk(&mut self, tree: gix::ObjectId, path: &mut Vec<u8>, depth: usize) -> Result<()> {
         if depth > TREE_DEPTH {
-            return doubt(DEEP_TREE);
+            return too_deep();
         }
         for entry in self.repo.tree(tree)? {
             let start = path.len();
@@ -1679,12 +838,18 @@ impl Listing<'_> {
             let entered = is_tree && (selected || prefixes().any(|prefix| below(prefix, path)));
             if entered && self.with_trees || selected && !is_tree {
                 let (mode, kind) = entry_text(entry.kind);
+                // The size of a blob is in its header; the blob is not
+                // read.
+                let size = match self.with_sizes && kind == "blob" {
+                    true => self.repo.blob_size(entry.id)?,
+                    false => None,
+                };
                 self.records.push(super::TreeRecord {
                     path: path.clone(),
                     mode: mode.to_owned(),
                     kind: kind.to_owned(),
                     oid: entry.id.to_hex().to_string(),
-                    size: None,
+                    size,
                 });
             }
             if entered {
@@ -1697,92 +862,118 @@ impl Listing<'_> {
     }
 }
 
+/// Where the peeling of an object ends.
+enum Peeled {
+    Object(gix::ObjectId, gix::objs::Kind),
+    /// A tree was asked for and the object is, or names, a blob.
+    NoTree,
+    /// This object is not stored.
+    Missing(gix::ObjectId),
+}
+
 impl Repo {
-    /// The kind and the body of an object the library vouches for.
-    fn read(&self, id: gix::ObjectId) -> Answer<(gix::objs::Kind, Vec<u8>)> {
-        self.no_replace_refs()?;
-        match self.inner.try_find_object(id)? {
-            Some(object) => {
-                self.vouch_content(&id, object.kind, &object.data)?;
-                Ok((object.kind, object.detach().data))
-            }
-            None => doubt(MISSING),
+    /// The kind and the body of an object; `None` for one that is not
+    /// stored.
+    fn try_read(&self, id: gix::ObjectId) -> Result<Option<(gix::objs::Kind, Vec<u8>)>> {
+        if let Ok(Some(object)) = self.inner.try_find_object(id) {
+            return Ok(Some((object.kind, object.detach().data)));
+        }
+        let again = self.reopened()?;
+        let found = again
+            .try_find_object(id)
+            .map_err(|error| Error::message(format!("cannot read Git object {id}: {error}")))?;
+        Ok(found.map(|object| (object.kind, object.detach().data)))
+    }
+
+    /// A handle opened now. A `git repack` or `git gc` that ran since
+    /// this one listed the packs has replaced them, and an object the old
+    /// packs held is then found by a handle that lists them anew.
+    fn reopened(&self) -> Result<gix::Repository> {
+        let options = gix::open::Options::default();
+        let mut again = gix::open_opts(self.inner.git_dir(), options).lib()?;
+        again.objects.ignore_replacements = self.inner.objects.ignore_replacements;
+        Ok(again)
+    }
+
+    /// The header of an object; `None` for one that is not stored.
+    fn header(&self, id: gix::ObjectId) -> Result<Option<gix::odb::find::Header>> {
+        if let Ok(Some(header)) = self.inner.try_find_header(id) {
+            return Ok(Some(header));
+        }
+        self.reopened()?.try_find_header(id).lib()
+    }
+
+    /// The kind and the body of an object that has to be stored.
+    fn read(&self, id: gix::ObjectId) -> Result<(gix::objs::Kind, Vec<u8>)> {
+        match self.try_read(id)? {
+            Some(object) => Ok(object),
+            None => self.missing(id),
         }
     }
 
-    /// The object a revision names when it is a full id, `HEAD` or a full
-    /// ref name. The other ways to name a revision are for `git` to read.
-    fn commitish(&self, revision: &str) -> Answer<gix::ObjectId> {
-        plain(revision)?;
+    /// The object a revision names, by the rules of `git rev-parse`;
+    /// `None` for one that names nothing. A full id is taken as it is,
+    /// whether or not the object is stored.
+    fn resolve(&self, revision: &str) -> Result<Option<gix::ObjectId>> {
         if matches!(revision.len(), 40 | 64) && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return self.id(revision);
+            return Ok(self.id(revision));
         }
-        if revision != "HEAD" && !revision.starts_with("refs/") {
-            return doubt(NOT_A_REVISION);
+        if revision == "HEAD" || revision.starts_with("refs/") {
+            let exact = self.ref_id(revision)?;
+            if let Some(id) = exact.as_deref().and_then(|hex| self.id(hex)) {
+                return Ok(Some(id));
+            }
         }
-        self.id(&self.ref_id(revision)?)
+        let parsed = self.inner.rev_parse_single(revision.as_bytes());
+        Ok(parsed.ok().map(gix::Id::detach))
+    }
+
+    /// The object a revision names, which has to name one.
+    fn commitish(&self, revision: &str) -> Result<gix::ObjectId> {
+        match self.resolve(revision)? {
+            Some(id) => Ok(id),
+            None => failed(format!("unknown Git revision {revision:?}")),
+        }
     }
 
     /// Follows tags to the object they finally name, and with `to_tree` a
-    /// commit to its tree: the id, the kind and the body of that object, or
-    /// `None` for a blob when a tree was asked for. `git` parses every tag
-    /// and commit on the way, and requires of a tag that its target has the
-    /// kind the tag states.
-    fn peeled(
-        &self,
-        mut id: gix::ObjectId,
-        to_tree: bool,
-    ) -> Answer<Option<(gix::ObjectId, gix::objs::Kind, Vec<u8>)>> {
+    /// commit to its tree.
+    fn peeled(&self, mut id: gix::ObjectId, to_tree: bool) -> Result<Peeled> {
         use gix::objs::Kind;
         let hash = self.inner.object_hash();
-        let mut stated = None;
-        loop {
-            let (kind, data) = self.read(id)?;
-            if stated.is_some_and(|stated| stated != kind) {
-                return doubt(ODD_OBJECT);
-            }
-            let next = match kind {
-                Kind::Tag => {
-                    let Some((target, kind)) = tag_target(&data, self.hex_length()) else {
-                        return doubt(ODD_OBJECT);
-                    };
-                    let theirs = gix::objs::TagRefIter::from_bytes(&data, hash).target_id()?;
-                    (target, kind, theirs)
-                }
-                Kind::Commit => {
-                    let Some(tree) = commit_tree(&data, self.hex_length()) else {
-                        return doubt(ODD_OBJECT);
-                    };
-                    if !to_tree {
-                        return Ok(Some((id, kind, data)));
-                    }
-                    let theirs = gix::objs::CommitRefIter::from_bytes(&data, hash).tree_id()?;
-                    (tree, Kind::Tree, theirs)
-                }
-                Kind::Blob if to_tree => return Ok(None),
-                Kind::Blob | Kind::Tree => return Ok(Some((id, kind, data))),
+        // A tag that names itself through others never ends.
+        for _ in 0..64 {
+            let Some((kind, data)) = self.try_read(id)? else {
+                return Ok(Peeled::Missing(id));
             };
-            let (own, kind, theirs) = next;
-            if theirs.to_hex().to_string().as_bytes() != own {
-                return doubt(ODD_OBJECT);
-            }
-            stated = Some(kind);
-            id = theirs;
+            id = match kind {
+                Kind::Tag => gix::objs::TagRefIter::from_bytes(&data, hash)
+                    .target_id()
+                    .map_err(|error| Error::message(format!("malformed Git tag {id}: {error}")))?,
+                Kind::Commit if to_tree => commit_head(&data, &id)?.0,
+                Kind::Blob if to_tree => return Ok(Peeled::NoTree),
+                Kind::Commit | Kind::Blob | Kind::Tree => return Ok(Peeled::Object(id, kind)),
+            };
         }
+        failed(format!("the Git tag {id} is nested too deeply"))
     }
 
-    fn tree(&self, id: gix::ObjectId) -> Answer<Vec<Entry>> {
+    fn tree(&self, id: gix::ObjectId) -> Result<Vec<Entry>> {
         let (kind, data) = self.read(id)?;
         if kind != gix::objs::Kind::Tree {
-            return doubt(ODD_TREE);
+            return failed(format!(
+                "Git object {id} is a {}, not a tree",
+                kind_name(kind)
+            ));
         }
         parse_tree(&data, self.inner.object_hash())
     }
 
-    fn root_tree(&self, revision: &str) -> Answer<gix::ObjectId> {
+    fn root_tree(&self, revision: &str) -> Result<gix::ObjectId> {
         match self.peeled(self.commitish(revision)?, true)? {
-            Some((tree, _, _)) => Ok(tree),
-            None => doubt(NOT_A_TREE),
+            Peeled::Object(tree, _) => Ok(tree),
+            Peeled::NoTree => failed(format!("Git revision {revision:?} does not name a tree")),
+            Peeled::Missing(id) => self.missing(id),
         }
     }
 
@@ -1790,7 +981,6 @@ impl Repo {
         Lookup {
             repo: self,
             trees: HashMap::new(),
-            whole: HashSet::new(),
         }
     }
 
@@ -1800,7 +990,7 @@ impl Repo {
         &self,
         revision: &str,
         paths: &[String],
-    ) -> Answer<BTreeMap<String, super::TreeEntry>> {
+    ) -> Result<BTreeMap<String, super::TreeEntry>> {
         let root = self.root_tree(revision)?;
         let mut lookup = self.lookup();
         let mut found = BTreeMap::new();
@@ -1819,23 +1009,19 @@ impl Repo {
     }
 
     /// The id at each path, or `None` where the tree has no entry there or
-    /// one the filters leave out. As in the recursive listing of `git`,
-    /// every tree below a requested directory is read.
+    /// one the filters leave out.
     pub(super) fn file_ids(
         &self,
         revision: &str,
         paths: &[String],
         regular_only: bool,
         blobs_only: bool,
-    ) -> Answer<BTreeMap<String, Option<String>>> {
+    ) -> Result<BTreeMap<String, Option<String>>> {
         let root = self.root_tree(revision)?;
         let mut lookup = self.lookup();
         let mut found = BTreeMap::new();
         for path in paths {
             let entry = lookup.entry(root, path)?;
-            if let Some((EntryKind::Tree, tree)) = entry {
-                lookup.read_whole(tree, 0)?;
-            }
             let id = entry.and_then(|(kind, id)| {
                 let (mode, kind) = entry_text(kind);
                 let kept = (!blobs_only || kind == "blob")
@@ -1847,51 +1033,90 @@ impl Repo {
         Ok(found)
     }
 
+    /// Whether the two revisions differ at or below one of the paths: a
+    /// path differs when the entries the two trees have there do.
+    pub(super) fn differs_within(&self, old: &str, new: &str, paths: &[&str]) -> Result<bool> {
+        let (old, new) = (self.root_tree(old)?, self.root_tree(new)?);
+        if old == new {
+            return Ok(false);
+        }
+        let mut lookup = self.lookup();
+        for path in paths {
+            let path = path.trim_end_matches('/');
+            if path.is_empty() || path == "." {
+                return Ok(true);
+            }
+            if lookup.entry(old, path)? != lookup.entry(new, path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Every entry of the tree, or those at and below the prefixes, in the
-    /// order of the stored trees, without sizes.
+    /// order of the stored trees. A prefix is read as a path: a trailing
+    /// slash and `.` components say nothing, and an empty one is the whole
+    /// tree.
     pub(super) fn list_tree(
         &self,
         revision: &str,
         under: &[String],
         with_trees: bool,
-    ) -> Answer<Vec<super::TreeRecord>> {
+        with_sizes: bool,
+    ) -> Result<Vec<super::TreeRecord>> {
+        let mut prefixes = Vec::new();
+        let mut whole = under.is_empty();
         for prefix in under {
-            clean_path(prefix)?;
+            let named = |part: &&str| !part.is_empty() && *part != ".";
+            let parts: Vec<&str> = prefix.split('/').filter(named).collect();
+            if parts.contains(&"..") {
+                return failed(format!("the path {prefix:?} leaves the Git tree"));
+            }
+            match parts.is_empty() {
+                true => whole = true,
+                false => prefixes.push(parts.join("/")),
+            }
+        }
+        if whole {
+            prefixes.clear();
         }
         let root = self.root_tree(revision)?;
         let mut listing = Listing {
             repo: self,
-            under,
+            under: &prefixes,
             with_trees,
+            with_sizes,
             records: Vec::new(),
         };
         listing.walk(root, &mut Vec::new(), 0)?;
         Ok(listing.records)
     }
 
-    /// What each revision finally names, as an id and a kind; with
-    /// `to_tree`, `None` for one that ends in a blob.
+    /// What each revision finally names, as an id and a kind. `None` for
+    /// a revision that names nothing, for one whose object is not stored,
+    /// and with `to_tree` for one that ends in a blob.
     pub(super) fn peel(
         &self,
         revisions: &[String],
         to_tree: bool,
-    ) -> Answer<Vec<Option<(String, String)>>> {
-        let names: Vec<&str> = revisions.iter().map(String::as_str).collect();
-        self.prime(&names);
+    ) -> Result<Vec<Option<(String, String)>>> {
         let mut peeled = Vec::new();
         for revision in revisions {
-            let end = self.peeled(self.commitish(revision)?, to_tree)?;
-            peeled.push(
-                end.map(|(id, kind, _)| (id.to_hex().to_string(), kind_name(kind).to_owned())),
-            );
+            let end = match self.resolve(revision)? {
+                Some(id) => self.peeled(id, to_tree)?,
+                None => Peeled::NoTree,
+            };
+            peeled.push(match end {
+                Peeled::Object(id, kind) => {
+                    Some((id.to_hex().to_string(), kind_name(kind).to_owned()))
+                }
+                Peeled::Missing(id) if self.facts().has_promisor() => return self.missing(id),
+                Peeled::NoTree | Peeled::Missing(_) => None,
+            });
         }
         Ok(peeled)
     }
 }
-
-const HIDDEN_SUBMODULE: &str = "a submodule change git may hide";
-const ODD_SELECTION: &str = "a selection git may match in its own way";
-const NAMED_FILE: &str = "a file has the name of a revision";
 
 type Changed<'a> = super::Changed<'a>;
 
@@ -1903,27 +1128,17 @@ struct Comparison<'a> {
     repo: &'a Repo,
     keep: Changed<'a>,
     trees: HashMap<gix::ObjectId, Rc<Vec<Entry>>>,
-    /// How many trees are read whatever way they are stored.
-    most: Option<usize>,
     zero: String,
     records: Vec<super::TreeChange>,
 }
 
-/// The most trees one comparison reads without asking how they are stored.
-/// Past it a tree that is a loose file is left to `git`, which reads such
-/// files quicker than the library: from about 300 of them the process it
-/// starts is made up for. Out of a pack the library stays ahead.
-const COMPARED_TREES: usize = 256;
-
 impl<'a> Comparison<'a> {
-    /// `keep` has to be made of plain words: `git` reads other characters
-    /// of a pathspec as a pattern or as magic.
-    fn new(repo: &'a Repo, keep: Changed<'a>) -> Answer<Self> {
+    /// `keep` is matched as text. A word with a character that `git`
+    /// reads as a pattern or as pathspec magic is refused: what it would
+    /// select is not what the text says.
+    fn new(repo: &'a Repo, keep: Changed<'a>) -> Result<Self> {
         let word = |text: &str| {
-            !text.is_empty()
-                && text
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            !text.is_empty() && !text.starts_with(':') && !text.contains(['*', '?', '[', '\\', '/'])
         };
         let plain = match keep {
             Changed::All => true,
@@ -1932,13 +1147,12 @@ impl<'a> Comparison<'a> {
             Changed::Named(name) => word(name) && !matches!(name, "." | ".."),
         };
         if !plain {
-            return doubt(ODD_SELECTION);
+            return failed(format!("unsupported selection of changed paths: {keep:?}"));
         }
         Ok(Self {
             repo,
             keep,
             trees: HashMap::new(),
-            most: None,
             zero: "0".repeat(repo.hex_length()),
             records: Vec::new(),
         })
@@ -1972,55 +1186,16 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    fn entries(&mut self, tree: Option<gix::ObjectId>) -> Answer<Rc<Vec<Entry>>> {
+    fn entries(&mut self, tree: Option<gix::ObjectId>) -> Result<Rc<Vec<Entry>>> {
         let Some(tree) = tree else {
             return Ok(Rc::default());
         };
         if let Some(entries) = self.trees.get(&tree) {
             return Ok(Rc::clone(entries));
         }
-        if self.most.is_some_and(|most| self.trees.len() >= most) {
-            self.packed(&tree)?;
-        }
         let entries = Rc::new(self.repo.tree(tree)?);
         self.trees.insert(tree, Rc::clone(&entries));
         Ok(entries)
-    }
-
-    fn packed(&self, tree: &gix::oid) -> Answer<()> {
-        let header = gix::prelude::Header::try_header(&self.repo.inner.objects, tree)?;
-        match header {
-            Some(gix::odb::find::Header::Loose { .. }) => doubt(MANY_TREES),
-            _ => Ok(()),
-        }
-    }
-
-    /// Hands a comparison that is sure to pass the bound to `git` before
-    /// the trees below this level are read: every tree only one side has
-    /// here will be read.
-    fn foresee(&self, before: &[Entry], after: &[Entry]) -> Answer<()> {
-        let Some(most) = self.most else {
-            return Ok(());
-        };
-        let trees = |side: &[Entry]| -> HashSet<gix::ObjectId> {
-            let trees = side.iter().filter(|entry| entry.kind == EntryKind::Tree);
-            trees.map(|entry| entry.id).collect()
-        };
-        let (old, new) = (trees(before), trees(after));
-        let unread = |tree: &&gix::ObjectId| !self.trees.contains_key(*tree);
-        let count = old.symmetric_difference(&new).filter(unread).count();
-        if self.trees.len() + count <= most {
-            return Ok(());
-        }
-        // The first of them in the order of the new side, then of the old.
-        let sides = after.iter().map(|entry| (entry, &old));
-        let sides = sides.chain(before.iter().map(|entry| (entry, &new)));
-        for (entry, other) in sides {
-            if entry.kind == EntryKind::Tree && !other.contains(&entry.id) && unread(&&entry.id) {
-                return self.packed(&entry.id);
-            }
-        }
-        Ok(())
     }
 
     fn record(&mut self, old: Option<&Entry>, new: Option<&Entry>, status: char, path: &[u8]) {
@@ -2046,7 +1221,7 @@ impl<'a> Comparison<'a> {
         added: bool,
         path: &mut Vec<u8>,
         depth: usize,
-    ) -> Answer<()> {
+    ) -> Result<()> {
         let start = path.len();
         path.extend_from_slice(&entry.name);
         if entry.kind == EntryKind::Tree {
@@ -2057,9 +1232,6 @@ impl<'a> Comparison<'a> {
             };
             self.compare(old, new, path, depth + 1)?;
         } else if self.keeps(path) {
-            if entry.kind == EntryKind::Commit {
-                return doubt(HIDDEN_SUBMODULE);
-            }
             match added {
                 true => self.record(None, Some(entry), 'A', path),
                 false => self.record(Some(entry), None, 'D', path),
@@ -2075,12 +1247,11 @@ impl<'a> Comparison<'a> {
         new: Option<gix::ObjectId>,
         path: &mut Vec<u8>,
         depth: usize,
-    ) -> Answer<()> {
+    ) -> Result<()> {
         if depth > TREE_DEPTH {
-            return doubt(DEEP_TREE);
+            return too_deep();
         }
         let (before, after) = (self.entries(old)?, self.entries(new)?);
-        self.foresee(&before, &after)?;
         let (mut left, mut right) = (before.iter().peekable(), after.iter().peekable());
         loop {
             let order = match (left.peek(), right.peek()) {
@@ -2109,13 +1280,6 @@ impl<'a> Comparison<'a> {
                         path.push(b'/');
                         self.compare(Some(one.id), Some(other.id), path, depth + 1)?;
                     } else if self.keeps(path) {
-                        // `git` leaves a submodule that moved, came or went
-                        // out when a setting says so, also one in a
-                        // `.gitmodules` of the work tree or of the index,
-                        // and reads the index to find it.
-                        if one.kind == EntryKind::Commit && other.kind == EntryKind::Commit {
-                            return doubt(HIDDEN_SUBMODULE);
-                        }
                         let (from, to) = (entry_text(one.kind).0, entry_text(other.kind).0);
                         let status = if from[..3] == to[..3] { 'M' } else { 'T' };
                         self.record(Some(one), Some(other), status, path);
@@ -2129,34 +1293,8 @@ impl<'a> Comparison<'a> {
 }
 
 impl Repo {
-    /// The directory of this checkout's own files, where its index is.
-    pub(super) fn git_dir(&self) -> &Path {
-        self.inner.git_dir()
-    }
-
-    /// Without `--` before them `git` takes a revision that is also the
-    /// name of a file below the root for ambiguous, and fails.
-    fn not_a_file(&self, revision: &str) -> Answer<()> {
-        match std::fs::symlink_metadata(self.root.join(revision)) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(())
-            }
-            _ => doubt(NAMED_FILE),
-        }
-    }
-
-    fn compared(&self, old: &str, new: &str, keep: Changed<'_>) -> Answer<Vec<super::TreeChange>> {
+    fn compared(&self, old: &str, new: &str, keep: Changed<'_>) -> Result<Vec<super::TreeChange>> {
         let mut comparison = Comparison::new(self, keep)?;
-        #[cfg(test)]
-        let most = super::COMPARED_TREES.get().unwrap_or(COMPARED_TREES);
-        #[cfg(not(test))]
-        let most = COMPARED_TREES;
-        comparison.most = Some(most);
         let (old, new) = (self.root_tree(old)?, self.root_tree(new)?);
         comparison.compare(Some(old), Some(new), &mut Vec::new(), 0)?;
         Ok(comparison.records)
@@ -2166,39 +1304,22 @@ impl Repo {
     /// kept paths, in its order.
     pub(super) fn tree_changes(
         &self,
-        facts: &Facts,
         old: &str,
         new: &str,
         keep: Changed<'_>,
-    ) -> Answer<Vec<super::TreeChange>> {
-        facts.quiet_for(Reads::DiffTree)?;
-        if keep.pathspecs().is_empty() {
-            self.not_a_file(old)?;
-            self.not_a_file(new)?;
-        }
+    ) -> Result<Vec<super::TreeChange>> {
         self.compared(old, new, keep)
     }
 
     /// The paths of `git diff --name-only --no-renames <old> <new> --`,
     /// sorted.
-    pub(super) fn changed_paths(&self, facts: &Facts, old: &str, new: &str) -> Answer<Vec<String>> {
-        facts.quiet_for(Reads::Diff)?;
+    pub(super) fn changed_paths(&self, old: &str, new: &str) -> Result<Vec<String>> {
         let records = self.compared(old, new, Changed::All)?;
         let mut paths: Vec<String> = records.into_iter().map(|record| record.path).collect();
         paths.sort();
         Ok(paths)
     }
 }
-
-const NOTHING_WANTED: &str = "nothing is wanted";
-const MANY_TREES: &str = "many trees";
-const TWO_KINDS: &str = "an object is named as a directory and as a file";
-const UNSTORED_FILE: &str = "a listed file is not stored as a blob";
-
-/// The most trees one listing reads, each of them whole and hashed. From
-/// packs `git` is the quicker one past about this many; where the trees
-/// are loose files it is so much earlier.
-const LISTED_TREES: usize = 4_000;
 
 type Start<'a> = super::Start<'a>;
 
@@ -2208,35 +1329,30 @@ type Start<'a> = super::Start<'a>;
 struct ObjectListing<'a> {
     repo: &'a Repo,
     met: HashMap<gix::ObjectId, bool>,
-    read: usize,
-    most: usize,
     objects: Vec<super::ListedObject>,
     files: Vec<gix::ObjectId>,
 }
 
 impl ObjectListing<'_> {
     /// Whether the object is met for the first time.
-    fn meet(&mut self, id: gix::ObjectId, tree: bool) -> Answer<bool> {
+    fn meet(&mut self, id: gix::ObjectId, tree: bool) -> Result<bool> {
         match self.met.insert(id, tree) {
             None => Ok(true),
             Some(before) if before == tree => Ok(false),
-            Some(_) => doubt(TWO_KINDS),
+            Some(_) => failed(format!(
+                "Git object {id} is named as a directory and as a file"
+            )),
         }
     }
 
-    fn tree(&mut self, id: gix::ObjectId) -> Answer<Vec<Entry>> {
-        if self.read == self.most {
-            return doubt(MANY_TREES);
-        }
-        self.read += 1;
+    fn tree(&mut self, id: gix::ObjectId) -> Result<Vec<Entry>> {
         self.repo.tree(id)
     }
 
-    /// Takes a tree and all that is below it for known. `git` passes over
-    /// a tree it does not find here; the library does not judge that.
-    fn exclude(&mut self, tree: gix::ObjectId, depth: usize) -> Answer<()> {
+    /// Takes a tree and all that is below it for known.
+    fn exclude(&mut self, tree: gix::ObjectId, depth: usize) -> Result<()> {
         if depth > TREE_DEPTH {
-            return doubt(DEEP_TREE);
+            return too_deep();
         }
         if !self.meet(tree, true)? {
             return Ok(());
@@ -2266,9 +1382,9 @@ impl ObjectListing<'_> {
 
     /// Lists a tree and what is below it in the stored order, each object
     /// where it is met first and under the path it has there.
-    fn list(&mut self, tree: gix::ObjectId, path: &mut Vec<u8>, depth: usize) -> Answer<()> {
+    fn list(&mut self, tree: gix::ObjectId, path: &mut Vec<u8>, depth: usize) -> Result<()> {
         if depth > TREE_DEPTH {
-            return doubt(DEEP_TREE);
+            return too_deep();
         }
         if !self.meet(tree, true)? {
             return Ok(());
@@ -2301,37 +1417,23 @@ impl ObjectListing<'_> {
 
 impl Repo {
     /// The tree of a commit that is given by its own id.
-    fn tree_of(&self, commit: gix::ObjectId) -> Answer<gix::ObjectId> {
+    fn tree_of(&self, commit: gix::ObjectId) -> Result<gix::ObjectId> {
         let (kind, data) = self.read(commit)?;
         if kind != gix::objs::Kind::Commit {
-            return doubt(NOT_A_COMMIT);
+            return not_a_commit(commit, kind);
         }
-        let Some(tree) = commit_tree(&data, self.hex_length()) else {
-            return doubt(ODD_OBJECT);
-        };
-        let theirs = gix::objs::CommitRefIter::from_bytes(&data, commit.kind()).tree_id()?;
-        if theirs.to_hex().to_string().as_bytes() != tree {
-            return doubt(ODD_OBJECT);
-        }
-        Ok(theirs)
+        Ok(commit_head(&data, &commit)?.0)
     }
 
-    /// The object each argument names. `git` reads an argument in many
-    /// ways; here it is a full id in lower case that names no file.
+    /// The object each argument names.
     fn starts<'a>(
         &self,
         starts: impl Iterator<Item = &'a Start<'a>>,
-    ) -> Answer<Vec<(&'a Start<'a>, gix::ObjectId)>> {
+    ) -> Result<Vec<(&'a Start<'a>, gix::ObjectId)>> {
         let mut found = Vec::new();
         for start in starts {
             let (Start::Commit(hex) | Start::Tree(hex) | Start::TreeOf(hex)) = *start;
-            // `git` reads other spellings of an id, and names.
-            if !matches!(hex.len(), 40 | 64) || !lower_hex(hex.as_bytes(), hex.len()) {
-                return doubt(ODD_ID);
-            }
-            // The revisions are given without `--` after them.
-            self.not_a_file(&start.revision())?;
-            found.push((start, self.id(hex)?));
+            found.push((start, self.commitish(hex)?));
         }
         Ok(found)
     }
@@ -2346,17 +1448,15 @@ impl Repo {
     /// all the same.
     pub(super) fn new_objects(
         &self,
-        facts: &Facts,
         wanted: &[Start<'_>],
         known: &[Start<'_>],
-    ) -> Answer<Vec<super::ListedObject>> {
-        facts.quiet_for(Reads::RevList)?;
+    ) -> Result<Vec<super::ListedObject>> {
         if wanted.is_empty() {
-            return doubt(NOTHING_WANTED);
+            return Ok(Vec::new());
         }
         let walked = wanted.iter().any(|start| matches!(start, Start::Commit(_)));
         if walked {
-            self.whole_history()?;
+            self.history_as_stored()?;
         }
         let mut trees = Vec::new();
         let mut commits = [Vec::new(), Vec::new()];
@@ -2375,11 +1475,6 @@ impl Repo {
         let mut listing = ObjectListing {
             repo: self,
             met: HashMap::new(),
-            read: 0,
-            #[cfg(test)]
-            most: super::LISTED_TREES.get().unwrap_or(LISTED_TREES),
-            #[cfg(not(test))]
-            most: LISTED_TREES,
             objects: Vec::new(),
             files: Vec::new(),
         };
@@ -2419,11 +1514,9 @@ impl Repo {
         }
         // `git` fails when a file it lists is not stored. It does not read
         // the file, and neither is it read here.
-        self.sound_packs()?;
         for file in &listing.files {
-            match gix::prelude::Header::try_header(&self.inner.objects, file)? {
-                Some(header) if header.kind() == gix::objs::Kind::Blob => {}
-                _ => return doubt(UNSTORED_FILE),
+            if self.header(*file)?.is_none() {
+                return self.missing(file);
             }
         }
         Ok(listing.objects)
@@ -2432,121 +1525,69 @@ impl Repo {
     /// The commits of `git rev-list <wanted> --not <excluded>`, in its
     /// order.
     #[cfg(test)]
-    pub(super) fn range(
-        &self,
-        facts: &Facts,
-        wanted: &[&str],
-        excluded: &[&str],
-    ) -> Answer<Vec<String>> {
-        facts.quiet_for(Reads::RevList)?;
-        self.whole_history()?;
-        let ids = |side: &[&str]| -> Answer<Vec<gix::ObjectId>> {
+    pub(super) fn range(&self, wanted: &[&str], excluded: &[&str]) -> Result<Vec<String>> {
+        self.history_as_stored()?;
+        let ids = |side: &[&str]| -> Result<Vec<gix::ObjectId>> {
             let starts: Vec<Start<'_>> = side.iter().map(|hex| Start::Commit(hex)).collect();
             let found = self.starts(starts.iter())?;
             Ok(found.into_iter().map(|(_, id)| id).collect())
         };
         let mut range = Range::new(self, &ids(wanted)?, &ids(excluded)?)?;
-        let walked = range.limit(|_, _| Ok(()));
-        super::COMMITS_READ.set(range.history.read.get());
-        walked?;
+        range.limit(|_, _| Ok(()))?;
         let shown = range.shown();
         Ok(shown.iter().map(|id| id.to_hex().to_string()).collect())
     }
 }
 
-const NOT_A_COMMIT: &str = "the revision does not name a commit";
-const SHALLOW: &str = "a shallow repository";
-const LONG_HISTORY: &str = "the history is long";
-const SEVERAL_BASES: &str = "more than one best common ancestor";
-const UNREAD_COMMIT: &str = "a commit the walk did not read";
-
-/// The most commits one question about ancestry reads. Each is read whole
-/// and hashed; past this many `git`, which may have a commit-graph file, is
-/// the quicker one.
-const HISTORY: usize = 512;
-
-/// The parents and the committer time of a commit whose head is the one
-/// `git` writes: the tree, the parents, the author, then a committer line
-/// that ends in a time and a zone. `git` and the library read other heads
-/// differently, and the time decides in which order a history is walked.
-fn commit_links(data: &[u8], hex: usize) -> Option<(Vec<&[u8]>, i64)> {
-    commit_tree(data, hex)?;
-    let mut rest = &data[b"tree \n".len() + hex..];
-    let mut parents = Vec::new();
-    while let Some(parent) = rest.strip_prefix(b"parent ") {
-        parents.push(&parent[..hex]);
-        rest = &parent[hex + 1..];
-    }
-    fn line<'a>(rest: &mut &'a [u8], start: &[u8]) -> Option<&'a [u8]> {
-        let after = rest.strip_prefix(start)?;
-        let end = after.iter().position(|byte| *byte == b'\n')?;
-        *rest = &after[end + 1..];
-        Some(&after[..end])
-    }
-    line(&mut rest, b"author ")?;
-    let committer = line(&mut rest, b"committer ")?;
-    let stamp = &committer[committer.iter().rposition(|byte| *byte == b'>')? + 1..];
-    let [b' ', seconds @ .., b' ', b'+' | b'-', _, _, _, _] = stamp else {
-        return None;
-    };
-    let zone = &stamp[stamp.len() - 4..];
-    if seconds.is_empty()
-        || seconds.len() > 18
-        || !seconds.iter().chain(zone).all(u8::is_ascii_digit)
-    {
-        return None;
-    }
-    let seconds = std::str::from_utf8(seconds).ok()?.parse().ok()?;
-    Some((parents, seconds))
+fn not_a_commit<T>(id: impl std::fmt::Display, kind: gix::objs::Kind) -> Result<T> {
+    failed(format!(
+        "Git object {id} is a {}, not a commit",
+        kind_name(kind)
+    ))
 }
 
-/// The commits of a history as the walk of the library gets them: each one
-/// vouched for, and read alike by this file and by the library. The walk
-/// goes on without some commits it cannot get, so the first doubt is kept
-/// and decides after the walk.
+/// The body of a commit without its parents.
+fn without_parents(data: &[u8]) -> Vec<u8> {
+    let head = data
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map_or(data.len(), |end| end + 1);
+    let mut cut = Vec::with_capacity(data.len());
+    for line in data[..head].split_inclusive(|byte| *byte == b'\n') {
+        if !line.starts_with(b"parent ") {
+            cut.extend_from_slice(line);
+        }
+    }
+    cut.extend_from_slice(&data[head..]);
+    cut
+}
+
+/// The commits of a history as a walk gets them: as they are stored,
+/// except that a commit at which a shallow history ends has no parents.
+/// The walk of the library goes on without some commits it cannot get, so
+/// the first error is kept and decides after the walk.
 struct History<'repo> {
     repo: &'repo Repo,
-    read: Cell<usize>,
-    spoiled: Cell<Option<&'static str>>,
+    spoiled: std::cell::RefCell<Option<Error>>,
 }
 
-impl History<'_> {
-    fn commit(&self, id: &gix::oid) -> Answer<Vec<u8>> {
-        use gix::objs::commit::ref_iter::Token;
-
-        if self.read.get() == HISTORY {
-            return doubt(LONG_HISTORY);
+impl<'repo> History<'repo> {
+    fn of(repo: &'repo Repo) -> Self {
+        Self {
+            repo,
+            spoiled: std::cell::RefCell::new(None),
         }
-        self.read.set(self.read.get() + 1);
+    }
+
+    fn commit(&self, id: &gix::oid) -> Result<Vec<u8>> {
         let (kind, data) = self.repo.read(id.to_owned())?;
         if kind != gix::objs::Kind::Commit {
-            return doubt(NOT_A_COMMIT);
+            return not_a_commit(id, kind);
         }
-        let Some((parents, seconds)) = commit_links(&data, self.repo.hex_length()) else {
-            return doubt(ODD_OBJECT);
-        };
-        let mut theirs = Vec::new();
-        let mut their_seconds = None;
-        for token in gix::objs::CommitRefIter::from_bytes(&data, id.kind()) {
-            match token? {
-                Token::Parent { id } => theirs.push(id.to_hex().to_string()),
-                Token::Committer { signature } => {
-                    their_seconds = Some(signature.seconds());
-                    break;
-                }
-                Token::Tree { .. } | Token::Author { .. } => {}
-                _ => return doubt(ODD_OBJECT),
-            }
+        match self.repo.shallow()?.contains(id) {
+            true => Ok(without_parents(&data)),
+            false => Ok(data),
         }
-        if their_seconds != Some(seconds)
-            || !theirs
-                .iter()
-                .map(String::as_bytes)
-                .eq(parents.iter().copied())
-        {
-            return doubt(ODD_OBJECT);
-        }
-        Ok(data)
     }
 }
 
@@ -2565,11 +1606,10 @@ impl gix::objs::Find for History<'_> {
                     data: buffer,
                 }))
             }
-            Err(Doubt(reason)) => {
-                if self.spoiled.get().is_none() {
-                    self.spoiled.set(Some(reason));
-                }
-                Err(gix::Error::from_error(std::io::Error::other(reason)))
+            Err(error) => {
+                let text = error.to_string();
+                self.spoiled.borrow_mut().get_or_insert(error);
+                Err(gix::Error::from_error(std::io::Error::other(text)))
             }
         }
     }
@@ -2613,12 +1653,8 @@ impl<'repo> Range<'repo> {
         repo: &'repo Repo,
         wanted: &[gix::ObjectId],
         excluded: &[gix::ObjectId],
-    ) -> Answer<Self> {
-        let history = History {
-            repo,
-            read: Cell::new(0),
-            spoiled: Cell::new(None),
-        };
+    ) -> Result<Self> {
+        let history = History::of(repo);
         let mut range = Self {
             history,
             commits: HashMap::new(),
@@ -2649,26 +1685,14 @@ impl<'repo> Range<'repo> {
         Ok(range)
     }
 
-    /// Reads a commit, once. Anything that is not a commit `git` and the
-    /// library read alike ends the walk.
-    fn parse(&mut self, commit: &gix::oid) -> Answer<()> {
+    /// Reads a commit, once. Anything that is not a commit ends the walk.
+    fn parse(&mut self, commit: &gix::oid) -> Result<()> {
         if self.commits.get(commit).is_some_and(|c| c.parsed.is_some()) {
             return Ok(());
         }
-        let hex = self.history.repo.hex_length();
         let data = self.history.commit(commit)?;
-        let (Some(tree), Some((parents, time))) =
-            (commit_tree(&data, hex), commit_links(&data, hex))
-        else {
-            return doubt(ODD_OBJECT);
-        };
-        let theirs = gix::objs::CommitRefIter::from_bytes(&data, commit.kind()).tree_id()?;
-        if theirs.to_hex().to_string().as_bytes() != tree {
-            return doubt(ODD_OBJECT);
-        }
-        let parents = parents.into_iter().map(gix::ObjectId::from_hex);
-        let parents = parents.collect::<Result<_, _>>()?;
-        self.commits.entry(commit.to_owned()).or_default().parsed = Some((theirs, parents, time));
+        let parsed = commit_head(&data, commit)?;
+        self.commits.entry(commit.to_owned()).or_default().parsed = Some(parsed);
         Ok(())
     }
 
@@ -2685,10 +1709,10 @@ impl<'repo> Range<'repo> {
         }
     }
 
-    fn tree(&self, commit: &gix::oid) -> Answer<gix::ObjectId> {
+    fn tree(&self, commit: &gix::oid) -> Result<gix::ObjectId> {
         match self.commits.get(commit).and_then(|c| c.parsed.as_ref()) {
             Some((tree, ..)) => Ok(*tree),
-            None => doubt(UNREAD_COMMIT),
+            None => failed(format!("the walk did not read the Git commit {commit}")),
         }
     }
 
@@ -2732,8 +1756,8 @@ impl<'repo> Range<'repo> {
     /// excluded when the walk comes to it, before its parents are read.
     fn limit(
         &mut self,
-        mut changed: impl FnMut(&mut Self, gix::ObjectId) -> Answer<()>,
-    ) -> Answer<()> {
+        mut changed: impl FnMut(&mut Self, gix::ObjectId) -> Result<()>,
+    ) -> Result<()> {
         let mut slop = SLOP;
         // Later than every time, as `git` starts.
         let mut last_taken = i64::MAX;
@@ -2811,37 +1835,28 @@ impl Repo {
     /// the merges when the walk is over.
     pub(super) fn history_changes(
         &self,
-        facts: &Facts,
         tip: &str,
         base: &str,
         keep: Changed<'_>,
-    ) -> Answer<Vec<(String, Vec<super::TreeChange>)>> {
-        facts.quiet_for(Reads::Log)?;
-        if matches!(keep, Changed::Named(_)) {
-            return doubt(ODD_SELECTION);
-        }
+    ) -> Result<Vec<(String, Vec<super::TreeChange>)>> {
         let mut comparison = Comparison::new(self, keep)?;
-        self.whole_history()?;
-        let id = |hex: &str| {
-            // `git` reads other spellings of an id, and names.
-            if !lower_hex(hex.as_bytes(), self.hex_length()) {
-                return doubt(ODD_ID);
-            }
-            self.id(hex)
-        };
-        let (tip, base) = (id(tip)?, id(base)?);
+        self.history_as_stored()?;
+        let (tip, base) = (self.commit(tip)?, self.commit(base)?);
         let mut compare = |old: Option<gix::ObjectId>, new: gix::ObjectId| {
             comparison.compare(old, Some(new), &mut Vec::new(), 0)?;
-            Ok::<_, Doubt>(std::mem::take(&mut comparison.records))
+            Ok::<_, Error>(std::mem::take(&mut comparison.records))
         };
         // Without paths `git` shows every commit of the range.
-        let pruned = !keep.pathspecs().is_empty();
+        let pruned = match keep {
+            Changed::All => false,
+            Changed::Ending(suffixes) => !suffixes.is_empty(),
+            Changed::Named(_) => true,
+        };
         let mut same: HashSet<gix::ObjectId> = HashSet::new();
         let mut merges: HashMap<gix::ObjectId, Vec<bool>> = HashMap::new();
         let mut changes: HashMap<gix::ObjectId, Vec<super::TreeChange>> = HashMap::new();
         // What the walk decides is noted while it walks, and the trees are
-        // compared when it is over: a range too long for the library is
-        // then left to `git` before any tree is read.
+        // compared when it is over.
         type Noted = (
             gix::ObjectId,
             gix::ObjectId,
@@ -2849,7 +1864,7 @@ impl Repo {
         );
         let mut noted: Vec<Noted> = Vec::new();
         let mut range = Range::new(self, &[tip], &[base])?;
-        let walked = range.limit(|range, commit| {
+        range.limit(|range, commit| {
             if !pruned {
                 return Ok(());
             }
@@ -2865,10 +1880,7 @@ impl Repo {
             }
             noted.push((commit, tree, sides));
             Ok(())
-        });
-        #[cfg(test)]
-        super::COMMITS_READ.set(range.history.read.get());
-        walked?;
+        })?;
         for (commit, tree, sides) in noted {
             let relevant: Vec<bool> = sides.iter().map(|(_, relevant)| *relevant).collect();
             if let [(old, _)] = sides[..] {
@@ -2925,20 +1937,44 @@ impl Repo {
 
 impl Repo {
     /// The commit a revision names, through any tags.
-    fn commit(&self, revision: &str) -> Answer<gix::ObjectId> {
+    fn commit(&self, revision: &str) -> Result<gix::ObjectId> {
         match self.peeled(self.commitish(revision)?, false)? {
-            Some((id, gix::objs::Kind::Commit, _)) => Ok(id),
-            _ => doubt(NOT_A_COMMIT),
+            Peeled::Object(id, gix::objs::Kind::Commit) => Ok(id),
+            Peeled::Object(id, kind) => not_a_commit(id, kind),
+            Peeled::Missing(id) => self.missing(id),
+            Peeled::NoTree => failed(format!("Git revision {revision:?} names no commit")),
         }
     }
 
-    /// `git` ends a shallow history at the commits its `shallow` file names,
-    /// whether or not their parents are stored.
-    fn whole_history(&self) -> Answer<()> {
-        match self.inner.common_dir().join("shallow").try_exists() {
-            Ok(false) => Ok(()),
-            _ => doubt(SHALLOW),
+    /// The commits at which a shallow history ends: `git` reads no parents
+    /// of them, whether or not they are stored.
+    fn shallow(&self) -> Result<&HashSet<gix::ObjectId>> {
+        if let Some(shallow) = self.shallow.get() {
+            return Ok(shallow);
         }
+        let commits = self.inner.shallow_commits().lib()?;
+        let ends = commits
+            .map(|commits| commits.iter().copied().collect())
+            .unwrap_or_default();
+        Ok(self.shallow.get_or_init(|| ends))
+    }
+
+    /// Whether the stored commits are the history: a grafts file gives
+    /// `git` other parents, and nothing here reads one.
+    fn history_as_stored(&self) -> Result<()> {
+        let grafts = self.inner.common_dir().join("info/grafts");
+        let grafted = std::fs::read(&grafts).is_ok_and(|content| {
+            content
+                .split(|byte| *byte == b'\n')
+                .any(|line| !line.is_empty() && !line.starts_with(b"#"))
+        });
+        if grafted || std::env::var_os("GIT_GRAFT_FILE").is_some() {
+            return unsupported(format!(
+                "a grafts file ({}), which rewrites the history `git` sees",
+                grafts.display()
+            ));
+        }
+        Ok(())
     }
 
     /// Runs `walk` over the history as the stored commits give it. The
@@ -2952,24 +1988,19 @@ impl Repo {
                 gix::revwalk::graph::Commit<gix::revision::plumbing::merge_base::Flags>,
             >,
         ) -> gix::Result<T>,
-    ) -> Answer<T> {
-        let history = History {
-            repo: self,
-            read: Cell::new(0),
-            spoiled: Cell::new(None),
-        };
+    ) -> Result<T> {
+        let history = History::of(self);
         let outcome = walk(&mut gix::revwalk::Graph::new(&history, None));
-        match history.spoiled.get() {
-            Some(reason) => doubt(reason),
-            None => Ok(outcome?),
+        match history.spoiled.take() {
+            Some(error) => Err(error),
+            None => outcome.lib(),
         }
     }
 
     /// Whether `ancestor` is reachable from `descendant`; a commit is its
     /// own ancestor.
-    pub(super) fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Answer<bool> {
-        self.whole_history()?;
-        self.prime(&[ancestor, descendant]);
+    pub(super) fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        self.history_as_stored()?;
         let ancestor = self.commit(ancestor)?;
         let descendant = self.commit(descendant)?;
         self.walk(|graph| {
@@ -2977,13 +2008,13 @@ impl Repo {
         })
     }
 
-    /// The one best common ancestor of two commits, or `None` when they
-    /// share no history. Which of several `git` prints depends on its walk.
-    pub(super) fn merge_base(&self, one: &str, two: &str) -> Answer<Option<String>> {
+    /// A best common ancestor of two commits, or `None` when they share no
+    /// history. Of several the one committed last is given, and of those of
+    /// one time the one with the smallest id.
+    pub(super) fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>> {
         use gix::revision::plumbing::merge_base;
 
-        self.whole_history()?;
-        self.prime(&[one, two]);
+        self.history_as_stored()?;
         let one = self.commit(one)?;
         let two = self.commit(two)?;
         let best = self.walk(|graph| {
@@ -3004,231 +2035,103 @@ impl Repo {
             }
             Ok(best)
         })?;
-        match best[..] {
-            [] => Ok(None),
-            [base] => Ok(Some(base.to_hex().to_string())),
-            _ => doubt(SEVERAL_BASES),
+        let mut dated = Vec::new();
+        for base in best {
+            let (_, data) = self.read(base)?;
+            dated.push((std::cmp::Reverse(commit_head(&data, &base)?.2), base));
         }
+        dated.sort();
+        Ok(dated.first().map(|(_, base)| base.to_hex().to_string()))
     }
 }
 
-const ODD_PATH: &str = "a path git would print differently";
-const ODD_GIT_FILE: &str = "a .git file the library does not vouch for";
-
-/// Whether the caller keeps this text when `git` prints it: `git` on macOS
-/// composes the characters of a path, and the caller cuts white space off
-/// the ends of the output.
-fn as_printed(text: &str) -> bool {
-    text.trim() == text && plain(text).is_ok()
-}
-
-/// Whether `git` prints this path as it is and the caller keeps it: nothing
-/// in it is a symbolic link or spelled otherwise than stored.
-fn printed_as_is(path: &Path) -> bool {
-    path.to_str().is_some_and(as_printed)
-        && path.is_absolute()
-        // Compared as text: equal paths can still be spelled differently.
-        && path
-            .canonicalize()
-            .is_ok_and(|real| real.as_os_str() == path.as_os_str())
-}
-
-/// Whether `git`, started in the canonical directory `candidate`, names it
-/// as the top level of a checkout.
-pub(super) fn is_top_level(candidate: &Path) -> Answer<()> {
-    if !candidate.to_str().is_some_and(as_printed) {
-        return doubt(ODD_PATH);
+/// The top level of the checkout that `candidate`, a canonical directory,
+/// is in, found as `git` finds it: upwards, within the ceilings the
+/// environment sets. `None` where there is no checkout: outside of every
+/// repository, in a bare one, and inside a `.git` directory.
+pub(super) fn top_level(candidate: &Path) -> Result<Option<PathBuf>> {
+    let mut options = gix::discover::upwards::Options::default().apply_environment();
+    options.match_ceiling_dir_or_error = false;
+    let Ok((found, _)) = gix::discover::upwards_opts(candidate, options) else {
+        // A `.git` file that names no directory is a repository `git`
+        // refuses, not the absence of one.
+        let entry = candidate.join(".git");
+        let pointer = entry
+            .is_file()
+            .then(|| std::fs::read(&entry).ok())
+            .flatten();
+        if pointer.is_some_and(|pointer| !pointer.starts_with(b"gitdir:")) {
+            return failed(format!(
+                "cannot open the Git repository at {}: invalid gitfile format: {}",
+                candidate.display(),
+                entry.display()
+            ));
+        }
+        return Ok(None);
+    };
+    let (_, work_tree) = found.into_repository_and_work_tree_directories();
+    let Some(work_tree) = work_tree else {
+        return Ok(None);
+    };
+    let work_tree = match work_tree.is_absolute() {
+        true => work_tree,
+        false => candidate.join(work_tree),
+    };
+    let repo = Repo::open(&work_tree, Purpose::Unreplaced)?;
+    // `core.worktree` may name another directory than the one found, and
+    // `core.bare` may say that there is none.
+    let Some(top) = repo.inner.workdir() else {
+        return Ok(None);
+    };
+    // Inside the Git directory there is no work tree.
+    let inside = |directory: &Path| {
+        let directory = directory.canonicalize();
+        directory.is_ok_and(|directory| candidate.starts_with(directory))
+    };
+    if inside(repo.inner.git_dir()) || inside(repo.inner.common_dir()) {
+        return Ok(None);
     }
-    Ok(())
+    match top.canonicalize() {
+        Ok(top) => Ok(Some(top)),
+        Err(error) => failed(format!(
+            "cannot open the Git repository at {}: {error}",
+            candidate.display()
+        )),
+    }
 }
 
 impl Repo {
     /// The Git directory of this checkout and the one of its repository,
     /// as `git rev-parse --git-dir` and `--git-common-dir` give them from
-    /// the root: `.git` below the root as it was given when that is a
-    /// directory, real paths when it is a file. The directory a `.git` file
-    /// names is an answer only when the file spells its real path.
-    pub(super) fn directories(&self) -> Answer<(PathBuf, PathBuf)> {
+    /// the root: `.git` below the root when that is a directory, real
+    /// paths for a linked checkout.
+    pub(super) fn directories(&self) -> Result<(PathBuf, PathBuf)> {
         let entry = self.root.join(".git");
-        let kind = entry.metadata()?;
-        if kind.is_dir() {
-            return match entry.join("commondir").symlink_metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok((entry.clone(), entry))
-                }
-                _ => doubt("a .git directory of a linked checkout"),
-            };
-        }
-        let content = std::fs::read_to_string(&entry)?;
-        let Some(named) = content
-            .strip_prefix("gitdir: ")
-            .and_then(|rest| rest.strip_suffix('\n'))
-        else {
-            return doubt(ODD_GIT_FILE);
+        let real = |path: &Path| -> Result<PathBuf> {
+            path.canonicalize().map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })
         };
-        let git_dir = PathBuf::from(named);
-        if !printed_as_is(&git_dir) {
-            return doubt(ODD_GIT_FILE);
-        }
-        let common_dir = match std::fs::read(git_dir.join("commondir")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
-            Ok(content) if content == b"../..\n" => match git_dir.ancestors().nth(2) {
-                Some(common_dir) => common_dir.to_path_buf(),
-                None => return doubt(ODD_GIT_FILE),
-            },
-            _ => return doubt("a commondir file the library does not vouch for"),
+        let own = entry.is_dir() && real(&entry)? == real(self.inner.git_dir())?;
+        let git_dir = match own {
+            true => entry,
+            false => real(self.inner.git_dir())?,
         };
-        if self.inner.git_dir().canonicalize()? != git_dir
-            || self.inner.common_dir().canonicalize()? != common_dir
-            || !printed_as_is(&common_dir)
-        {
-            return doubt(ODD_PATH);
-        }
+        let shared = real(self.inner.common_dir())?;
+        let common_dir = match shared == real(&git_dir)? {
+            true => git_dir.clone(),
+            false => shared,
+        };
         Ok((git_dir, common_dir))
     }
-}
 
-/// The checks `git` makes before it uses a pack: the pack and its index
-/// name the same number of objects, and the index was written for this
-/// pack. A multi-pack index is left to `git` altogether.
-fn packs_are_sound(directory: &Path, hash: gix::hash::Kind) -> Answer<()> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let hash = hash.len_in_bytes() as u64;
-    let read = |file: &mut std::fs::File, at: SeekFrom, length: u64| -> Answer<Vec<u8>> {
-        file.seek(at)?;
-        let mut bytes = vec![0; length as usize];
-        file.read_exact(&mut bytes)?;
-        Ok(bytes)
-    };
-    for entry in entries {
-        let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if name.starts_with("multi-pack-index") {
-            return doubt("multi-pack index");
-        }
-        if !name.ends_with(".idx") {
-            continue;
-        }
-        let parts = || -> Answer<[Vec<u8>; 5]> {
-            let mut index = std::fs::File::open(&path)?;
-            let mut pack = std::fs::File::open(path.with_extension("pack"))?;
-            Ok([
-                read(&mut index, SeekFrom::Start(0), 8)?,
-                read(&mut index, SeekFrom::Start(8 + 255 * 4), 4)?,
-                read(&mut index, SeekFrom::End(-2 * hash as i64), hash)?,
-                read(&mut pack, SeekFrom::Start(0), 12)?,
-                read(&mut pack, SeekFrom::End(-(hash as i64)), hash)?,
-            ])
-        };
-        let Ok([index_start, index_count, index_pack, pack_start, pack_end]) = parts() else {
-            return doubt(UNSOUND_PACK);
-        };
-        if index_start != b"\xfftOc\0\0\0\x02"
-            || !matches!(&pack_start[..8], b"PACK\0\0\0\x02" | b"PACK\0\0\0\x03")
-            || pack_start[8..] != index_count[..]
-            || pack_end != index_pack
-        {
-            return doubt(UNSOUND_PACK);
-        }
+    /// The value of a path setting in the configuration of the repository
+    /// whose Git directory is `git_dir`, a leading `~` expanded.
+    pub(super) fn configured_path(git_dir: &Path, key: &str) -> Result<Option<String>> {
+        let repo = Self::open(git_dir, Purpose::Unreplaced)?;
+        repo.facts().path(key).map_err(Error::message)
     }
-    Ok(())
-}
-
-fn is_root(workdir: Option<&Path>, root: &Path) -> bool {
-    workdir.is_some_and(|workdir| {
-        workdir == root
-            || matches!(
-                (workdir.canonicalize(), root.canonicalize()),
-                (Ok(workdir), Ok(root)) if workdir == root
-            )
-    })
-}
-
-/// The library opens repositories whose format `git` refuses or stores
-/// differently, and does not follow what the configuration points to.
-fn check_config(repo: &gix::Repository) -> Answer<()> {
-    let snapshot = repo.config_snapshot();
-    let version = match snapshot.try_integer("core.repositoryformatversion") {
-        Ok(None) => 0,
-        Ok(Some(version @ (0 | 1))) => version,
-        _ => return doubt("repository format version"),
-    };
-    for section in snapshot.plumbing().sections() {
-        let header = section.header();
-        let name = header.name().to_ascii_lowercase();
-        let keys = || section.value_names().map(|key| key.to_ascii_lowercase());
-        match name.as_slice() {
-            b"extensions" => {
-                if header.subsection_name().is_some() {
-                    return doubt("repository extension");
-                }
-                for key in section.value_names() {
-                    let values = section.values(&key);
-                    let known = match (version, key.to_ascii_lowercase().as_str()) {
-                        // With `worktreeConfig` a second file decides, among
-                        // other things, whether there is a work tree.
-                        (_, "noop" | "preciousobjects") => true,
-                        (1, "objectformat") => {
-                            !values.is_empty()
-                                && values
-                                    .iter()
-                                    .all(|value| matches!(value.as_slice(), b"sha1" | b"sha256"))
-                        }
-                        (1, "refstorage") => {
-                            !values.is_empty() && values.iter().all(|value| value == "files")
-                        }
-                        _ => false,
-                    };
-                    if !known {
-                        return doubt("repository extension");
-                    }
-                }
-            }
-            b"include" | b"includeif" => return doubt("config include"),
-            // `git` refuses a tree deeper than this, and counts the depth
-            // in its own way for each command.
-            b"core"
-                if header.subsection_name().is_none()
-                    && keys().any(|key| key == "maxtreedepth") =>
-            {
-                return doubt("tree depth limit");
-            }
-            // The one value found that `git` refuses only where it parses
-            // a commit, so that asking it whether it starts shows nothing.
-            b"core" if header.subsection_name().is_none() => {
-                for key in section.value_names() {
-                    if key.eq_ignore_ascii_case("hookspath")
-                        && (section.values(&key).len() != 1
-                            || section.value_implicit(&key) == Some(None))
-                    {
-                        return doubt("a hooks path git may refuse");
-                    }
-                }
-            }
-            // `git` fetches an object it misses from a promisor remote.
-            b"remote" if keys().any(|key| key == "promisor" || key == "partialclonefilter") => {
-                return doubt("promisor remote");
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// `git` on macOS composes the characters of its arguments before it uses
-/// them, so a name that this would change is not the name `git` looks up.
-pub(super) fn plain(argument: &str) -> Answer<()> {
-    if !argument.is_ascii() && matches!(gix::utils::str::precompose(argument.into()), Cow::Owned(_))
-    {
-        return doubt("argument is not precomposed");
-    }
-    Ok(())
 }
 
 /// Whether `name` is a full ref name `git check-ref-format` accepts.
@@ -3236,54 +2139,18 @@ pub(super) fn valid_ref_name(name: &str) -> bool {
     gix::validate::reference::name(name.into()).is_ok()
 }
 
-const ODD_QUERY: &str = "a path git reads in its own way";
-const BEYOND_LINK: &str = "a path beyond a symbolic link";
-const UNEXAMINED: &str = "a path the library cannot examine";
-const LINKED_IGNORE: &str = "an ignore file that is a symbolic link";
-const ODD_IGNORE: &str = "an ignore file that is not a file";
-const ODD_EXCLUDE: &str = "an exclude file that is not a file";
-const LARGE_IGNORE: &str = "a large ignore file";
-const UNREAD_IGNORE: &str = "an ignore file the library cannot read";
-const NUL_IN_IGNORE: &str = "a NUL byte in an ignore file";
-const MARKED: &str = "an ignore file that may start with a byte order mark";
-const ENDS_IN_CR: &str = "a carriage return at the end of an ignore file";
-const BLANK_PATTERN: &str = "a pattern that is empty or blank";
-const ESCAPED_DOLLAR: &str = "a pattern that starts with an escaped dollar";
-const ASTERISKS: &str = "two asterisks beside other text";
-const FOLDED_ESCAPE: &str = "an escape while case is folded";
-const FOLDED_CLASS: &str = "a class while case is folded";
-const EXCLUDE_NAME: &str = "info/exclude under a name of git's";
-
-/// `git` reads an ignore file of up to 100 MiB since 2.45.3 and of any
-/// size before; larger ones than this are left to it.
-pub(super) const LARGEST_IGNORE: u64 = 1024 * 1024;
-
-/// From this length on `git` handles the path of a query in ways of its
-/// own.
-const LONGEST_QUERY: usize = 1000;
-
-const UTF8_MARK: &[u8] = b"\xef\xbb\xbf";
-
 #[cfg(unix)]
-fn byte_path(bytes: &[u8]) -> Answer<&Path> {
+fn byte_path(bytes: &[u8]) -> Result<&Path> {
     use std::os::unix::ffi::OsStrExt;
     Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
 }
 
 #[cfg(not(unix))]
-fn byte_path(_: &[u8]) -> Answer<&Path> {
-    doubt(UNEXAMINED)
-}
-
-#[cfg(unix)]
-fn same_file(one: &std::fs::Metadata, other: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (one.dev(), one.ino()) == (other.dev(), other.ino())
-}
-
-#[cfg(not(unix))]
-fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
-    false
+fn byte_path(bytes: &[u8]) -> Result<&Path> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(Path::new(text)),
+        Err(_) => failed("a path that is not UTF-8 cannot be examined on this system"),
+    }
 }
 
 /// `line` without the spaces `git` drops from its end: those after the
@@ -3310,6 +2177,8 @@ fn trim_trailing_spaces(line: &[u8]) -> &[u8] {
     &line[..run.unwrap_or(line.len())]
 }
 
+const UTF8_MARK: &[u8] = b"\xef\xbb\xbf";
+
 /// The lines of an ignore file as `git` counts them, each without its line
 /// feed and without the carriage return before that, and whether there was
 /// one.
@@ -3328,102 +2197,9 @@ fn ignore_lines(bytes: &[u8]) -> impl Iterator<Item = (&[u8], bool)> {
     })
 }
 
-/// Why `git` and the library may read `line` differently; it is not empty
-/// and not a comment.
-fn ignore_line_doubt(line: &[u8], fold: bool) -> Option<&'static str> {
-    let trimmed = trim_trailing_spaces(line);
-    let core = trimmed.strip_prefix(b"!").unwrap_or(trimmed);
-    let blank = |byte: &u8| b" \t\n\x0b\x0c\r".contains(byte);
-    let start = core.iter().position(|byte| !blank(byte));
-    let end = core.iter().rposition(|byte| !blank(byte));
-    match start.zip(end) {
-        None => return Some(BLANK_PATTERN),
-        Some((start, end)) if &core[start..=end] == b"/" => return Some(BLANK_PATTERN),
-        Some(_) => {}
-    }
-    if core.starts_with(b"\\$") {
-        return Some(ESCAPED_DOLLAR);
-    }
-    // `git` before 2.52 reads two asterisks beside other text in another
-    // way than later versions and the library do.
-    let mut at = 0;
-    while at < core.len() {
-        if !core[at..].starts_with(b"**") {
-            at += 1;
-            continue;
-        }
-        let run = core[at..].iter().take_while(|byte| **byte == b'*').count();
-        let before = at == 0 || core[at - 1] == b'/';
-        let after = core.get(at + run).is_none_or(|byte| *byte == b'/');
-        if run != 2 || !before || !after {
-            return Some(ASTERISKS);
-        }
-        at += run;
-    }
-    if !fold {
-        return None;
-    }
-    // The library lowers pattern and text. `git` lowers the text and the
-    // literal bytes of the pattern, compares the members of a class as
-    // they are, and tries a range again with the upper-case byte.
-    if line.contains(&b'\\') {
-        return Some(FOLDED_ESCAPE);
-    }
-    if line.contains(&b'[') {
-        if line.iter().any(u8::is_ascii_uppercase) || line.windows(2).any(|pair| pair == b"[:") {
-            return Some(FOLDED_CLASS);
-        }
-        for (at, _) in line.iter().enumerate().filter(|(_, byte)| **byte == b'-') {
-            let left = at.checked_sub(1).map_or(0, |left| line[left]);
-            let right = line.get(at + 1).copied().unwrap_or(0);
-            let alike = (left.is_ascii_lowercase() && right.is_ascii_lowercase())
-                || (left.is_ascii_digit() && right.is_ascii_digit());
-            if left > right || !alike {
-                return Some(FOLDED_CLASS);
-            }
-        }
-    }
-    None
-}
-
-/// Why the library does not vouch for an ignore file with this content,
-/// `fold` being `core.ignoreCase`. With `None`, the patterns the library
-/// parses from it match as `git`'s do and stand on the lines `git` counts.
-fn ignore_file_doubt(bytes: &[u8], fold: bool) -> Option<&'static str> {
-    if bytes.len() as u64 > LARGEST_IGNORE {
-        return Some(LARGE_IGNORE);
-    }
-    if bytes.contains(&0) {
-        return Some(NUL_IN_IGNORE);
-    }
-    // The library skips the mark of any encoding, `git` that of UTF-8.
-    let marked = |first: &u8| *first >= 0x80 || *first == 0x0e;
-    if !bytes.starts_with(UTF8_MARK)
-        && (bytes.first().is_some_and(marked) || bytes.starts_with(b"+/v"))
-    {
-        return Some(MARKED);
-    }
-    let last = bytes.rsplit(|byte| *byte == b'\n').next();
-    if last.is_some_and(|last| last.ends_with(b"\r")) {
-        return Some(ENDS_IN_CR);
-    }
-    for (line, cut) in ignore_lines(bytes) {
-        if line.is_empty() && cut {
-            return Some(BLANK_PATTERN);
-        }
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        if let Some(reason) = ignore_line_doubt(line, fold) {
-            return Some(reason);
-        }
-    }
-    None
-}
-
 type IgnoreList = gix::glob::search::pattern::List<gix_ignore::search::Ignore>;
 
-/// One ignore file that was read in full and passed [`ignore_file_doubt`].
+/// One ignore file, read in full.
 struct IgnoreFile {
     list: IgnoreList,
     /// The name `git` prints for the file.
@@ -3434,78 +2210,44 @@ struct IgnoreFile {
 }
 
 impl IgnoreFile {
-    /// The content of `file`, or `None` where `git` finds no file. A
-    /// shared file is followed through symbolic links, one of a directory
-    /// is not.
-    fn read(file: &Path, shared: bool) -> Answer<Option<Vec<u8>>> {
-        use std::io::Read;
+    /// The content of `file`, or `None` where `git` reads no rules: no
+    /// file, one it cannot read, and anything that is not a file. A shared
+    /// file is followed through symbolic links; one of a directory is not,
+    /// and `git` reads no rules from a link there.
+    fn read(file: &Path, shared: bool) -> Option<Vec<u8>> {
         let found = match shared {
             true => file.metadata(),
             false => file.symlink_metadata(),
         };
-        let found = match found {
-            Ok(found) => found,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(_) => return doubt(UNREAD_IGNORE),
-        };
-        if !found.is_file() {
-            return doubt(match (shared, found.file_type().is_symlink()) {
-                (true, _) => ODD_EXCLUDE,
-                (false, true) => LINKED_IGNORE,
-                (false, false) => ODD_IGNORE,
-            });
+        if !found.ok()?.is_file() {
+            return None;
         }
-        if found.len() > LARGEST_IGNORE {
-            return doubt(LARGE_IGNORE);
-        }
-        let Ok(opened) = std::fs::File::open(file) else {
-            return doubt(UNREAD_IGNORE);
-        };
-        // A link may have taken the place of the file since it was looked
-        // at.
-        if !shared
-            && !opened
-                .metadata()
-                .is_ok_and(|opened| same_file(&opened, &found))
-        {
-            return doubt(UNREAD_IGNORE);
-        }
-        let mut bytes = Vec::new();
-        match opened.take(LARGEST_IGNORE + 1).read_to_end(&mut bytes) {
-            Ok(_) if bytes.len() as u64 <= LARGEST_IGNORE => Ok(Some(bytes)),
-            Ok(_) => doubt(LARGE_IGNORE),
-            Err(_) => doubt(UNREAD_IGNORE),
-        }
+        std::fs::read(file).ok()
     }
 
     /// The patterns of `file`, which `git` prints as `source`. A file of a
     /// directory has the name `<directory>/.gitignore` below the root and
     /// its patterns count from that directory.
-    fn load(
-        file: &Path,
-        source: &[u8],
-        shared: bool,
-        (fold, scanned): (bool, bool),
-    ) -> Answer<Option<Rc<Self>>> {
-        let Some(bytes) = Self::read(file, shared)? else {
+    fn load(file: &Path, source: &[u8], shared: bool) -> Result<Option<Rc<Self>>> {
+        let Some(bytes) = Self::read(file, shared) else {
             return Ok(None);
         };
-        if scanned && let Some(reason) = ignore_file_doubt(&bytes, fold) {
-            return doubt(reason);
-        }
         let parse = gix_ignore::search::Ignore {
             support_precious: false,
         };
         let name = byte_path(source)?.to_path_buf();
         let base = (!shared).then_some(Path::new(""));
-        let list = IgnoreList::from_bytes(&bytes, name, base, parse)?;
+        // `git` passes over the byte order mark of UTF-8 and no other;
+        // with that mark in front the library passes over nothing more.
+        const MARK: &[u8] = b"\xef\xbb\xbf";
+        let marked;
+        let read = if bytes.starts_with(MARK) {
+            &bytes
+        } else {
+            marked = [MARK, &bytes].concat();
+            &marked
+        };
+        let list = IgnoreList::from_bytes(read, name, base, parse).lib()?;
         Ok(Some(Rc::new(Self {
             list,
             source: source.to_vec(),
@@ -3516,7 +2258,7 @@ impl IgnoreFile {
 
     /// The pattern on line `number` as `git` prints it: the line itself,
     /// not what the library made of it.
-    fn pattern(&self, number: usize) -> Answer<Vec<u8>> {
+    fn pattern(&self, number: usize) -> Result<Vec<u8>> {
         let lines = self.lines.get_or_init(|| {
             let start = self.bytes.as_ptr() as usize;
             ignore_lines(&self.bytes)
@@ -3527,7 +2269,10 @@ impl IgnoreFile {
             Some((start, length)) => {
                 Ok(trim_trailing_spaces(&self.bytes[*start..start + length]).to_vec())
             }
-            None => doubt(UNREAD_IGNORE),
+            None => failed(format!(
+                "the ignore file {} has no line {number}",
+                String::from_utf8_lossy(&self.source)
+            )),
         }
     }
 }
@@ -3554,7 +2299,7 @@ fn deciding_rule(
     path: &[u8],
     is_dir: bool,
     case: gix::glob::pattern::Case,
-) -> Answer<Option<Decided>> {
+) -> Result<Option<Decided>> {
     let name = path.iter().rposition(|byte| *byte == b'/').map(|at| at + 1);
     for file in files {
         let matched = gix_ignore::search::pattern_matching_relative_path(
@@ -3573,22 +2318,21 @@ fn deciding_rule(
     Ok(None)
 }
 
-/// Whether `git` reads `path` as it stands and reaches it through no
-/// symbolic link. `directories` keeps what was found for a leading name:
-/// true for a directory.
-fn plain_query(root: &Path, path: &[u8], directories: &mut HashMap<Vec<u8>, bool>) -> Answer<()> {
-    if path.is_empty() || path.contains(&0) || path.starts_with(b"/") || path.starts_with(b":") {
-        return doubt(ODD_QUERY);
-    }
+/// Refuses a path that names no place below the root as it stands, and
+/// one that is reached through a symbolic link, which `git` refuses as
+/// well. `directories` keeps what was found for a leading name: true for
+/// a directory.
+fn plain_query(root: &Path, path: &[u8], directories: &mut HashMap<Vec<u8>, bool>) -> Result<()> {
+    let shown = String::from_utf8_lossy(path);
     let names: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
-    for (at, name) in names.iter().enumerate() {
+    let odd = names.iter().enumerate().any(|(at, name)| {
         let closes = name.is_empty() && at > 0 && at + 1 == names.len();
-        if (name.is_empty() && !closes) || *name == b"." || *name == b".." {
-            return doubt(ODD_QUERY);
-        }
-    }
-    if root.as_os_str().len() + 1 + path.len() >= LONGEST_QUERY {
-        return doubt(ODD_QUERY);
+        (name.is_empty() && !closes) || *name == b"." || *name == b".."
+    });
+    if path.is_empty() || path.contains(&0) || odd {
+        return failed(format!(
+            "{shown:?} is not a plain path below the root of the checkout"
+        ));
     }
     let slashes = path.iter().enumerate().filter(|(_, byte)| **byte == b'/');
     for (end, _) in slashes {
@@ -3597,19 +2341,12 @@ fn plain_query(root: &Path, path: &[u8], directories: &mut HashMap<Vec<u8>, bool
             Some(known) => *known,
             None => {
                 let found = match root.join(byte_path(leading)?).symlink_metadata() {
-                    Ok(found) if found.file_type().is_symlink() => return doubt(BEYOND_LINK),
-                    Ok(found) => found.is_dir(),
-                    // `git` takes a name that is not there for a
-                    // directory.
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        false
+                    Ok(found) if found.file_type().is_symlink() => {
+                        return failed(format!("{shown:?} is beyond a symbolic link"));
                     }
-                    Err(_) => return doubt(UNEXAMINED),
+                    Ok(found) => found.is_dir(),
+                    // A name that is not there is no link.
+                    Err(_) => false,
                 };
                 directories.insert(leading.to_vec(), found);
                 found
@@ -3628,54 +2365,37 @@ impl Repo {
     /// is `git`'s own walk: the files are read in its order, a leading
     /// directory that a rule excludes decides for everything below it, and
     /// no file below such a directory is opened. Every file is read anew
-    /// in each call, so nothing is stale. Either every path is answered or
-    /// the call is a doubt.
+    /// in each call, so nothing is stale. The patterns are parsed and
+    /// matched by the library.
     pub(super) fn ignore_rules(
         &self,
         settings: &IgnoreSettings,
         paths: &[&[u8]],
-    ) -> Answer<Vec<Option<IgnoreRule>>> {
-        self.walk_ignore_rules(settings, paths, true)
-    }
-
-    /// [`Self::ignore_rules`]; only a test walks without the scanner.
-    fn walk_ignore_rules(
-        &self,
-        settings: &IgnoreSettings,
-        paths: &[&[u8]],
-        scanned: bool,
-    ) -> Answer<Vec<Option<IgnoreRule>>> {
+    ) -> Result<Vec<Option<IgnoreRule>>> {
+        if self.inner.workdir().is_none() {
+            return failed("this operation must be run in a work tree");
+        }
         let root = self.root.as_path();
         let mut directories = HashMap::new();
         for path in paths {
             plain_query(root, path, &mut directories)?;
         }
-        let fold = settings.fold;
-        let case = match fold {
+        let case = match settings.fold {
             true => gix::glob::pattern::Case::Fold,
             false => gix::glob::pattern::Case::Sensitive,
         };
-        const EXCLUDE: &[u8] = b".git/info/exclude";
-        let read = (fold, scanned);
-        let exclude =
-            IgnoreFile::load(&self.common_dir().join("info/exclude"), EXCLUDE, true, read)?;
-        let global = match &settings.global {
-            Some(global) => IgnoreFile::load(&root.join(global), global.as_bytes(), true, read)?,
-            None => None,
+        // `git` names the file of a repository whose `.git` is a directory
+        // of its own relative to the root, and by its path otherwise.
+        let shared = self.common_dir().join("info/exclude");
+        let own = root.join(".git").is_dir() && !root.join(".git/commondir").exists();
+        let shared_name = match own {
+            true => b".git/info/exclude".to_vec(),
+            false => shared.as_os_str().as_encoded_bytes().to_vec(),
         };
-        // `git` prints this name for the file of a repository whose `.git`
-        // is a directory that names no other common directory, and another
-        // one otherwise.
-        let mut exclude_named = None;
-        let mut named = |rule: &IgnoreRule| -> Answer<()> {
-            match rule.0 != EXCLUDE
-                || *exclude_named.get_or_insert_with(|| {
-                    root.join(".git").is_dir()
-                        && matches!(root.join(".git/commondir").try_exists(), Ok(false))
-                }) {
-                true => Ok(()),
-                false => doubt(EXCLUDE_NAME),
-            }
+        let exclude = IgnoreFile::load(&shared, &shared_name, true)?;
+        let global = match &settings.global {
+            Some(global) => IgnoreFile::load(&root.join(global), global.as_bytes(), true)?,
+            None => None,
         };
 
         let mut loaded: HashMap<Vec<u8>, Option<Rc<IgnoreFile>>> = HashMap::new();
@@ -3704,7 +2424,7 @@ impl Repo {
                         }
                         source.extend_from_slice(b".gitignore");
                         let file = root.join(byte_path(&source)?);
-                        let file = IgnoreFile::load(&file, &source, false, read)?;
+                        let file = IgnoreFile::load(&file, &source, false)?;
                         loaded.insert(directory.to_vec(), file.clone());
                         file
                     }
@@ -3720,26 +2440,9 @@ impl Repo {
                 let files = in_order(&own, [&exclude, &global]);
                 decided = deciding_rule(&files, path, is_dir, case)?.map(|(rule, _)| rule);
             }
-            if let Some(rule) = &decided {
-                named(rule)?;
-            }
             rules.push(decided);
         }
         Ok(rules)
-    }
-}
-
-#[cfg(test)]
-impl Repo {
-    /// [`Self::ignore_rules`] with the scanner of the ignore files switched
-    /// off and nothing else changed: what the tests hold against `git` to
-    /// show which doubts of the scanner are needed.
-    pub(super) fn ignore_rules_unscanned(
-        &self,
-        settings: &IgnoreSettings,
-        paths: &[&[u8]],
-    ) -> Answer<Vec<Option<IgnoreRule>>> {
-        self.walk_ignore_rules(settings, paths, false)
     }
 }
 
@@ -3811,481 +2514,5 @@ mod tests {
             lines(b"a\n\xef\xbb\xbfb\n"),
             [plain(b"a"), plain(b"\xef\xbb\xbfb")]
         );
-    }
-
-    /// For each rule of the scanner the smallest files that need it and the
-    /// nearest ones that do not.
-    #[test]
-    fn the_scanner_doubts_a_shape_and_not_its_neighbour() {
-        let either: &[(&[u8], Option<&str>)] = &[
-            (b"", None),
-            (b"a", None),
-            (b"a\n", None),
-            (b"# c\n\na\n!b/\n", None),
-            (b"\0", Some(NUL_IN_IGNORE)),
-            (b"a\nb\0\n", Some(NUL_IN_IGNORE)),
-            (b"# \0\n", Some(NUL_IN_IGNORE)),
-            (b"\x80", Some(MARKED)),
-            (b"\x7f", None),
-            (b"\xff\xfe", Some(MARKED)),
-            (b"\x0e", Some(MARKED)),
-            (b"\x0f", None),
-            (b"\x0d\n", Some(BLANK_PATTERN)),
-            (b"+/v", Some(MARKED)),
-            (b"+/v8-", Some(MARKED)),
-            (b"+/w", None),
-            (b"a+/v", None),
-            (b"a\x80\n", None),
-            (b"\xef\xbb\xbf", None),
-            (b"\xef\xbb\xbf\x80\n", None),
-            (b"\xef\xbb\xbf+/v\n", None),
-            (b"\xef\xbb", Some(MARKED)),
-            (b"a\r", Some(ENDS_IN_CR)),
-            (b"\r", Some(ENDS_IN_CR)),
-            (b"a\n\r", Some(ENDS_IN_CR)),
-            (b"\xef\xbb\xbf\r", Some(ENDS_IN_CR)),
-            (b"a\r\n", None),
-            (b"a\rb", None),
-            (b"a\r\r\n", None),
-            (b"\r\n", Some(BLANK_PATTERN)),
-            (b"a\r\n\r\nb\r\n", Some(BLANK_PATTERN)),
-            (b"\r\r\n", Some(BLANK_PATTERN)),
-            (b"\n", None),
-            (b"a\n\nb\n", None),
-            (b" ", Some(BLANK_PATTERN)),
-            (b"   \n", Some(BLANK_PATTERN)),
-            (b"\t", Some(BLANK_PATTERN)),
-            (b"\x0b\x0c", Some(BLANK_PATTERN)),
-            (b"/", Some(BLANK_PATTERN)),
-            (b"/  ", Some(BLANK_PATTERN)),
-            (b" /", Some(BLANK_PATTERN)),
-            (b"\t/\t", Some(BLANK_PATTERN)),
-            (b"!", Some(BLANK_PATTERN)),
-            (b"!/", Some(BLANK_PATTERN)),
-            (b"! ", Some(BLANK_PATTERN)),
-            (b"a\n!\n", Some(BLANK_PATTERN)),
-            (b"!a", None),
-            (b"/a", None),
-            (b"a/", None),
-            (b"//", None),
-            (b"!!", None),
-            (b"\ta", None),
-            (b"# \n#\n", None),
-            (b"\\$", Some(ESCAPED_DOLLAR)),
-            (b"\\$a", Some(ESCAPED_DOLLAR)),
-            (b"!\\$a", Some(ESCAPED_DOLLAR)),
-            (b"$", None),
-            (b"$a", None),
-            (b"a**", Some(ASTERISKS)),
-            (b"**a", Some(ASTERISKS)),
-            (b"***", Some(ASTERISKS)),
-            (b"a/***/b", Some(ASTERISKS)),
-            (b"a/**b", Some(ASTERISKS)),
-            (b"a**/b", Some(ASTERISKS)),
-            (b"** x", Some(ASTERISKS)),
-            (b"**/a/**b", Some(ASTERISKS)),
-            (b"!a**", Some(ASTERISKS)),
-            (b"**", None),
-            (b"**  ", None),
-            (b"!**", None),
-            (b"**/a", None),
-            (b"!**/a", None),
-            (b"a/**", None),
-            (b"a/**/b", None),
-            (b"**/a/**/b/**", None),
-            (b"a*", None),
-            (b"*/*", None),
-            (b"*a*", None),
-            (b"# a**\n", None),
-        ];
-        for (bytes, doubt) in either {
-            for fold in [false, true] {
-                assert_eq!(ignore_file_doubt(bytes, fold), *doubt, "{bytes:?} {fold}");
-            }
-        }
-        let folded: &[(&[u8], Option<&str>)] = &[
-            (b"\\", Some(FOLDED_ESCAPE)),
-            (b"a\\$", Some(FOLDED_ESCAPE)),
-            (b"/\\$", Some(FOLDED_ESCAPE)),
-            (b"a\\ ", Some(FOLDED_ESCAPE)),
-            (b"\\#a", Some(FOLDED_ESCAPE)),
-            (b"[A]", Some(FOLDED_CLASS)),
-            (b"[a]B", Some(FOLDED_CLASS)),
-            (b"B[a]", Some(FOLDED_CLASS)),
-            (b"[", None),
-            (b"[a]", None),
-            (b"aB", None),
-            (b"A-b", None),
-            (b"*.py[cod]", None),
-            (b"[!a]", None),
-            (b"[[:alpha:]]", Some(FOLDED_CLASS)),
-            (b"[:", Some(FOLDED_CLASS)),
-            (b"[a:]", None),
-            (b"[a-c]", None),
-            (b"[a-a]", None),
-            (b"[0-9]", None),
-            (b"[a-cx-z0-3]", None),
-            (b"[c-a]", Some(FOLDED_CLASS)),
-            (b"[9-0]", Some(FOLDED_CLASS)),
-            (b"[a-9]", Some(FOLDED_CLASS)),
-            (b"[0-z]", Some(FOLDED_CLASS)),
-            (b"[%-a]", Some(FOLDED_CLASS)),
-            (b"[a-]", Some(FOLDED_CLASS)),
-            (b"[-a]", Some(FOLDED_CLASS)),
-            (b"[a]-", Some(FOLDED_CLASS)),
-            (b"-[a]", Some(FOLDED_CLASS)),
-            (b"a-b[c]", None),
-            (b"x\n[a-c]\n[c-a]\n", Some(FOLDED_CLASS)),
-            (b"# [A]\\\n", None),
-        ];
-        for (bytes, doubt) in folded {
-            assert_eq!(ignore_file_doubt(bytes, true), *doubt, "{bytes:?}");
-            assert_eq!(ignore_file_doubt(bytes, false), None, "{bytes:?}");
-        }
-        let largest = vec![b'a'; LARGEST_IGNORE as usize];
-        assert_eq!(ignore_file_doubt(&largest, false), None);
-        let larger = vec![b'a'; LARGEST_IGNORE as usize + 1];
-        assert_eq!(ignore_file_doubt(&larger, false), Some(LARGE_IGNORE));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_query_is_taken_as_it_stands_or_left_to_git() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        std::fs::create_dir_all(root.join("dir/sub")).unwrap();
-        std::fs::write(root.join("file"), b"").unwrap();
-        std::os::unix::fs::symlink("dir", root.join("link")).unwrap();
-        std::os::unix::fs::symlink("sub", root.join("dir/inner")).unwrap();
-        std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
-        let verdict = |path: &[u8]| plain_query(root, path, &mut HashMap::new()).err();
-        let reason = |path: &[u8]| verdict(path).map(|doubt| doubt.0);
-        for path in [
-            &b"a"[..],
-            b"a/",
-            b"a/b/",
-            b"dir/sub/x",
-            b"dir/sub/",
-            b"missing/x/y",
-            b"file/x",
-            b"file/",
-            b"link",
-            b"dangling",
-            b"dir/inner",
-            b"...",
-            b".a/b.",
-            b"a:b",
-            b"\xff/\xfe",
-            b".git/config",
-        ] {
-            assert_eq!(reason(path), None, "{path:?}");
-        }
-        for path in [
-            &b""[..],
-            b"/",
-            b"/a",
-            b":a",
-            b":/",
-            b"a\0",
-            b"a//b",
-            b"a//",
-            b".",
-            b"./a",
-            b"a/.",
-            b"a/./b",
-            b"..",
-            b"../a",
-            b"a/..",
-            b"a/../b",
-        ] {
-            assert_eq!(reason(path), Some(ODD_QUERY), "{path:?}");
-        }
-        for path in [
-            &b"link/x"[..],
-            b"link/",
-            b"link/sub/x",
-            b"dir/inner/x",
-            b"dir/inner/",
-            b"dangling/x",
-            b"dangling/",
-        ] {
-            assert_eq!(reason(path), Some(BEYOND_LINK), "{path:?}");
-        }
-        let room = LONGEST_QUERY - root.as_os_str().len() - 1;
-        assert_eq!(reason(&vec![b'a'; room - 1]), None);
-        assert_eq!(reason(&vec![b'a'; room]), Some(ODD_QUERY));
-        // What was found for a leading name is kept for the call.
-        let mut kept = HashMap::new();
-        plain_query(root, b"dir/sub/x", &mut kept).unwrap();
-        plain_query(root, b"file/x/y", &mut kept).unwrap();
-        plain_query(root, b"missing/x/y", &mut kept).unwrap();
-        let mut found: Vec<(&[u8], bool)> = kept
-            .iter()
-            .map(|(name, is)| (name.as_slice(), *is))
-            .collect();
-        found.sort();
-        let wanted: [(&[u8], bool); 4] = [
-            (b"dir", true),
-            (b"dir/sub", true),
-            (b"file", false),
-            (b"missing", false),
-        ];
-        assert_eq!(found, wanted);
-    }
-
-    #[test]
-    fn only_listed_git_variables_keep_the_library() {
-        let verdict = |name: &str| unsupported_variable([OsString::from(name)].into_iter());
-        for name in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_NAMESPACE",
-            "GIT_CEILING_DIRECTORIES",
-            "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_KEY_0",
-            "GIT_CONFIG_VALUE_0",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_SYSTEM",
-            "GIT_CONFIG_NOSYSTEM",
-            "GIT_CONFIG",
-            "GIT_NO_REPLACE_OBJECTS",
-            "GIT_REPLACE_REF_BASE",
-            "GIT_GRAFT_FILE",
-            "GIT_SHALLOW_FILE",
-            "GIT_INDEX_FILE",
-            "GIT_QUARANTINE_PATH",
-            "GIT_REF_PARANOIA",
-            "GIT_NO_LAZY_FETCH",
-            "GIT_LITERAL_PATHSPECS",
-            "GIT_PREFIX",
-            "GIT_EXEC_PATH",
-            "GIT_",
-            "GIT_SOMETHING_NEW",
-        ] {
-            assert_eq!(verdict(name), Some(ENVIRONMENT), "{name}");
-        }
-        for name in [
-            "GIT_TRACE",
-            "GIT_TRACE2_EVENT",
-            "GIT_TRACE_PACKET",
-            "GIT_AUTHOR_NAME",
-            "GIT_AUTHOR_DATE",
-            "GIT_COMMITTER_EMAIL",
-            "GIT_SSH",
-            "GIT_SSH_COMMAND",
-            "GIT_HTTP_USER_AGENT",
-            "GIT_SSL_NO_VERIFY",
-            "GIT_ASKPASS",
-            "GIT_TERMINAL_PROMPT",
-            "GIT_EDITOR",
-            "GIT_SEQUENCE_EDITOR",
-            "GIT_PAGER",
-            "GIT_CURL_VERBOSE",
-            "GIT_PROGRESS_DELAY",
-            "GIT_FLUSH",
-            "GIT_OPTIONAL_LOCKS",
-            "GIT_DEFAULT_HASH",
-            "GIT_DEFAULT_REF_FORMAT",
-            "GIT",
-            "GITHUB_TOKEN",
-            "HOME",
-            "PATH",
-            "WORKSPACE_MGR_GIT_BACKEND",
-            "",
-        ] {
-            assert_eq!(verdict(name), None, "{name}");
-        }
-        assert_eq!(unsupported_variable(std::iter::empty()), None);
-        let mixed = ["HOME", "GIT_TRACE", "GIT_DIR", "PATH"].map(OsString::from);
-        assert_eq!(unsupported_variable(mixed.into_iter()), Some(ENVIRONMENT));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_git_variable_whose_name_is_not_text_is_unsupported() {
-        use std::os::unix::ffi::OsStringExt;
-        let verdict =
-            |name: &[u8]| unsupported_variable([OsString::from_vec(name.to_vec())].into_iter());
-        assert_eq!(verdict(b"GIT_\xff"), Some(ENVIRONMENT));
-        assert_eq!(verdict(b"OTHER_\xff"), None);
-    }
-
-    /// The id `name` has in the bytes of a packed-refs file.
-    fn scan_packed(
-        content: &[u8],
-        name: &str,
-        hex: usize,
-    ) -> std::result::Result<Option<String>, &'static str> {
-        let records = packed_records(content, hex).map_err(|doubt| doubt.0)?;
-        let packed = Packed {
-            content: content.to_vec(),
-            records,
-            theirs: None,
-            replace: false,
-            taken: 0,
-        };
-        Ok(packed.find(name.as_bytes(), hex))
-    }
-
-    #[test]
-    fn a_loose_ref_is_read_only_in_its_plain_forms() {
-        let id = "0123456789abcdef0123456789abcdef01234567";
-        let read = |content: &str| parse_loose(content.as_bytes(), 40);
-        let found = Some(Loose::Id(id.to_owned()));
-        for tail in ["", "\n", " ", "\t", "\r\n", " junk\n", "\nmore\n"] {
-            assert_eq!(read(&format!("{id}{tail}")), found, "{tail:?}");
-        }
-        assert_eq!(read(&id.to_ascii_uppercase()), found);
-        for content in [
-            String::new(),
-            "\n".to_owned(),
-            id[..39].to_owned(),
-            format!("{}\n", &id[..39]),
-            format!("{id}0"),
-            format!("{id}junk"),
-            format!("{id}\0"),
-            format!(" {id}"),
-            format!("{}g", &id[..39]),
-            "ref:refs/heads/main".to_owned(),
-            "Ref: refs/heads/main".to_owned(),
-            "ref: refs/heads/\u{ff}".replace('\u{ff}', "\u{fffd}"),
-        ] {
-            let expected = content
-                .ends_with('\u{fffd}')
-                .then(|| Loose::Symbolic("refs/heads/\u{fffd}".to_owned()));
-            assert_eq!(read(&content), expected, "{content:?}");
-        }
-        assert_eq!(parse_loose(b"ref: refs/heads/\xff\n", 40), None);
-        assert_eq!(read(id), parse_loose(id.as_bytes(), 40));
-        assert_eq!(parse_loose(id.as_bytes(), 64), None);
-        // The target is taken as it is; whether it names a ref is asked later.
-        for (content, target) in [
-            ("ref: refs/heads/main\n", "refs/heads/main"),
-            ("ref: refs/heads/main", "refs/heads/main"),
-            ("ref:  refs/heads/main\n", " refs/heads/main"),
-            ("ref: refs/heads/main \n", "refs/heads/main "),
-            ("ref: refs/heads/main\r\n", "refs/heads/main\r"),
-            ("ref: refs/heads/main\nmore\n", "refs/heads/main\nmore"),
-        ] {
-            assert_eq!(read(content), Some(Loose::Symbolic(target.to_owned())));
-            let named = ref_name(target).is_ok();
-            assert_eq!(named, target == "refs/heads/main", "{content:?}");
-        }
-    }
-
-    #[test]
-    fn packed_refs_are_read_only_as_git_writes_them() {
-        let (a, b) = ("a".repeat(40), "b".repeat(40));
-        let header = "# pack-refs with: peeled fully-peeled sorted \n";
-        let scan = |content: &str, name: &str| scan_packed(content.as_bytes(), name, 40);
-        let records = format!("{a} refs/heads/a\n{b} refs/tags/t\n^{a}\n");
-        for content in [format!("{header}{records}"), records.clone()] {
-            assert_eq!(scan(&content, "refs/heads/a"), Ok(Some(a.clone())));
-            assert_eq!(scan(&content, "refs/tags/t"), Ok(Some(b.clone())));
-            for name in ["refs/heads/b", "refs/heads", "refs/heads/a ", "refs/tags/T"] {
-                assert_eq!(scan(&content, name), Ok(None), "{name}");
-            }
-        }
-        assert_eq!(scan("", "refs/heads/a"), Ok(None));
-        assert_eq!(scan(header, "refs/heads/a"), Ok(None));
-        let upper = a.to_ascii_uppercase();
-        for content in [
-            "\n".to_owned(),
-            records.trim_end().to_owned(),
-            records.replace('\n', "\r\n"),
-            format!("{records}\n"),
-            format!("\n{records}"),
-            format!("{header}{header}{records}"),
-            format!("# pack-refs with:\n{records}"),
-            format!("# comment\n{records}"),
-            format!("^{a}\n{records}"),
-            format!("{records}^{a}\n"),
-            format!("{records}^{}\n", &a[..39]),
-            format!("{b} refs/tags/t\n{a} refs/heads/a\n"),
-            format!("{a} refs/heads/a\n{b} refs/heads/a\n"),
-            format!("{upper} refs/heads/a\n"),
-            format!("{} refs/heads/a\n", &a[..39]),
-            format!("{a}0 refs/heads/a\n"),
-            format!("{a}  refs/heads/a\n").replacen("  ", "\t", 1),
-            format!("{a} \n"),
-            format!("{a}\n"),
-            format!("{a} refs/heads/a\0\n"),
-            format!("{a} refs/heads/\u{7f}\n"),
-            format!("{header}{a} refs/heads/a\tx\n"),
-            "garbage here\n".to_owned(),
-            format!("{} refs/heads/a\n", "a".repeat(64)),
-        ] {
-            assert_eq!(
-                scan(&content, "refs/heads/a"),
-                Err(PACKED_REFS),
-                "{content:?}"
-            );
-        }
-        let long = format!("{} refs/heads/a\n", "a".repeat(64));
-        let found = scan_packed(long.as_bytes(), "refs/heads/a", 64);
-        assert_eq!(found, Ok(Some("a".repeat(64))));
-    }
-
-    #[test]
-    fn a_commit_is_linked_only_by_the_head_git_writes() {
-        let id = "0123456789abcdef0123456789abcdef01234567";
-        let who = "A U Thor <author@example.invalid>";
-        let head = |parents: &str, committer: &str| {
-            format!("tree {id}\n{parents}author {who} 5 +0000\ncommitter {committer}\n\ntext\n")
-        };
-        let links = |text: String| {
-            commit_links(text.as_bytes(), 40).map(|(parents, seconds)| (parents.len(), seconds))
-        };
-        let parent = format!("parent {id}\n");
-        assert_eq!(links(head("", &format!("{who} 17 +0100"))), Some((0, 17)));
-        assert_eq!(
-            links(head(&parent.repeat(3), &format!("{who} 0 -1130"))),
-            Some((3, 0))
-        );
-        assert_eq!(
-            links(head(
-                "",
-                "Odd > Name <odd@example.invalid> 123456789012345678 +0000"
-            )),
-            Some((0, 123_456_789_012_345_678))
-        );
-        for committer in [
-            who.to_owned(),
-            format!("{who} 17"),
-            format!("{who} 17 0100"),
-            format!("{who} 17 +100"),
-            format!("{who} 17 +01000"),
-            format!("{who}  17 +0100"),
-            format!("{who} -17 +0100"),
-            format!("{who} +17 +0100"),
-            format!("{who} 1234567890123456789 +0000"),
-            format!("{who} 17 +0100 "),
-            "no mail 17 +0100".to_owned(),
-        ] {
-            assert_eq!(links(head("", &committer)), None, "{committer:?}");
-        }
-        let upper = format!("parent {}\n", id.to_uppercase());
-        for parents in [&upper, "parent 0123\n", "parent  \n"] {
-            assert_eq!(links(head(parents, &format!("{who} 17 +0100"))), None);
-        }
-        let text = head("", &format!("{who} 17 +0100"));
-        assert_eq!(links(text.replacen("author", "Author", 1)), None);
-        assert_eq!(links(text.replacen("tree ", "tree  ", 1)), None);
-        assert_eq!(links(text[..text.len() - 5].to_owned()), Some((0, 17)));
-        assert_eq!(links(text[..text.find("\n\n").unwrap()].to_owned()), None);
-        assert_eq!(commit_links(text.as_bytes(), 64), None);
-    }
-
-    #[test]
-    fn arguments_git_would_recompose_are_not_plain() {
-        for argument in ["", "refs/heads/main", "\u{e4}", "\u{4e2d}\u{6587}"] {
-            assert!(plain(argument).is_ok(), "{argument:?}");
-        }
-        assert!(plain("refs/heads/a\u{308}").is_err());
     }
 }

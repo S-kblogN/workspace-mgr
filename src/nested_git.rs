@@ -804,18 +804,15 @@ mod tests {
     }
 }
 
-/// The boundaries of nested repositories have to be found and judged the
-/// same whether `git check-ignore` or the Git library names the rules.
+/// The boundaries of nested repositories, found and judged by the ignore
+/// rules read in the process and by `git check-ignore` for a stand-in
+/// work tree.
 #[cfg(all(test, unix))]
-mod ignore_backend_tests {
+mod ignore_query_tests {
     use super::*;
     use crate::git::twin;
-    use std::fmt::Debug;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
-
-    const FOLDED_ESCAPE: &str = "an escape while case is folded";
-    const FOLDED_CLASS: &str = "a class while case is folded";
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -867,23 +864,9 @@ mod ignore_backend_tests {
             fs::create_dir_all(self.repo.root.join(directory).join(".git")).unwrap();
         }
 
-        /// What both backends give for `query`, an error as its text.
-        /// `route` is what the library says to every ignore query: `None`
-        /// when it answers.
-        fn both<T: PartialEq + Debug>(
-            &self,
-            route: Option<&'static str>,
-            query: impl Fn(&GitRepo) -> Result<T>,
-        ) -> std::result::Result<T, String> {
-            let (git, library, asked) =
-                twin::both(|| query(&self.repo).map_err(|error| error.to_string()));
-            let at = self.repo.root.display();
-            assert_eq!(library, git, "the backends disagree at {at}");
-            assert!(
-                !asked.is_empty() && asked.iter().all(|asked| *asked == route),
-                "expected {route:?} at {at}, found {asked:?}"
-            );
-            library
+        /// What `query` gives, an error as its text.
+        fn ask<T>(&self, query: impl Fn(&GitRepo) -> Result<T>) -> std::result::Result<T, String> {
+            query(&self.repo).map_err(|error| error.to_string())
         }
     }
 
@@ -902,7 +885,7 @@ mod ignore_backend_tests {
     }
 
     #[test]
-    fn ignored_directories_are_opaque_under_both_backends() {
+    fn ignored_directories_are_opaque() {
         if !twin::alone!() {
             return;
         }
@@ -923,19 +906,17 @@ mod ignore_backend_tests {
             fixture.write("task/twice/file", "included again\n");
             fixture.write("task/deep/below/file", "below an ignored directory\n");
             fixture.write("task/plain/file", "content\n");
-            let opaque = fixture.both(None, |repo| opaque_ignored_directories(repo, "task"));
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "task"));
             assert_eq!(
                 opaque.unwrap(),
                 set(&["task/cache", "task/deep", "task/vendor"])
             );
             // Asked below an ignored directory, `git` lists that one.
-            let below = fixture.both(None, |repo| {
-                opaque_ignored_directories(repo, "task/deep/below")
-            });
+            let below = fixture.ask(|repo| opaque_ignored_directories(repo, "task/deep/below"));
             assert_eq!(below.unwrap(), set(&["task/deep"]));
-            let found = fixture.both(None, |repo| roots(repo, "task"));
+            let found = fixture.ask(|repo| roots(repo, "task"));
             assert_eq!(found.unwrap(), ["task/vendor"]);
-            fixture.both(None, |repo| validate(repo, "task")).unwrap();
+            fixture.ask(|repo| validate(repo, "task")).unwrap();
         });
     }
 
@@ -949,40 +930,53 @@ mod ignore_backend_tests {
                 fixture.marker(root);
             }
             fixture.write("task/.gitignore", "/[[]literal]/\n/with space/\n");
-            let opaque = fixture.both(None, |repo| opaque_ignored_directories(repo, "task"));
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "task"));
             assert_eq!(opaque.unwrap(), set(&["task/[literal]", "task/with space"]));
-            let refusal = fixture.both(None, |repo| validate(repo, "task"));
+            let refusal = fixture.ask(|repo| validate(repo, "task"));
             assert_eq!(
                 refusal.unwrap_err(),
                 "nested Git repository \"task/back\\\\slash\" must be ignored as an entire directory by a shared .gitignore before archiving"
             );
-            // The library does not vouch for an escape, or for a class
-            // with a capital letter, where case is folded.
-            let escape = fold.then_some(FOLDED_ESCAPE);
+            // An escaped byte that is no capital letter is the library's
+            // to read whether case is folded or not.
             fixture.write("task/.gitignore", "/back\\\\slash/\n/with space/\n");
-            let refusal = fixture.both(escape, |repo| validate(repo, "task"));
+            let refusal = fixture.ask(|repo| validate(repo, "task"));
             assert!(refusal.unwrap_err().contains("task/[literal]"));
             fixture.write(
                 "task/.gitignore",
                 "/[[]literal]/\n/back\\\\slash/\n/with space/\n",
             );
-            fixture.both(escape, |repo| validate(repo, "task")).unwrap();
-            let found = fixture.both(escape, |repo| roots(repo, "task"));
+            fixture.ask(|repo| validate(repo, "task")).unwrap();
+            let found = fixture.ask(|repo| roots(repo, "task"));
             assert_eq!(
                 found.unwrap(),
                 ["task/[literal]", "task/back\\slash", "task/with space"]
             );
-            let class = fold.then_some(FOLDED_CLASS);
+            // So is a class that holds a letter in both cases; one with
+            // a capital alone is not where case is folded.
+            fixture.marker("both/desktop");
+            fixture.marker("both/Desktop.d");
+            fixture.write("both/.gitignore", "/[Dd]esktop/\n/[Dd]esktop.[!Dd]/\n");
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "both"));
+            assert_eq!(opaque.unwrap(), set(&["both/desktop"]));
+            fixture.write("both/.gitignore", "/[Dd]esktop/\n/\\Desktop.d/\n");
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "both"));
+            match fold {
+                // `git` holds the lowered name against the escaped capital.
+                true => assert_eq!(opaque.unwrap(), set(&["both/desktop"])),
+                false => assert_eq!(opaque.unwrap(), set(&["both/Desktop.d", "both/desktop"])),
+            }
             fixture.marker("classes/desktop");
             fixture.marker("classes/Other");
             fixture.write("classes/.gitignore", "/[Dd]esktop/\n/[O]ther/\n");
-            let opaque = fixture.both(class, |repo| opaque_ignored_directories(repo, "classes"));
-            let judged = fixture.both(class, |repo| validate(repo, "classes"));
+            let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "classes"));
+            let judged = fixture.ask(|repo| validate(repo, "classes"));
             if fold {
-                // `git` lowers the name and holds it against the capital
-                // letter of the class as it stands.
+                // `git`, which answers for the stand-in work tree, lowers
+                // the name and holds it against the capital letter of the
+                // class as it stands; the rules read in-process fold both.
                 assert_eq!(opaque.unwrap(), set(&["classes/desktop"]));
-                assert!(judged.unwrap_err().contains("classes/Other"));
+                judged.unwrap();
             } else {
                 assert_eq!(opaque.unwrap(), set(&["classes/Other", "classes/desktop"]));
                 judged.unwrap();
@@ -999,7 +993,7 @@ mod ignore_backend_tests {
                 fs::write(odd.join("file"), "payload\n").unwrap();
                 fixture.write("other/tmp/file", "payload\n");
                 fixture.write("other/.gitignore", b"/cach\xe9/\n/tmp/\n");
-                let opaque = fixture.both(None, |repo| opaque_ignored_directories(repo, "other"));
+                let opaque = fixture.ask(|repo| opaque_ignored_directories(repo, "other"));
                 let mut expected = set(&["other/tmp"]);
                 expected.insert(b"other/cach\xe9".to_vec());
                 assert_eq!(opaque.unwrap(), expected);
@@ -1021,7 +1015,7 @@ mod ignore_backend_tests {
             let judged = |root: &str| {
                 fixture.marker(root);
                 let roots = [root.to_owned()];
-                fixture.both(None, |repo| validate_roots(repo, &roots))
+                fixture.ask(|repo| validate_roots(repo, &roots))
             };
             let unignored = |root: &str| {
                 format!(
@@ -1055,7 +1049,7 @@ mod ignore_backend_tests {
             // All of them at once: the first that fails is named.
             let all = ["task/shared", "task/own", "task/user", "task/local"].map(str::to_owned);
             assert_eq!(
-                fixture.both(None, |repo| validate_roots(repo, &all)),
+                fixture.ask(|repo| validate_roots(repo, &all)),
                 Err(local("task/user", user))
             );
         });

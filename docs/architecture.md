@@ -212,666 +212,243 @@ release, a repository declares the oldest compatible release in
 
 ## Git access
 
-Git is reached in two ways: local read-only queries, and local writes that
-need no index and no work tree, are done inside the process by the `gix`
-library when it is sure of the result, and everything else runs the `git`
-executable. The rules for the first are under
-[Queries answered in the process](#queries-answered-in-the-process),
-[Writes made in the process](#writes-made-in-the-process),
-[Comparisons and walks made in the process](#comparisons-and-walks-made-in-the-process).
-The one question about ignore rules that has a library body, and why `git`
-still answers it, is under
-[Ignore rules resolved in the process](#ignore-rules-resolved-in-the-process).
+Every Git helper of `GitRepo` (`src/git.rs`) has exactly one implementation.
+It is either done inside the process with the `gix` library, or it runs the
+`git` executable. No helper has both, nothing chooses between them at run
+time, and an in-process helper never falls back to `git`: where it cannot
+give the right answer it fails with an error that says why. There is no
+environment variable that changes this.
 Why every command that talks to a remote runs `git` is under
 [Network operations stay with git](#network-operations-stay-with-git).
 
-- Git 2.36.0 or newer is required. The version is asked once per process,
-  before the first Git command, and an older Git is refused with one error.
-  2.36.0 is the release that has every option the commands use: `worktree list
-  -z` and `checkout-index --ignore-skip-worktree-bits` came with it, and no
-  option of a later release is used.
+- Git 2.36.0 or newer is required for the helpers that run it. The version
+  is asked once per process, before the first Git command, and an older Git
+  is refused with one error. 2.36.0 is the release that has every option the
+  commands use: `worktree list -z` and `checkout-index
+  --ignore-skip-worktree-bits` came with it, and no option of a later
+  release is used.
 - Git runs with `LC_MESSAGES=C` and without `LC_ALL` and `LANGUAGE`; the
-  character type of `LC_ALL` is kept as `LC_CTYPE`. The few decisions that read
-  Git's wording (a locked ref, a ref Git skips with a warning, "not a git
-  repository") therefore do not depend on the user's language.
+  character type of `LC_ALL` is kept as `LC_CTYPE`. The few decisions that
+  read Git's wording therefore do not depend on the user's language.
 - Git runs without the four `GIT_*_PATHSPECS` variables. Every pathspec is
   passed with explicit magic, mostly `:(literal)`, and a mode inherited from
   the caller would change what it matches.
-- Local read-only queries are functions of `GitRepo` in `src/git.rs`: refs
-  (`optional_oid`, `symbolic_target`, `refs_under`, `current_branch`), ancestry
-  (`is_ancestor`, `merge_base`), paths at a revision (`tree_entry`,
-  `tree_entries`, `list_tree`, `file_bytes_at`, `file_text_at`), objects
-  (`has_commit`, `object_types`, `object_sizes`, `peel`, `read_blobs`), and
-  repository discovery and the worktree listing. Their signatures carry no Git
-  argument lists and no raw output, so their bodies can be replaced without
-  touching callers. Tree comparisons and history walks are functions of
-  `GitRepo` too (`changed_paths`, `tree_changes`, `new_objects`,
-  `history_changes`, and the five that always run `git`), and so are the
-  questions about ignore rules and attributes (`ignore_rules`,
-  `shadow_ignore_rules`, `shadow_ignored`, `ignores_unindexed`,
-  `ignores_untracked`, `filter_attribute`). A test scans the other source
-  files for raw query commands, `diff-tree`, `rev-list`, `log`, `show`,
-  `check-ignore` and `check-attr` among them, and fails when one appears;
-  the one exception (a read of a private index) is pinned to its call.
+- The signatures of the helpers carry no Git argument lists and no raw
+  output. A test scans the other source files for raw query commands,
+  `diff-tree`, `rev-list`, `log`, `show`, `check-ignore` and `check-attr`
+  among them, and fails when one appears; the one exception (a read of a
+  private index) is pinned to its call.
 - Each query has three outcomes: a value, absent (or "no"), and an error. A
-  Git failure, a ref Git cannot read, or a revision that is not a tree is an
-  error and is never read as absent, because several of these answers decide
-  whether S3 data may be deleted. Tests run each function and the Git command
-  it stands for on the same temporary repository and require equal answers,
-  including the absent and error cases.
-- Ref updates, loose object writes, object IDs, config reads and remote
-  URLs are functions of `GitRepo` as well (`update_ref`, `write_blob`,
-  `hash_object`, `config_read`, `remote_urls`). Ref deletions, commits and
-  index and work-tree operations call Git with their argument lists as
-  before.
+  ref that cannot be read, an object that is not stored where one is needed,
+  or a revision that is not a tree is an error and is never read as absent,
+  because several of these answers decide whether S3 data may be deleted.
 - Every read from a remote is a function of `GitRepo` that runs `git`:
   ref listings (`remote_branch_oid`, `remote_refs`, `remote_refs_bytes`,
   `remote_heads`, `remote_default_branch`) and fetches (`fetch_branch`,
-  `fetch_branch_objects`, `fetch_objects`, `fetch_mirror`). They have no
-  library body, and `WORKSPACE_MGR_GIT_BACKEND` chooses nothing for them.
-  The scan named above covers `ls-remote` and `fetch` as well. Pushes
-  still pass their argument lists at the call site and are not scanned.
-  The reasons are under
-  [Network operations stay with git](#network-operations-stay-with-git).
+  `fetch_branch_objects`, `fetch_objects`, `fetch_mirror`). The scan named
+  above covers `ls-remote` and `fetch` as well. Pushes still pass their
+  argument lists at the call site and are not scanned.
 
-### Queries answered in the process
+### Helpers done in the process
 
 The `gix` library (pinned to one exact version, built without its network
-features and without C code) is named only in `src/git/library.rs`. Each query
-there has the `git` body next to it in `src/git.rs`, and a library body
-returns either the value `git` would print or a doubt; on a doubt the `git`
-body runs, so every error a user sees is still Git's.
+features and without C code) is named only in `src/git/library.rs` and
+`src/git/facts.rs`. These helpers use it and start no `git` process:
 
-The library answers:
+- names: `is_valid_branch`, `validate_branch`, `validate_remote_name`;
+- repository discovery and directories: `discover`, `common_dir`, `git_dir`;
+- configuration: `config_read`, `remote_urls`;
+- refs: `optional_oid`, `symbolic_target`, `current_branch`, and the write
+  `update_ref`;
+- objects: `object_types`, `has_commit`, `read_blobs`, `blob_text`,
+  `unreplaced_object`, `peel`, and the writes `hash_object` and
+  `write_blob`;
+- trees: `tree_entries`, `tree_entry`, `list_tree`, `file_bytes_at`,
+  `file_text_at` and the lookups built on them;
+- ancestry: `is_ancestor`, `merge_base`;
+- comparisons and walks: `changed_paths`, `tree_changes`, `changes_within`,
+  `new_objects`, `history_changes`;
+- ignore rules of the checkout itself, the index left aside: `ignore_rules`
+  and `ignores_unindexed`.
 
-- whether a branch or remote name is valid;
-- the ID a full ref name or `HEAD` resolves to, the target of a symbolic ref,
-  and the current branch;
-- the kind of an object, blob content, and an object as stored (ignoring
-  replace refs);
-- tree entries at given paths, recursive tree listings without sizes, the
-  content of a file at a revision, and the object or tree a revision finally
-  names;
-- whether one commit is an ancestor of another, and their merge base;
-- the Git directory and common directory of a checkout, and whether a
-  directory is the top level of one.
+How they work:
 
-The library opens the repository for one query and drops it afterwards, as a
-`git` process would. Nothing read from the repository is kept between
-queries, so a ref, object or pack that a `git` process wrote in between is
-seen, and a handle is never shared between threads. Within one query the
-`packed-refs` file is read once for all the refs whose loose file was looked
-for before that reading, and again for any ref looked for later: `git
-pack-refs` writes the packed file before it removes a loose one, so in this
-order a ref that exists is found.
+- The repository is opened for one call and dropped afterwards, as a `git`
+  process would. Nothing read from it is kept between calls, so a ref,
+  object or pack that a `git` process wrote in between is seen, and a
+  handle is never shared between threads.
+- The library reads Git's whole configuration as `git` does: the system's,
+  the user's (`~/.gitconfig` and the XDG file), the repository's, the one
+  of a linked checkout, `include` and `includeIf` sections, and the
+  `GIT_CONFIG_*` variables, `GIT_CONFIG_PARAMETERS` (what `git -c` hands
+  to an alias or a hook) among them. Config values, remote URLs with
+  `url.<base>.insteadOf` and `pushInsteadOf`, the committer of a reflog
+  entry, `core.logAllRefUpdates`, `core.ignoreCase` and
+  `core.excludesFile` all come from that one reading.
+- A revision is a full object ID, `HEAD` or a full `refs/...` name. No
+  caller passes anything else, and the rest of Git's revision syntax is not
+  read.
+- Loose objects, packs of any size, multi-pack indexes, alternates,
+  `packed-refs` files of any size, linked checkouts, a separate Git
+  directory, SHA-1 and SHA-256, shallow repositories and replace refs are
+  read by the library. `unreplaced_object` ignores replace refs by
+  definition; every other read follows them as `git` does.
+- A comparison of two trees is made over the trees themselves, in Git's
+  entry order, without rename detection; a selection of changed paths is a
+  list of plain suffixes or one plain file name. The history walk of
+  `history_changes` follows Git's rules for a range with first-parent
+  history simplification by tree. Neither reads the index, the
+  commit-graph file or `diff.*` settings.
+- `update_ref` locks the ref as Git does, checks the expected old value
+  under the lock, and writes the reflog entries Git writes, including the
+  one of `HEAD` when `HEAD` names the branch. The time zone of the entry is
+  the system's, read by the `jiff` library.
+- `write_blob` and `hash_object -w` write a loose object through a
+  temporary file and a rename and read it back; an object that is stored
+  already is not written again, and its loose file is freshened.
+- `ignore_rules` is Git's own walk over the library's pattern lists: the
+  `.gitignore` files from the root down to the directory of the path,
+  `info/exclude` and `core.excludesFile` are read anew in each call, a
+  directory that a rule excludes decides for everything below it, and the
+  answer is the file, line and pattern of the deciding rule.
+  `ignores_unindexed` asks it for one path and reads an error as "no".
+  A byte order mark of UTF-8 at the start of a file is passed over, as
+  Git does, and no other mark is.
 
-`git` answers whenever the library has a doubt:
+### Setups that are refused
 
-- A ref that does not exist, an object that is not stored and a revision that
-  does not resolve are always `git`'s to report, with its error. The library
-  says "no" only for what it has read in full: a path that a tree it read
-  does not have, a ref that is not symbolic, a detached `HEAD`, a commit that
-  is not an ancestor after a walk of verified commits.
-- A revision is taken only as a full object ID, `HEAD` or a full `refs/...`
-  name. Abbreviations and the rest of Git's revision syntax stay with `git`.
-- An object answer is given only after Git's own checks were made: a loose
-  object must be one whole stream that hashes to its ID, and every pack must
-  match its index. Ref files, `packed-refs`, trees, commits and tags must be
-  in the form Git writes. Anything else is a doubt.
-- A repository with a multi-pack index, an object above 512 MiB, a tree
-  deeper than 256 levels, an ancestry walk that reads more than 512 commits
-  and a pair of commits with several best common ancestors are left to `git`.
-- A tree listing with sizes and the kind of an object above 1 MiB are left to
-  `git`, which reads the header of an object where the library would read and
-  hash all of it.
+An in-process helper fails with `unsupported Git setup: ...`, naming the
+setup, where the library would not give the answer `git` gives. `git` is
+not run instead.
 
-These cases use `git` for every query that reads the repository. Name
-validation opens no repository and is answered in the process whatever the
-environment and the repository are:
+- Refs stored in a reftable (`extensions.refStorage`), a repository format
+  version above 1 (the library does not open it), and an extension other
+  than `noop`, `objectFormat`, `partialClone`, `preciousObjects`,
+  `refStorage = files`, `relativeWorktrees` and `worktreeConfig`. Refused
+  for every helper.
+- `GIT_DIR` or `GIT_COMMON_DIR` that name another repository than the one
+  the command works in, `GIT_WORK_TREE` that names another directory than
+  its root, and `GIT_OBJECT_DIRECTORY` or
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Refused for every helper.
+- A grafts file (`info/grafts` or `GIT_GRAFT_FILE`). Refused by the helpers
+  that walk history (`is_ancestor`, `merge_base`, `new_objects`,
+  `history_changes`); objects, refs and trees are read as usual.
+- An object that is not stored in a partial clone (a repository with a
+  promisor remote). `git` would fetch it; the helpers contact no remote
+  and name the object. Fetch it with `git` and repeat the command.
+- A `reference-transaction` hook, as an executable file in the hooks
+  directory or as a `hook.<name>.event` setting. Refused by `update_ref`,
+  which cannot run it; the ref is left as it is.
+- A remote that only a legacy file `remotes/<name>` or `branches/<name>` in
+  the Git directory defines. Refused by `remote_urls`.
+- A tree nested deeper than 128 directories.
+- A directory below the root of a checkout as the place of a `GitRepo`: the
+  library opens a repository at its root (or at a bare repository) and
+  does not search upwards. `discover` is the helper that searches.
 
-- A `GIT_` environment variable that is not on a short list of variables
-  known to change no read (`GIT_TRACE*`, author and committer identity,
-  `GIT_SSH*`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT` and the like). The library
-  reads no environment variable, so `GIT_DIR`, `GIT_WORK_TREE`,
-  `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
-  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`,
-  `GIT_CEILING_DIRECTORIES`, every `GIT_CONFIG_*` and any `GIT_` name nobody
-  thought of send the query to `git`.
-- A bare repository, and a root that is a subdirectory of a checkout or lies
-  inside a Git directory.
-- A root whose path is not UTF-8: `git` is given the root as text.
-- `extensions.refStorage = reftable`, a `reftable` directory, a repository
-  format version above 1 and any extension other than `objectFormat`, `noop`
-  and `preciousObjects`. `extensions.worktreeConfig` is among them: its second
-  config file can call a checkout bare or move its work tree.
-- Replace refs, except for the read that ignores them by definition. They
-  are looked for in Git's order, loose files before `packed-refs`, and the
-  library's own replacement list is not used.
-- An `info/grafts` file. A shallow repository for ancestry, and for every
-  query a `shallow` file that is not a list of full object IDs, one a line.
-- An alternate object store that has alternates of its own. Git follows such
-  a chain through a few stores only; one level is read alike.
-- `core.maxTreeDepth` in the repository's own config file, and
-  `core.hooksPath` there without a value.
-- A configuration Git refuses to start with; see below.
-- A promisor remote (a partial clone), because Git would fetch a missing
-  object.
-- An `include` or `includeIf` section in the repository's own config file.
-- A repository or `.git` file that the current user does not own, and a
-  `core.worktree` that points elsewhere.
-- `WORKSPACE_MGR_GIT_BACKEND=git`, the user's way out when a read differs
-  from what `git` prints; see [Platform support](platform-support.md).
+A selection of changed paths that is not plain text (`*`, `?`, `[`, `\`,
+`/` or a leading `:`) is refused as an internal error; no caller passes one.
 
-These stay on `git` by design: ref listings (`refs_under`: the library takes
-its `packed-refs` snapshot before it walks the loose refs, so a ref packed in
-between could be missing from a listing that protects S3 data), the worktree
-listing, on-disk object sizes, everything that touches the index or the work
-tree, every network operation
-([Network operations stay with git](#network-operations-stay-with-git)), and
-the writes listed under
-[Writes made in the process](#writes-made-in-the-process).
+### Helpers that run `git`
 
-The library reads the repository's config file only, and never the user's,
-the system's or the installation's Git config. The keys there that could
-change a read (`core.useReplaceRefs`, `core.precomposeUnicode`,
-`safe.directory`, `safe.bareRepository`) are covered by the rules above.
-Values that a write or a config read needs from those files come from `git`
-itself; see [Git's configuration](#gits-configuration).
+These helpers always run the `git` executable, and nothing else does their
+work:
 
-Git reads its whole configuration before every command and refuses to run
-with a value it cannot read (`core.filemode = maybe`, a `user.name` without a
-value, a file it cannot parse), in whichever file the value is. The library
-reads few of those keys. So before an answer of the library leaves, `git` is
-asked whether it starts in that repository: `git rev-parse --verify -q
-<empty tree>^{tree}`, which reads the configuration and no object of the
-repository. If it fails, the query goes to `git` and the user sees Git's
-error. A success is remembered for the process and asked again when one of
-these files has changed (size, times, inode): the repository's `config` and
-`config.worktree`, `~/.gitconfig`, `$XDG_CONFIG_HOME/git/config` (or
-`~/.config/git/config`) and `/etc/gitconfig`. A command therefore starts one
-extra `git` process per repository, and a second one when it needs Git's
-configuration (below); the library itself starts none.
+- `worktrees` and `primary_worktree_of`: the worktree listing, with its
+  locked and prunable states, is Git's own bookkeeping.
+- `refs_under`: a listing that protects S3 data must not miss a ref that is
+  packed while it is listed; `git for-each-ref` reads both stores in the
+  safe order.
+- `object_sizes`: the size of an object on disk depends on how Git packed
+  it.
+- `filtered_worktree_hashes`, `filter_attribute`: clean filters and
+  attributes.
+- `visible_paths`, `ignores_untracked`: they read the index.
+- `shadow_ignore_rules`, `shadow_ignored`: ignore rules asked against a
+  stand-in work tree without a repository of its own.
+- `changed_path_lines`: rename detection and Git's quoting of paths.
+- `manifest_history`, `ever_recorded`: `git log --all` with its history
+  simplification over every ref.
+- `commit_message`: the message in the encoding Git prints.
+- Every network operation (`fetch`, `push`, `ls-remote`), for the reasons
+  under [Network operations stay with git](#network-operations-stay-with-git);
+  commits, ref deletions, and everything that touches the index or the work
+  tree.
 
-Differences that are known and left:
+### Known differences from `git`
 
-- Name validation does not ask. With a user or system config file Git cannot
-  parse, `git check-ref-format` fails and the in-process check still answers.
-  A command that also reads the repository or runs `git`, which nearly every
-  command does, fails there as before.
-- `core.maxTreeDepth` set only in the user's or the system's config is not
-  seen: the library lists a tree up to 256 levels deep that such a Git would
-  refuse.
-- A value Git refuses only inside one command, not at its start, is seen only
-  if it is among those probed for this release. `core.hooksPath` without a
-  value is the one found, and it is handled when it is in the repository's
-  own file, not when it is in the user's.
-- A config file that changes during one command in a place not listed above
-  (an included file, a system file elsewhere) is not asked about again.
+Functional equality with `git` is the goal for the in-process helpers, and
+byte-for-byte equality of error texts is not. These differences are known
+and left:
 
-`WORKSPACE_MGR_GIT_BACKEND=git` gives Git's answer in each of these cases.
+- Error texts are the program's own, not Git's.
+- Paths are taken as they stand. `git` rewrites `./x`, `d//x`, `d/../x` or
+  `/x` before it looks; the helpers refuse such a path or find nothing
+  under it. No caller passes one.
+- `list_tree` with several prefixes lists in tree order, not prefix by
+  prefix. `existing_paths` gives nothing for a directory whose tree is not
+  stored, where `git` fails. `new_objects` fails where a tree of the base
+  is not stored, where `git` passes over it.
+- A comparison of trees does not read `.gitmodules` (`ignore = all` hides
+  nothing), `diff.orderFile`, `core.maxTreeDepth`, the index or the
+  commit-graph file.
+- `merge_base` with several best common ancestors gives the one with the
+  newest committer time, and of equals the smallest ID.
+- `current_branch` gives the plain branch name where a tag of the same name
+  makes `git symbolic-ref --short` print `heads/<name>`, and nothing where
+  `HEAD` names a ref outside `refs/heads/`.
+- Ref files and `packed-refs` lines that Git did not write (junk after the
+  ID, a missing space) are read by the library's parser, which accepts or
+  refuses some that Git reads otherwise.
+- `update_ref` takes the `packed-refs.lock` file, so a lock left there
+  refuses the update where Git would go on. An update to the value a ref
+  already has writes no reflog line for `HEAD`. It writes a reflog only
+  where `core.logAllRefUpdates` begins one, also when an older log file is
+  there. A ref that is symbolic, other than a branch reached through
+  `HEAD`, is refused. Without `user.name` and `user.email` the committer
+  is the account name at `localhost`; Git asks the system for the full
+  name and the host. A `TZ` written as a rule and not as a zone name is
+  read by the `jiff` library.
+- `hash_object` does not run Git's checks on the shape of a tree, commit or
+  tag it is given, and an object in a pack is not freshened.
+- `remote_urls` prints bytes of a URL that are not UTF-8 as the Unicode
+  replacement character. `config_read` gives the last value of a key with
+  several values where `git config --bool` would fail, and does not expand
+  `%(prefix)` in a path.
+- A bare repository with `safe.bareRepository = explicit` is read; the
+  program is always sent to it by name.
+- The directories of a linked checkout are named as the file system spells
+  them, which on a case-insensitive file system may differ in case from the
+  `.git` file.
+- Ignore rules: `info/exclude` or `core.excludesFile` that is a directory
+  counts as no file. The source of a rule from `info/exclude` is named
+  `.git/info/exclude` also for a linked checkout or a separate Git
+  directory, where Git prints the absolute path. A class that is not
+  closed the way Git closes it (`[a[:]`), and a line that is only white
+  space or only `/`, are read by the library's pattern parser. Where
+  `core.ignoreCase` is true the library folds case throughout; Git does
+  not fold an escaped capital letter (`\A`), a capital letter that stands
+  alone in a class (`[O]ther`) or a range that runs backwards, and reads
+  the character type of the locale for bytes beyond ASCII. The helpers
+  that run `git` for a stand-in work tree (`shadow_ignore_rules`,
+  `shadow_ignored`) read such a pattern as Git does.
 
-Comparison tests in `src/git/backend_tests.rs` run every query through both
-bodies on the same temporary repositories, in SHA-1 and SHA-256 and in every
-repository shape above, and require equal results and the expected route.
-Each test runs in a process of its own without `GIT_` variables, with
-`TZ=UTC` and with a home directory made for it that holds no configuration,
-so a variable set by `git bisect run` or a hook, the time zone of the
-machine and the settings of whoever runs the tests decide nothing.
+### Tests
 
-### Git's configuration
-
-A config read, a remote URL, every write, and every comparison of trees or
-walk of history need values that may be set in any of Git's config files:
-the committer, `core.hooksPath`, `core.logAllRefUpdates`, `core.fsync`,
-`url.<base>.insteadOf`, and for the comparisons and walks the keys listed
-under [Comparisons and walks made in the process](#comparisons-and-walks-made-in-the-process). The library
-does not work out which files Git reads. `git` is asked once, with `git config
---null --list --show-origin --show-scope`, and every such value is taken from
-what it prints (`src/git/facts.rs`, which does not name `gix`). The answer is
-kept for the process and asked for again when one of the files named above,
-or a file the listing itself names, has changed. So a command that needs the
-configuration starts one `git config` process, however many values it reads.
-
-A listing with an `include.path` or `includeIf` key, an entry from the
-command line or from `config.worktree`, and a listing the parser does not
-take are a doubt for every helper that uses it. The doubt is kept like an
-answer, until one of the files named above changes, so such a command also
-starts one `git config --list` and then one `git` process for each value,
-as 0.8.17 did. When the state of one of those files cannot be told (a
-permission error on the way to it), nothing is kept and each call asks
-again.
-
-The time zone of a reflog entry is the system's, read by the `jiff` library
-at the moment of the write. It is a doubt when `jiff` cannot determine it,
-when `TZDIR` is set, and when `TZ` is anything but the name of a zone
-(letters, digits, `/`, `_`, `-`, `+`, after an optional leading `:`): the C
-library that `git` asks reads a rule written out in `TZ` differently from
-`jiff` on some systems, and macOS ignores `TZDIR`.
-
-From the listing the library answers:
-
-- `git config --get`, `--bool` and `--path --get` for one key: the last
-  entry, as Git prints it. A boolean that is not one of `true`, `yes`, `on`,
-  `1`, `false`, `no`, `off`, `0` or empty, a path that is empty or starts
-  with `~`, `:` or `%(` (Git expands `%(prefix)/`), and a value that is not
-  UTF-8 are left to `git`. The two reads of `core.worktree` run `git`.
-- `git remote get-url [--push] [--all]`, by Git's own rules for
-  `url.<base>.insteadOf` and `pushInsteadOf` over the values as listed; a
-  URL is never parsed. The result is part of a ref namespace (through its
-  SHA-256), so these are left to `git`: a remote that is not set in the
-  repository's own config file, a name outside `[A-Za-z0-9._/-]`, a file
-  `remotes/<name>` or `branches/<name>` in the Git directory, a `url`,
-  `pushurl` or rewrite rule that is missing, empty, not UTF-8 or holds a
-  control byte, one prefix rewritten to two bases, and any `remote.*` or
-  `branch.*` setting Git may refuse or warn about (a key without a value, an
-  unreadable boolean, an unusual refspec).
-
-### Writes made in the process
-
-The library performs:
-
-- the ID of a blob, and of the one tree and commit shape of an archive
-  control object, without writing (`git hash-object --stdin`);
-- the write of such an object as a loose object (`git hash-object -w
-  --stdin`): absent, it is written to a temporary file, renamed, and read
-  back; already loose in the repository's own store, it is read, compared,
-  and its file times are set, as Git freshens it;
-- the update or creation of a ref under `refs/heads/` or `refs/remotes/`
-  with an expected old value, an expected absence, or neither (`git
-  update-ref [-m <message>] <ref> <new> [<old>]`), with the reflog entries
-  Git writes, including the one of `HEAD` when `HEAD` names the branch.
-
-A write is decided before its first byte. Every check that can end in a doubt
-runs before anything is written, and on a doubt `git` does the whole
-operation, so each write is made by exactly one of the two. Once the library
-has begun to write, `git` is not run for that operation: the result is
-success or an error, and a ref update that fails inside its commit is
-reported only after the ref was read again and does not hold the new value.
-A failed compare-and-swap is never a success: an expectation that does not
-hold is found before the locks and again under them, and is then `git`'s to
-refuse in its own words. Every refusal a caller tells apart (a locked ref, a
-mismatch, an existing ref, a hook) is therefore still Git's text.
-
-The library locks a ref with the files Git uses (`<ref>.lock`, `HEAD.lock`,
-`packed-refs.lock`), created exclusively, so a `git` process and the library
-exclude each other. Git takes them in another order than the library, so the
-library waits for none: a lock that is not free at once is a doubt, the locks
-already taken are given up, and `git` does the update with its own waiting.
-Under its locks the library reads `HEAD` and the ref a second time and
-compares them with what it saw before.
-
-`git` makes the write, whole, in these cases, besides the cases of
-[Queries answered in the process](#queries-answered-in-the-process):
-
-- A ref outside `refs/heads/` and `refs/remotes/`; an ID that is not a full
-  lower-case one, or all zeros; an expected absence in a SHA-256 repository
-  (the callers pass 40 zeros, which Git refuses there); a message Git would
-  rewrite or refuse.
-- A `reference-transaction` entry in the hooks directory, executable or not,
-  a `core.hooksPath` that is not an absolute path, and any `hook.<name>.*`
-  key in any config file: Git 2.54 and later runs hooks defined that way,
-  and the library does not work out which event they are for.
-- `core.logAllRefUpdates` set to anything but a true value in any file, any
-  `core.fsync`, `core.fsyncMethod`, `core.fsyncObjectFiles`,
-  `core.filesRefLockTimeout`, `core.packedRefsTimeout`,
-  `core.bigFileThreshold` or `core.preferSymlinkRefs`, and
-  `core.sharedRepository` set outside the repository's own file.
-- A committer that is not given by `GIT_COMMITTER_NAME` and
-  `GIT_COMMITTER_EMAIL` or by `committer.*` and `user.*` exactly as Git would
-  write it, which excludes a name or email that begins or ends with white
-  space of any kind (the library would trim a no-break or ideographic space
-  that Git keeps); `GIT_COMMITTER_DATE`.
-- A `packed-refs` file above 1 MiB (about 15,000 refs). The library reads
-  the file in full, once before and once under the locks, where Git
-  searches it in place; above that size Git is the faster one and holds the
-  locks for less time.
-- A new value that is not stored, or is not a commit under `refs/heads/`; a
-  symbolic ref; `HEAD` reaching the ref through another symbolic ref; a ref
-  that does not hold the expected value.
-- Through `HEAD`: a ref that already holds the new value (Git notes it in
-  the reflog of `HEAD`), and a reflog of `HEAD` or of the branch that does
-  not exist yet, which includes the first commit of an unborn branch.
-- A file or directory where the ref or its reflog would be, a packed ref
-  above or below the name, any lock file in the way, and a `refs/heads` or
-  `refs/remotes` directory that holds no other loose entry: the library
-  would remove the empty directory with its lock where Git keeps it. The
-  first update after `git gc` packed every ref is therefore Git's.
-- An object that is in a pack or only in an alternate (Git freshens the
-  pack), an existing loose file that does not hold the object, a store that
-  cannot be written, a blob above 32 MiB, and any tree or commit that is not
-  the archive control shape (Git checks those as `fsck` does).
-
-These stay on `git` by design:
-
-- `git update-ref -d`: the library rewrites `packed-refs` whole, removes
-  `refs/heads` when it becomes empty, and orders the removal of reflog,
-  packed and loose ref differently. The six deletions are undo and cleanup
-  steps.
-- `git commit-tree`: it needs Git's author and committer rules and failure
-  texts, `i18n.commitEncoding` and Git's recoding of a message, and the ID
-  feeds the push and the purge queue.
-- `git hash-object` with filters, `git var`, `git remote`, the reads of
-  `core.worktree`, and `git config --list` itself.
-- Everything that touches the index or the work tree, and every network
-  operation
-  ([Network operations stay with git](#network-operations-stay-with-git)).
-
-Tests in `src/git/backend_tests/` make each write once by `git` and once by
-the library on two copies of one repository and require equal results and
-equal repositories afterwards: refs, reflogs, `packed-refs`, `HEAD`, the
-object set, file modes, and no lock or temporary file. Writers of both kinds
-are also run against each other on one ref, and `tests/git_backends.rs` runs
-whole commands under each backend.
-
-The differences that are known and left are listed under
-[Platform support](platform-support.md).
-
-### Comparisons and walks made in the process
-
-Four questions about trees and history have a library body:
-
-- `changed_paths`: the paths that differ between two commits, sorted (`git
-  diff --name-only --no-renames -z <old> <new> --`). A refresh asks it to
-  decide what to materialize.
-- `tree_changes`: the entries that differ between two trees, with modes, IDs
-  and status letters in Git's order: all of them, those whose name ends in
-  one of some suffixes, or those with one file name (`git diff-tree -r -z
-  --no-renames <old> <new> [-- <pathspecs>]`). The cloud-usage measurement
-  asks it three times.
-- `history_changes`: what each commit of a branch beyond its base changed
-  among the pointer files, oldest first (`git log --reverse --full-history
-  --raw -z --no-renames --format=%H <tip> --not <base> -- <pathspecs>`). The
-  cloud-usage measurement replays it.
-- `new_objects`: the commits, trees and blobs reachable from some commits
-  or trees and not from others, under the names Git lists them with (`git
-  rev-list --objects <wanted> --not <known>`). The cloud-usage measurement
-  asks it twice.
-
-The first three are answered by the library in a release. `new_objects` is
-answered by `git`: its library body passes the same tests and is not faster
-where it counts (see [Performance](performance.md#measurements)), so it
-runs only in tests and under the test-only backend value `library`.
-
-The bodies do not use the library's own tree diff, revision walk, tree
-editor or index code. Each of those differs from `git` in a way that shows
-here: the diff visits entries in another order and with other modes, the
-walk ignores an excluded commit that is missing, orders equal commit times
-differently, and has no object listing and no path limiting. Each body is
-instead a port of the rules in Git's own source that decide the output,
-over trees and commits read by the readers of
-[Queries answered in the process](#queries-answered-in-the-process), which
-check every object before they use it:
-
-- The comparison walks two trees in Git's entry order, in which a name
-  sorts differently as a file and as a directory, and reads a subtree only
-  where the IDs differ. A file that becomes a directory is a deletion and
-  additions, a file that becomes a link or a submodule is a type change.
-- The range walk is Git's `limit_list`: commits come off a queue ordered
-  by commit date, and the walk goes on for a few commits after everything
-  left is excluded. Git's answer is therefore not always the true
-  difference: with commit dates that run backwards, `git rev-list <a> --not
-  <b>` can list a commit that `<b>` reaches. The port lists the same
-  commit, and tests hold a constructed case and the random ones where this
-  happens.
-- `history_changes` judges each commit against the parents that count, as
-  Git's `--full-history` does with paths, and looks at merges a second time
-  after the walk. A commit that changed none of the paths is left out, and
-  a merge that stays is shown without records, as `git log --raw` shows it.
-  Without paths every commit of the range is shown.
-- `new_objects` lists commits, then the wanted trees, then the trees of
-  the commits, each tree and blob once under the name it is first met
-  with, and leaves out what the trees of the excluded side hold.
-
-Each call is bounded, and a bound that is passed is a doubt before any
-answer, never a shortened list: 512 commits read by one walk (506 shown at
-most, because the walk reads past the range), 256 levels of trees, and
-4,000 trees read by one listing. A walk has to come down from the base to
-the tip when the tip is behind the base, so the 512 count the commits
-between them as well. `history_changes` compares no tree before its walk
-is over, so a range that is too long costs the commits read and no more.
-`tree_changes` and `changed_paths` read 256 trees however they are stored;
-past that a tree stored as a loose file sends the comparison to `git`,
-which reads such files faster, and trees in packs are read on. A level
-that alone holds more differing directories than the bound leaves is
-handed over before the directories are read.
-
-An empty answer is positive knowledge: both trees were read wherever their
-IDs differ, and every commit the walk used was read. A missing object, an
-unknown revision and every other failure are `git`'s to report. No answer
-of these four authorizes a deletion, and every caller stops on an error.
-
-`git` answers, besides the cases of
-[Queries answered in the process](#queries-answered-in-the-process):
-
-- By configuration, read from Git's listing and judged by section, so that
-  a key nobody measured goes to `git`. For all four: `core.maxTreeDepth`,
-  a `core.hooksPath` without a value in any file (Git dies on it), and
-  `remote.<name>.promisor` or `partialclonefilter`. For the three that
-  stand for `diff`, `diff-tree` and `log`: any key in the sections `diff`
-  and `color`, except `color.ui` and `color.diff` with one of Git's switch
-  words and `diff.tool` and `diff.guitool` with a value. For
-  `tree_changes` also any key in `index`, which `git diff-tree` reads with
-  the index. For `history_changes` also any key in `log`, `format`, `grep`
-  and `mailmap`. A setting in the user's file sends only the helpers of
-  that command to `git`.
-- `tree_changes` when `git` has not made such a comparison in this process
-  while the index file was in its present state. `git diff-tree` reads the
-  index before it compares and fails on one it cannot read, and the library
-  does not judge an index. So the first comparison of a process, and the
-  first after the index changed, is `git`'s, and its success is the proof
-  for the next ones; no extra process is started. A split index
-  (`sharedindex.*`) and an index whose state cannot be told are never
-  remembered.
-- A submodule entry that moves, appears or disappears among the paths
-  kept, in any comparison a body makes, shown or not: `submodule.<name>.ignore`
-  in a configuration file or in `.gitmodules`, and `diff.ignoreSubmodules`,
-  can hide it, and Git reads the index to find `.gitmodules`. A submodule
-  that becomes a file, or the reverse, is shown by Git whatever is set and
-  is answered.
-- A revision that is not a full lower-case object ID (for the two
-  comparisons, also a full ref name); a tag, tree or blob where a commit is
-  meant; and, for the commands that run without `--`, a file or directory
-  below the root of the checkout that has the name of a revision argument,
-  where Git refuses the argument as ambiguous.
-- A suffix or file name outside `[A-Za-z0-9._-]`, and the names `.` and
-  `..`: Git's pathspec matching would decide.
-- A `shallow` file, grafts and replace refs, for a walk.
-- For a listing: an object named both as a directory and as a file, a
-  listed file that is not stored as a blob, and nothing wanted.
-- A tree or commit that is missing, damaged or not in the form Git writes.
-
-These stay on `git` by design:
-
-- The two `git diff --name-only` of an archive cancellation. Git detects
-  renames there by default and does not print the source of one, the
-  library's rename detection needs further crates and differed from Git's
-  in measured cases, and the answer decides whether a branch ref is moved
-  back or deleted. They run once per cancellation.
-- `git log --all` in `doctor` and in the storage migration: the history of
-  every ref, with Git's default simplification deciding the set, and in
-  the migration an empty answer is the permissive one.
-- `git show -s --format=%B` of a re-publication: Git's output encoding
-  rules, one process.
-- Every command that runs on a private index (`GIT_INDEX_FILE`):
-  `read-tree`, `add -A`, `update-index`, `ls-files`, `diff --cached`,
-  `status`, `write-tree`, `restore --staged`, `checkout-index`. The
-  publication index is filled from the work tree by
-  `git add -A` and then read by these commands, so it is not a function of
-  tree objects, and the library's index writing is incomplete. The one
-  flow that only combines trees (an archive cancellation) runs four
-  processes once per cancellation and needs Git's pathspec matching and
-  its "matched nothing" refusal. Nothing is written into an index by the
-  library, and no index is read by it.
-- Everything that touches the real index or the work tree, and every
-  network operation, as before.
-
-Tests in `src/git/backend_tests/` (`diffs.rs`, `listings.rs`, `ranges.rs`,
-`histories.rs`, on the generator in `generated.rs`) ask each helper of both
-bodies and require equal answers, order included, and the expected route,
-in SHA-1 and SHA-256: on random trees and random histories with merges,
-several roots and tied or random commit dates, loose, with a commit-graph
-and after `git gc`; on constructed cases (criss-cross and octopus merges, a
-parent named twice, clock skew, files and directories whose names are
-prefixes of each other, mode and type changes, links, submodules, names
-that are not UTF-8, missing and damaged objects, shallow and grafted
-histories, replace refs, linked work trees); under every key of the
-sections above; after `git` changed the repository in between; and from
-eight threads beside a writer. `tests/git_backends.rs` runs plans,
-publications and refreshes under each backend and counts the `diff-tree`,
-`diff`, `rev-list` and `log` processes each starts.
-
-The differences that are known and left are listed under
-[Platform support](platform-support.md).
-
-## Ignore rules resolved in the process
-
-One question about ignore rules has a library body: `ignore_rules`, the rule
-that decides each of some paths in the checkout itself, with the file that
-holds it, its line and its text, the index left aside (`git check-ignore -v
--z --non-matching --no-index --stdin`). A plan and a publication ask it for
-the content their scopes hide, to refuse content that only a rule outside
-the publication hides. The check of nested repositories asks it for the
-directories an ignore rule makes opaque and for the rule that hides each
-nested repository. No answer authorizes a deletion, and every caller stops
-on an error.
-
-In a release `git` answers it, as it answers every other question about
-ignore rules and attributes. The library body passes the tests below and
-runs only in them and under the test-only backend value `library`. The
-reason follows the list of doubts below, and the numbers are under
-[Performance](performance.md#measurements).
-
-The body does not use the library's own ignore stack, directory walk or
-status. The stack differed from `git` in a fifth of the rows of 800 random
-repositories, for reasons no check of the input can see: it matches the
-root against the user's patterns, reports the deepest excluded parent where
-`git` reports the outermost, and lets a negated rule of a parent decide for
-its children. The body is instead Git's own walk, written over the
-library's pattern lists and its `wildmatch`:
-
-- The sources are read in the call, in Git's order, and dropped at its
-  end, so a file edited between two calls is seen: the `.gitignore` of the
-  root, then for each leading directory of a path its own `.gitignore`,
-  `info/exclude` of the common directory, and the file `core.excludesFile`
-  names, or `$XDG_CONFIG_HOME/git/ignore`, or `$HOME/.config/git/ignore`.
-  `core.ignoreCase` and `core.excludesFile` come from Git's configuration
-  listing, `HOME` and `XDG_CONFIG_HOME` from the environment at each call.
-  A default built from them loses one leading `./` in its name, as Git
-  prints it; a configured name is printed as it stands.
-- Each leading directory of a path is asked first, as a directory, from
-  the outside in. One that a rule excludes decides for everything below
-  it, and no file below it is read; one that a negated rule matches does
-  not. Then the path itself is asked, as a directory when it is one in the
-  work tree and not a link.
-- For one name the lists are asked deepest directory first, then
-  `info/exclude`, then the user's file, and in a list the last matching
-  line wins.
-- The answer names the source as `git` spells it, the line counted over
-  every line of the file, and the pattern as the line stands in the file
-  after Git's trim of trailing spaces, not as the library normalises it.
-  `None` for a path means that every source on its way was read in full or
-  is absent and no line matched.
-
-Every difference found between this walk and `git` is a shape of a pattern
-file, of a query or of the repository, and each is a doubt before any
-answer; a doubt at one path sends the whole call to `git`. The bytes of
-every file read are scanned for: a NUL byte; a first byte that may belong
-to a byte order mark other than UTF-8's; a carriage return at the end of
-the file; a pattern that is empty or blank after Git's trim; a pattern
-that starts with `\$`; asterisks in a run other than `**` between slashes
-or the ends of the pattern, which Git reads differently from version 2.52
-on; and, where `core.ignoreCase` is true, any backslash and any class with
-an upper-case letter in its line, a named class, or a range that is not
-between two lower-case letters or two digits in order (Git folds the path
-and the literal text of a pattern and compares the members of a class as
-they are, the library folds both sides). A path is `git`'s when it is
-empty, starts with `/` or `:`, has an empty, `.` or `..` component, lies
-beyond a symbolic link, cannot be examined, or makes 1,000 bytes with the
-root. A source is `git`'s when a `.gitignore` is a symbolic link, not a
-file, or replaced between the look and the read; when an exclude file is
-not a file (Git dies); when a file is larger than 1 MiB or cannot be
-read; when `core.excludesFile` is empty, has no value, or starts with `:`,
-`%(` or `~` other than `~/`; when `HOME` is needed and unset, empty or not
-text; and when a rule of `info/exclude` decides in a checkout whose `.git`
-is a file, or a directory with a `commondir` file, where Git prints that
-source under a name of its own. On a
-platform other than Unix every call is `git`'s. The cases of
-[Queries answered in the process](#queries-answered-in-the-process) apply
-as well, among them a `GIT_` variable off the short list, an include in
-the configuration, a bare repository and replace refs.
-
-The root ignore file `workspace-mgr manage` writes holds `[Dd]esktop.ini`
-and `\#*\#`. Where `core.ignoreCase` is true, as `git init` and `git
-clone` set it on a file system that folds case (macOS by default), the
-scan doubts both, and that file is read for every path. With the library
-asked first, every such query of a managed repository there came back to
-`git`, about half a millisecond later than a query sent to `git` at once,
-and a rename or an archive over ignored directories started one `git
-config --list` it does not start now. Where case is not folded the
-library answers under these rules, in 0.2 to 0.5 ms instead of 6 to 7 ms,
-and a plan or a publication over ignored content starts three processes
-fewer (four for the publication of an archive); that was measured with `core.ignoreCase = false` on macOS and not
-on Linux. A gain on one platform and a small loss on the other is not
-what a query moves for, so `ignore_rules` is not among the queries the
-library answers by default. The scan would have to tell `[Dd]` (which
-both read alike) from `[D]`, and an escaped character that is not a
-letter from an escaped letter, and the generated comparison would have to
-hold over the widened shapes, before that changes.
-
-Known and recorded for that day: the library reads each ignore file once
-per question, where `git` reads the `.gitignore` of a directory again
-whenever the paths of one question leave it and come back, so with a file
-replaced in between Git's own answer can mix two contents and the
-library's is that of one; the answers were compared with Git 2.54.0, and
-a shape another version reads differently that nobody measured would
-differ; `HOME` and `XDG_CONFIG_HOME` are read at each question, and
-`core.ignoreCase` and `core.excludesFile` are as fresh as the watched
-config files.
-
-These have no library body and stay on `git` by design:
-
-- The two questions about a directory that stands in for the work tree
-  (`shadow_ignore_rules` before an archive or a rename moves nested
-  repositories, `shadow_ignored` before files are untracked or tracked
-  again): the stand-in has no `.git`, Git prints `info/exclude` there
-  under an absolute name of its own, a relative `core.excludesFile` is
-  resolved differently at the two sites, and each runs once per command.
-- `git check-ignore --no-index <path>` of `manage` and of the storage
-  import, the guard that the private state is ignored: one process, and
-  the path goes through the argument list, which Git may rewrite.
-- `git check-ignore --quiet -- <path>` of `doctor`: the only form that
-  reads the real index (a tracked path is not reported, a path below a
-  submodule entry is fatal, a `.gitignore` marked skip-worktree is read
-  from the index). The library reads no index.
-- `git check-attr -z filter -- <path>` and with it every question about
-  attributes: Git reads the real index, falls back to the `.gitattributes`
-  stored in it, and reads the attributes file of its installation; the
-  library's attribute stack differed in 16 of 478 measured cases, would
-  add about 0.5 MB and eight crates, and the call runs in no ordinary
-  flow.
-- Every command that applies ignore rules while it walks the work tree or
-  fills an index: `status --ignored`, `status --ignored=matching`,
-  `ls-files --others --ignored --exclude-standard --directory`, the
-  listings of visible paths, `add -A`. Most of the processes that depend
-  on ignore rules are these.
-
-Tests in `src/git/backend_tests/` ask both bodies and require the same
-`(source, line, pattern)` for every path and the expected route, in SHA-1
-and SHA-256, each repository with `core.ignoreCase` and `core.excludesFile`
-set in its own configuration: `ignores.rs` on constructed cases, one row
-per doubt with the smallest file that needs it; `ignore_sources.rs` on
-sources that are links, directories, unreadable, missing or too large, on
-odd paths, on every shape of repository and, in child processes, under
-`HOME` and `XDG_CONFIG_HOME` in each state; `ignores_generated.rs` on
-12,000 generated patterns with 98,000 pattern and path pairs a run, on 200
-random repositories, with every source edited between two calls, and from
-eight threads beside a writer. The same file asks the walk with the scan
-switched off and requires that it then differs from `git`, so that the
-generator cannot drift away from the shapes the scan exists for. The
-callers are run under both backends in `src/transaction.rs` and
-`src/nested_git.rs`, and `tests/git_backends.rs` counts the `git`
-processes of a task's commands over hidden content by subcommand, with
-`git`, with the library asked first and by default.
+`src/git/backend_tests.rs` and the files below it call the production
+helpers and compare each answer with the one of the `git` commands that
+define it, which only the tests run (`backend_tests/oracle.rs`): on the
+same temporary repositories, in SHA-1 and SHA-256, on every supported
+shape of repository (loose, packed, loose over packed, linked checkout,
+separate Git directory, alternates, shallow, bare, replace refs, included
+configuration), on generated trees, histories and ignore
+patterns, and for writes on two equal copies of a repository that have to
+be equal afterwards. `backend_tests/unsupported.rs` holds one test for each
+refused setup. Each test runs in a process of its own without `GIT_`
+variables, with `TZ=UTC` and with a home directory made for it that holds
+no configuration, so a variable set by `git bisect run` or a hook, the time
+zone of the machine and the settings of whoever runs the tests decide
+nothing.
 
 ## Network operations stay with git
 
@@ -1153,14 +730,14 @@ read-only queries in the process: refs, ancestry, trees, file content at a
 revision, object kinds and repository discovery. 0.8.18 added ref updates
 and creations, loose object writes, object IDs, config reads and remote
 URLs. 0.8.19 added the comparison of two trees and the replay of a
-branch's history. 0.8.20 gave the questions about ignore rules and
-attributes typed functions and one of them a library body that is tested
-and not used by default. This last stage is a decision without a release
-of its own. With `git` for good, as far as this library version goes:
-everything that touches the index or the work tree, the history walks
+branch's history. 0.8.20 moved the ignore rule that decides a path into
+the process and gave every operation one implementation, with no fallback
+to `git` and no setting that chooses. This last stage is a decision without
+a release of its own. With `git` for good, as far as this library version
+goes: everything that touches the index or the work tree, the history walks
 other than the one replay, ref listings, attributes, the ignore queries
-about a stand-in directory, ref deletions and commits, pushes, and every
-read from a remote.
+about a stand-in directory or the index, ref deletions and commits, pushes,
+and every read from a remote.
 
 ## Update observation boundary
 

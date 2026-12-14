@@ -42,6 +42,7 @@ where
     run_with(program, args, cwd, &BTreeMap::new(), None, true)
 }
 
+#[cfg(test)]
 pub fn run_unchecked<I, S>(program: &str, args: I, cwd: &Path) -> Result<CommandOutput>
 where
     I: IntoIterator<Item = S>,

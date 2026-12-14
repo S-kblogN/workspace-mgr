@@ -13,116 +13,71 @@ run in the Rust
 binary, including AWS Signature Version 4, exact-version reads, history copying,
 registry publication, and cancellation. They require no Python or DVC install.
 
-Local read-only Git queries (refs, ancestry, trees, file content at a
-revision, object kinds, repository directories, config values, remote URLs,
-the differences between two trees and what the commits of a branch
-changed) and local writes that need no index and no work tree (ref updates
-and creations, loose object writes) are done inside the process by a Git
-library where it is sure of the result; the `git` executable does the rest
-and is still required. The environment variable `WORKSPACE_MGR_GIT_BACKEND`
-chooses who does them:
+Local Git queries (refs, ancestry, trees, file content at a revision,
+object kinds, repository directories, config values, remote URLs, the
+differences between two trees, what the commits of a branch changed, and
+the ignore rule that decides a path of the checkout) and local writes that
+need no index and no work tree (ref updates and creations, loose object
+writes) are done inside the process by the `gix` library. Everything else
+runs the `git` executable, which is still required: network operations,
+commits, the index and the work tree, worktree and ref listings, attributes
+and filters. Each operation has one implementation; no setting or
+environment variable moves an operation from one to the other, and an
+operation done in the process never runs `git` instead. The variable
+`WORKSPACE_MGR_GIT_BACKEND` of releases 0.8.17 to 0.8.19 is gone and is
+ignored if set.
 
-- `auto`, empty or unset (the default): the library works where it can.
-- `git`: every local read, every comparison and walk, and every one of
-  these writes runs the `git` executable, as releases up to 0.8.15 did.
+A repository the library cannot read as `git` reads it is refused with an
+error that begins `unsupported Git setup:` and names the setup:
 
-Neither value changes a command that talks to a remote: ref listings of a
-remote, fetches and pushes always run the `git` executable, with the
-credentials and the transport configuration `git` reads
-([Network operations stay with git](architecture.md#network-operations-stay-with-git)).
+- refs stored in a reftable, a repository format version above 1, or an
+  extension the library does not know;
+- `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE` that point elsewhere than
+  the repository the command works in, and `GIT_OBJECT_DIRECTORY` or
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`;
+- a grafts file, for the operations that walk history;
+- an object a partial clone has not fetched (fetch it with `git` first);
+- a `reference-transaction` hook, for ref updates;
+- a remote defined only by a legacy `remotes/<name>` or `branches/<name>`
+  file;
+- a tree nested deeper than 128 directories.
 
-Any other value is an error. Set `WORKSPACE_MGR_GIT_BACKEND=git` when a
-command reads or writes something other than what `git` does for the same
-repository: it lets you keep working, and the difference is a bug to report.
-The cases in which the library stands back by itself are listed under
-[Git access](architecture.md#queries-answered-in-the-process),
-[Writes made in the process](architecture.md#writes-made-in-the-process) and
-[Comparisons and walks made in the process](architecture.md#comparisons-and-walks-made-in-the-process).
+Ref listings of a remote, fetches and pushes always run the `git`
+executable, with the credentials and the transport configuration `git`
+reads ([Network operations stay with git](architecture.md#network-operations-stay-with-git)).
 
-A write by the library leaves the repository as `git` leaves it, with these
-known differences. `WORKSPACE_MGR_GIT_BACKEND=git` avoids each of them.
+The full list of what is done where, and of the known differences from
+`git`, is under [Git access](architecture.md#git-access). The differences
+that depend on the platform or on how a process ends:
 
-- A process killed by a signal while the library writes can leave a lock
-  file (`<ref>.lock`, `HEAD.lock` or `packed-refs.lock` in the Git directory)
-  or a temporary object file (`objects/.tmp*`). `git` removes its own files
-  on `SIGINT` and `SIGTERM`. The window is under a millisecond per write. A
-  ref or `HEAD` lock left behind makes the next update of that ref fail with
-  Git's `Unable to create '...lock': File exists`, and a `packed-refs.lock`
-  left behind stops `git pack-refs` and `git gc`; when no `git` and no
-  `workspace-mgr` process is running in the repository, delete the lock
-  file. A temporary object file is harmless and can be deleted the same way;
-  `git gc` does not remove it.
-- While the library updates a ref it holds `packed-refs.lock` when a
-  `packed-refs` file exists. Git takes that lock only to delete or pack refs.
-  A `git pack-refs`, `git gc` or ref deletion that runs at that moment waits
-  for it (up to Git's `core.packedRefsTimeout`, one second by default)
-  instead of going on at once.
-- The compressed bytes of a loose object written by the library differ from
-  those Git writes. The content, the ID and the file mode are equal, and Git
-  reads the object. `core.compression` and `core.looseCompression` are
-  followed only when set in the repository's own config file.
-- A ref update that fails after its locks were taken (a reflog that cannot
-  be written, a full disk) is reported as `fatal: update_ref failed for ref
-  '<name>'` followed by the library's description, not Git's. The ref keeps
-  its old value. The directories made for the lock are removed, where Git
-  leaves its own.
-- Config values and remote URLs are as fresh as the config files that are
-  watched: the repository's `config` and `config.worktree`, `~/.gitconfig`,
-  `$XDG_CONFIG_HOME/git/config`, `/etc/gitconfig`, and every file that Git's
-  listing named. A change is seen through the file's size, times and inode.
-  A config file Git reads that held no key when Git was asked, in another
-  place than these, is not watched; this matters only within one command.
+- A process killed by a signal while it writes can leave a lock file
+  (`<ref>.lock`, `HEAD.lock` or `packed-refs.lock` in the Git directory) or
+  a temporary object file (`objects/.tmp*`). `git` removes its own files on
+  `SIGINT` and `SIGTERM`. The window is under a millisecond per write. A
+  ref or `HEAD` lock left behind makes the next update of that ref fail,
+  and a `packed-refs.lock` left behind stops ref updates, `git pack-refs`
+  and `git gc`; when no `git` and no `workspace-mgr` process is running in
+  the repository, delete the lock file. A temporary object file is harmless
+  and can be deleted the same way.
+- While a ref is updated `packed-refs.lock` is held when a `packed-refs`
+  file exists. A `git pack-refs`, `git gc` or ref deletion that runs at
+  that moment waits for it (up to Git's `core.packedRefsTimeout`, one
+  second by default).
+- The compressed bytes of a loose object differ from those Git writes. The
+  content, the ID and the file mode are equal, and Git reads the object.
 - The time zone of a reflog entry is the one the `jiff` library reads from
-  `TZ` and the system. It was equal to Git's for every named zone tested. A
-  zone it cannot determine, a `TZ` that writes a rule out instead of naming
-  a zone, and any `TZDIR` are left to `git`: there the C library of macOS
-  and `jiff` were found to differ.
-
-A comparison of trees or a walk of history by the library gives what `git`
-prints, with these known differences, each avoided by
-`WORKSPACE_MGR_GIT_BACKEND=git` as well:
-
-- The commit-graph file is not read. A graph file that disagrees with the
-  stored commits (a damaged file, or one left from other objects) changes
-  what `git` walks, or makes it fail, and does not change the library's
-  answer, which comes from the commits. This holds for `history_changes`
-  as for the range walk. In tests of both with a damaged graph file `git`
-  failed or answered differently in about one case in eight.
-- A comparison of two trees is the library's only after `git` made one in
-  the same process while the index file had its present size, times and
-  inode. An index that became unreadable without any of these changing is
-  not noticed; `git diff-tree` would fail on it.
-- Which configuration keys send a comparison or a walk to `git` was
-  measured with the keys Git 2.54.0 documents, each with several values
-  and without a value, on a repository with an index file. The rule goes
-  by section (`diff`, `color`, `log`, `format`, `grep`, `mailmap`, and
-  `index` for `git diff-tree`), so a key of a later Git in those sections
-  is covered; a key elsewhere that changes these commands would not be.
-- `core.maxTreeDepth` sends these comparisons and walks to `git` wherever
-  it is set. The tree reads of 0.8.17 (a tree entry, a listing, a file at
-  a revision) follow it only from the repository's own config file: set in
-  the user's file with a value below the depth of a path, `git` would
-  refuse a tree the library reads.
-
-Questions about ignore rules and attributes (`git check-ignore`, `git
-check-attr`) are answered by the `git` executable under every value of the
-variable. The rule that decides a path has a library body as well, which
-gives the source, line and pattern `git check-ignore -v` prints in every
-case it answers; it is tested and not used, for a reason of the platforms:
-
+  `TZ` and the system. It was equal to Git's for every named zone tested;
+  a `TZ` that writes a rule out instead of naming a zone may be read
+  differently from the C library.
 - On a file system that folds case, `git init` and `git clone` set
-  `core.ignoreCase` to true: macOS by default. There the library and `git`
-  match a class with an upper-case letter and a backslash escape
-  differently, so the body leaves a pattern file with either to `git`. The
-  root ignore file `workspace-mgr manage` writes holds `[Dd]esktop.ini`
-  and `\#*\#`. In a managed repository on macOS every question would
-  therefore come back to `git`, half a millisecond later than now, and no
-  process would be saved; only a checkout that does not fold case (Linux
-  by default) would gain three processes in a plan or a publication over
-  ignored content, and four in the publication of an archive.
-
-The body and what is known to differ from `git` are described under
-[Ignore rules resolved in the process](architecture.md#ignore-rules-resolved-in-the-process).
+  `core.ignoreCase` to true: macOS by default. There the ignore rules fold
+  ASCII case on both sides throughout. Git does not fold an escaped
+  capital letter (`\D`) or a capital that stands alone in a class (`[D]`,
+  `[!D]`), and folds bytes beyond ASCII with the C library's table for the
+  user's character type. `[Dd]`, `[A-Z]`, `[a-p]` and `\#` are read alike,
+  as is every pattern in the root ignore file `workspace-mgr manage`
+  writes. A name that is spelled the same in the pattern and on disk
+  matches under both readings.
 
 `workspace-mgr manage` converts legacy DVC metadata into versioned native JSON
 manifests while retaining exact object versions and reusable cache bytes.

@@ -15,18 +15,9 @@ use super::ignores::{GLOBAL, Ground, INFO};
 use super::trees::Random;
 use super::*;
 use crate::git::DecidingRule;
-use crate::git::facts::IgnoreSettings;
-
-const NUL_IN_IGNORE: &str = "a NUL byte in an ignore file";
-const MARKED: &str = "an ignore file that may start with a byte order mark";
-const ENDS_IN_CR: &str = "a carriage return at the end of an ignore file";
-const BLANK_PATTERN: &str = "a pattern that is empty or blank";
-const ASTERISKS: &str = "two asterisks beside other text";
-const FOLDED_ESCAPE: &str = "an escape while case is folded";
-const FOLDED_CLASS: &str = "a class while case is folded";
 
 /// Source, line and pattern, or no rule.
-type Row = Option<library::IgnoreRule>;
+type Row = Option<(Vec<u8>, usize, Vec<u8>)>;
 
 fn row(rule: Option<DecidingRule>) -> Row {
     rule.map(|rule| (rule.source, rule.line, rule.pattern))
@@ -85,10 +76,95 @@ const TEMPLATES: &[&[u8]] = &[
     b"[a", b"~", b"+", b"[+a]", b"[a-c]", b"[b-a]", b"[z-a]",
 ];
 
-const ALPHABETS: [(&str, &[&[u8]]); 3] = [
-    ("general", GENERAL),
-    ("stars", STARS),
-    ("templates", TEMPLATES),
+/// What stands beside the classes and escapes of [`folded`].
+#[rustfmt::skip]
+const BESIDE: &[&[u8]] = &[
+    b"a", b"b", b"A", b"B", b"x", b"Z", b".", b"*", b"*", b"?", b"/", b"/", b"**/", b"/**",
+    b"/**/", b"!", b"-", b"0", b"ini", b"D", b"d",
+];
+
+/// The bytes of a class: letters in both cases next to each other and at
+/// the ends of the alphabet, digits, and what means something in a class.
+const MEMBERS: &[u8] = b"aabbccAABBCCdDxXzZmM09-_.]^!@[`{/ ,";
+
+/// Every punctuation mark of ASCII, letters in both cases, digits and a
+/// space: what a backslash may stand before.
+const ESCAPED: &[u8] = b"!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~aabcxzAABCXZ019 ";
+
+fn member(random: &mut Random) -> Vec<u8> {
+    let byte = MEMBERS[random.below(MEMBERS.len())];
+    match chance(random, 12) {
+        true => vec![b'\\', ESCAPED[random.below(ESCAPED.len())]],
+        false => vec![byte],
+    }
+}
+
+/// A class: one to four bytes or ranges, a letter often with its other
+/// case, sometimes turned around, seldom left open or with a named set.
+fn class(random: &mut Random) -> Vec<u8> {
+    let mut class = b"[".to_vec();
+    match random.below(10) {
+        0 | 1 => class.push(b'!'),
+        2 => class.push(b'^'),
+        _ => {}
+    }
+    for _ in 0..[1, 1, 2, 2, 2, 3, 4][random.below(7)] {
+        match random.below(20) {
+            0..7 => class.extend(member(random)),
+            // A letter and its other case, in either order.
+            7..11 => {
+                let letter = b"abcdxz"[random.below(6)];
+                let pair = [letter, letter.to_ascii_uppercase()];
+                let first = random.below(2);
+                class.extend([pair[first], pair[1 - first]]);
+            }
+            11..19 => {
+                class.extend(member(random));
+                class.push(b'-');
+                match chance(random, 6) {
+                    true => class.extend_from_slice(b"[:alpha:]"),
+                    false => class.extend(member(random)),
+                }
+            }
+            _ => class.extend_from_slice(pick(random, &[b"[:upper:]", b"[:lower:]", b"[:"])),
+        }
+    }
+    if !chance(random, 4) {
+        class.push(b']');
+    }
+    class
+}
+
+/// Patterns of the shapes that are read with folded case in two ways:
+/// classes with letters of both cases, ranges that cross from one case to
+/// the other, classes turned around, and a backslash before every kind of
+/// byte, beside asterisks, question marks and plain text.
+fn folded(random: &mut Random) -> Vec<u8> {
+    let mut pattern = Vec::new();
+    let pieces = [1, 1, 2, 2, 3, 3, 4, 5][random.below(8)];
+    let special = random.below(pieces);
+    for piece in 0..pieces {
+        match random.below(10) {
+            _ if piece == special && chance(random, 60) => pattern.extend(class(random)),
+            _ if piece == special => {
+                pattern.extend([b'\\', ESCAPED[random.below(ESCAPED.len())]]);
+            }
+            0 | 1 => pattern.extend(class(random)),
+            2 => pattern.extend([b'\\', ESCAPED[random.below(ESCAPED.len())]]),
+            _ => pattern.extend_from_slice(pick(random, BESIDE)),
+        }
+    }
+    pattern
+}
+
+/// Makes one pattern.
+type Maker = fn(&mut Random) -> Vec<u8>;
+
+const ALPHABETS: [(&str, Maker); 4] = [
+    ("general", |random| pattern(random, GENERAL)),
+    ("stars", |random| pattern(random, STARS)),
+    ("templates", |random| pattern(random, TEMPLATES)),
+    ("folded", folded),
 ];
 
 #[rustfmt::skip]
@@ -137,10 +213,24 @@ fn instance(random: &mut Random, pattern: &[u8]) -> Vec<u8> {
                 at += 1;
             }
             b'[' if closed().is_some() => {
+                let end = closed().unwrap();
                 let members: [&[u8]; 10] =
                     [b"a", b"b", b"c", b"A", b"B", b"x", b"0", b"]", b"-", b"Z"];
-                path.extend_from_slice(pick(random, &members));
-                at = closed().unwrap() + 1;
+                // A byte of the class itself, as it is, in its other case
+                // or the one before or after it; or any of a few.
+                let inside = pattern[at + 1 + random.below(end - at - 1)];
+                let near = match random.below(8) {
+                    0..3 => inside,
+                    3..5 if inside.is_ascii_alphabetic() => inside ^ 0x20,
+                    5 => inside.wrapping_add(1),
+                    6 => inside.wrapping_sub(1),
+                    _ => 0,
+                };
+                match near {
+                    0 | b'/' | 0x80.. => path.extend_from_slice(pick(random, &members)),
+                    near => path.push(near),
+                }
+                at = end + 1;
             }
             _ => {
                 path.push(byte);
@@ -206,13 +296,13 @@ const PER_PATTERN: usize = 8;
 fn furnish(
     root: &Path,
     random: &mut Random,
-    atoms: &[&[u8]],
+    make: Maker,
     first: usize,
 ) -> (Vec<Asked>, Vec<Vec<u8>>) {
     let mut asked = Vec::new();
     let mut paths = Vec::new();
     for number in first..first + PER_REPOSITORY {
-        let pattern = pattern(random, atoms);
+        let pattern = make(random);
         let directory = format!("p{number}").into_bytes();
         let mut file = Vec::new();
         match random.below(50) {
@@ -263,12 +353,14 @@ struct Tally {
     pairs: usize,
     /// Pairs for which `git` names a rule.
     matched: usize,
+    /// Patterns for which every path gets the row `git` gives.
     answered: usize,
     answered_pairs: usize,
-    doubted: BTreeMap<&'static str, usize>,
-    /// The doubted patterns for which the walk without the scanner gives
-    /// another row than `git`, with one of them.
-    needed: BTreeMap<&'static str, (usize, String)>,
+    /// Patterns that hide the same paths under another row.
+    named_otherwise: usize,
+    /// Patterns that hide other paths than with `git`.
+    read_otherwise: usize,
+    example: Option<String>,
 }
 
 impl Tally {
@@ -278,50 +370,28 @@ impl Tally {
         self.matched += other.matched;
         self.answered += other.answered;
         self.answered_pairs += other.answered_pairs;
-        for (doubt, count) in other.doubted {
-            *self.doubted.entry(doubt).or_default() += count;
+        self.named_otherwise += other.named_otherwise;
+        self.read_otherwise += other.read_otherwise;
+        if other.example.is_some() {
+            self.example = other.example;
         }
-        for (doubt, (count, example)) in other.needed {
-            self.needed.entry(doubt).or_insert((0, example)).0 += count;
-        }
-    }
-
-    fn needs(&self, doubt: &str) -> usize {
-        self.needed.get(doubt).map_or(0, |(count, _)| *count)
     }
 }
 
-/// The settings of an ignore query as a call of the helper finds them.
-fn settings(repo: &GitRepo, opened: &library::Repo) -> IgnoreSettings {
-    let facts = repo.facts(opened).map_err(|doubt| doubt.0).unwrap();
-    let (home, xdg) = (
-        std::env::var_os("HOME"),
-        std::env::var_os("XDG_CONFIG_HOME"),
-    );
-    facts
-        .ignore_settings(home.as_deref(), xdg.as_deref())
-        .map_err(|doubt| doubt.0)
-        .unwrap()
-}
+const PATTERNS: usize = 1000;
 
-/// Asks `git` once for all `paths` and the library once for each pattern,
-/// so that a pattern the library leaves to `git` costs the answers of no
-/// other. Where the library answers, its rows are `git`'s; where it does
-/// not, its walk without the scanner is held against `git` as well.
-fn compare(repo: &GitRepo, at: &str, fold: bool, asked: &[Asked], paths: &[Vec<u8>]) -> Tally {
+/// Asks `git` once for all `paths` and the program once for each pattern.
+/// The patterns are read by the library, whose reading of an odd pattern
+/// is not in every case the one of `git`: the patterns read alike are
+/// counted, and one of the others is kept to be shown.
+fn compare(repo: &GitRepo, at: &str, asked: &[Asked], paths: &[Vec<u8>]) -> Tally {
     let paths: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
-    let git = repo
-        .ignore_rules_git(&paths, "cannot ask")
+    let git = Oracle(repo)
+        .ignore_rules(&paths, "cannot ask")
         .unwrap_or_else(|error| panic!("{at}: {error}"));
     let git: Vec<Row> = git.into_iter().map(row).collect();
-    let opened = library::Repo::open(&repo.root, Purpose::Replaced)
-        .map_err(|doubt| doubt.0)
-        .unwrap();
-    let settings = settings(repo, &opened);
-    assert_eq!(settings.fold, fold, "{at}");
 
     let mut tally = Tally::default();
-    let mut routed = false;
     for asked in asked {
         let wanted = &git[asked.paths.clone()];
         let paths = &paths[asked.paths.clone()];
@@ -335,38 +405,35 @@ fn compare(repo: &GitRepo, at: &str, fold: bool, asked: &[Asked], paths: &[Vec<u
         tally.patterns += 1;
         tally.pairs += paths.len();
         tally.matched += wanted.iter().flatten().count();
-        match opened.ignore_rules(&settings, paths) {
-            Ok(found) => {
-                assert_eq!(found.len(), wanted.len(), "{}", described());
-                for ((path, found), wanted) in paths.iter().zip(&found).zip(wanted) {
-                    assert!(
-                        found == wanted,
-                        "{}, path \"{}\": git {}, library {}",
-                        described(),
-                        path.escape_ascii(),
-                        shown(wanted),
-                        shown(found)
-                    );
-                }
-                tally.answered += 1;
-                tally.answered_pairs += paths.len();
-                // The helper itself, once for each repository.
-                if !routed && !paths.is_empty() {
-                    routed = true;
-                    let rules = agree(repo, Expect::Library, |repo| {
-                        repo.ignore_rules(paths, "cannot ask")
-                    });
-                    let rules: Vec<Row> = rules.unwrap().into_iter().map(row).collect();
-                    assert_eq!(rules, wanted, "{}", described());
-                }
-            }
-            Err(library::Doubt(doubt)) => {
-                *tally.doubted.entry(doubt).or_default() += 1;
-                let unscanned = opened.ignore_rules_unscanned(&settings, paths);
-                if unscanned.is_ok_and(|found| found != wanted) {
-                    tally.needed.entry(doubt).or_insert((0, described())).0 += 1;
-                }
-            }
+        let found = repo
+            .ignore_rules(paths, "cannot ask")
+            .unwrap_or_else(|error| panic!("{}: {error}", described()));
+        let found: Vec<Row> = found.into_iter().map(row).collect();
+        assert_eq!(found.len(), wanted.len(), "{}", described());
+        let hidden = |rows: &[Row]| -> Vec<bool> {
+            let hides = |row: &Row| {
+                row.as_ref()
+                    .is_some_and(|(_, _, pattern)| !pattern.starts_with(b"!"))
+            };
+            rows.iter().map(hides).collect()
+        };
+        if found == wanted {
+            tally.answered += 1;
+            tally.answered_pairs += paths.len();
+        } else if hidden(&found) == hidden(wanted) {
+            tally.named_otherwise += 1;
+            tally.example.get_or_insert_with(described);
+        } else {
+            tally.read_otherwise += 1;
+            let rows = paths.iter().zip(&found).zip(wanted);
+            let ((path, found), wanted) = { rows }.find(|((_, f), w)| f != w).unwrap();
+            tally.example = Some(format!(
+                "{}, path \"{}\": git {}, the program {}",
+                described(),
+                path.escape_ascii(),
+                shown(wanted),
+                shown(found)
+            ));
         }
     }
     tally
@@ -398,9 +465,6 @@ fn spread<J: Sync, T: Send>(jobs: &[J], run: impl Fn(&J) -> T + Sync) -> Vec<T> 
 }
 
 const WILDMATCH_SEEDS: [u64; 1] = [21];
-/// Patterns for each alphabet and each value of `core.ignoreCase`.
-const PATTERNS: usize = 1000;
-
 struct Job {
     repo: GitRepo,
     alphabet: usize,
@@ -412,7 +476,8 @@ struct Job {
 /// The single patterns of every alphabet against `git`, with and without
 /// folded case. The counts say that the generators reach both outcomes and
 /// that most patterns are answered by the library; the rates are lower
-/// with folded case, where every escape and most classes are `git`'s.
+/// with folded case, where an escaped capital and a class that holds a
+/// capital without its small letter are `git`'s.
 fn wildmatch(format: &'static str) {
     let (seeds, own) = seeds(&WILDMATCH_SEEDS);
     for seed in seeds {
@@ -438,43 +503,38 @@ fn wildmatch(format: &'static str) {
             }
         }
         let tallies = spread(&jobs, |job| {
-            let (name, atoms) = ALPHABETS[job.alphabet];
+            let (name, make) = ALPHABETS[job.alphabet];
             let mut random = Random(job.seed);
-            let (asked, paths) = furnish(&job.repo.root, &mut random, atoms, job.first);
+            let (asked, paths) = furnish(&job.repo.root, &mut random, make, job.first);
             let at = format!("seed {seed} ({format}, {name}, fold {})", job.fold);
-            compare(&job.repo, &at, job.fold, &asked, &paths)
+            compare(&job.repo, &at, &asked, &paths)
         });
 
         let mut all = Tally::default();
         let mut each: BTreeMap<(usize, bool), Tally> = BTreeMap::new();
         for (job, tally) in jobs.iter().zip(tallies) {
-            let (patterns, pairs, matched) = (tally.patterns, tally.pairs, tally.matched);
-            let (answered, answered_pairs) = (tally.answered, tally.answered_pairs);
-            let doubted = tally.doubted.clone();
-            let needed = tally.needed.clone();
-            each.entry((job.alphabet, job.fold)).or_default().add(tally);
             all.add(Tally {
-                patterns,
-                pairs,
-                matched,
-                answered,
-                answered_pairs,
-                doubted,
-                needed,
+                example: tally.example.clone(),
+                ..tally
             });
+            each.entry((job.alphabet, job.fold)).or_default().add(tally);
         }
         for ((alphabet, fold), tally) in &each {
             let name = ALPHABETS[*alphabet].0;
             eprintln!(
                 "{format} {name} fold {fold}: {} patterns, {} pairs, {} matched by git, \
-                 {} patterns and {} pairs answered",
-                tally.patterns, tally.pairs, tally.matched, tally.answered, tally.answered_pairs
+                 {} patterns and {} pairs read as git reads them, {} named otherwise, {} read \
+                 otherwise",
+                tally.patterns,
+                tally.pairs,
+                tally.matched,
+                tally.answered,
+                tally.answered_pairs,
+                tally.named_otherwise,
+                tally.read_otherwise
             );
-            for (doubt, count) in &tally.doubted {
-                eprintln!(
-                    "    {count} left to git ({} needed): {doubt}",
-                    tally.needs(doubt)
-                );
+            if let Some(example) = &tally.example {
+                eprintln!("    as for {example}");
             }
             assert_eq!(tally.patterns, PATTERNS);
             if !own {
@@ -482,35 +542,34 @@ fn wildmatch(format: &'static str) {
             }
             assert!(tally.pairs >= 5 * PATTERNS, "{name} fold {fold}");
             assert!(tally.matched * 8 >= tally.pairs, "{name} fold {fold}");
-            // Under folded case half of the general alphabet is an escape
-            // or a class with a capital.
-            let least = match (fold, name) {
-                (false, _) => PATTERNS / 2,
-                (true, "general") => PATTERNS / 5,
-                (true, _) => PATTERNS / 3,
-            };
-            assert!(tally.answered >= least, "{name} fold {fold}");
+            // Whether a path is ignored is read as `git` reads it, but for
+            // the patterns the documentation names: a class that is not
+            // closed as `git` closes it, a line of white space or of a
+            // slash alone and, where case is folded, a capital letter
+            // that is escaped or stands alone in a class, and a range
+            // that runs backwards.
+            let allowed = if *fold { 30 } else { 3 };
+            assert!(
+                tally.read_otherwise * 100 <= tally.patterns * allowed,
+                "{name} fold {fold}: {} read otherwise, as for {:?}",
+                tally.read_otherwise,
+                tally.example
+            );
         }
         eprintln!(
-            "{format} in all: {} patterns, {} pairs, {} matched by git, {} patterns and {} pairs \
-             answered",
-            all.patterns, all.pairs, all.matched, all.answered, all.answered_pairs
+            "{format} in all: {} patterns, {} pairs, {} matched by git, {} patterns read as git \
+             reads them, {} named otherwise, {} read otherwise",
+            all.patterns,
+            all.pairs,
+            all.matched,
+            all.answered,
+            all.named_otherwise,
+            all.read_otherwise
         );
-        for (doubt, (count, example)) in &all.needed {
-            eprintln!("    needed {count} times: {doubt}, as for {example}");
-        }
         if !own {
             continue;
         }
-        assert!(all.pairs >= 30 * PATTERNS);
-        // Without the scanner the walk gives another row than `git` for
-        // some pattern of each of these kinds.
-        for doubt in [BLANK_PATTERN, FOLDED_CLASS, FOLDED_ESCAPE, MARKED] {
-            assert!(all.needs(doubt) > 0, "never needed: {doubt}");
-        }
-        // Whether two asterisks beside other text are read as the library
-        // reads them depends on the version of `git`.
-        assert!(all.doubted.get(ASTERISKS).is_some_and(|count| *count > 0));
+        assert!(all.pairs >= 40 * PATTERNS);
     }
 }
 
@@ -528,47 +587,38 @@ fn one_pattern_matches_as_git_matches_it_in_sha256() {
     }
 }
 
-/// Files the generators write seldom or never and the doubts of the scanner
-/// for them: the walk without it gives another row than `git`.
+/// `git` 2.54 names the file of a rule `(null)`, or stops on a signal, when
+/// one call asks for a deep path below one directory and then for a deeper
+/// one below another. That is a defect of `git` and no rule of its walk:
+/// asked for one path at a time it names the file, and so does the library
+/// for both at once. The library is not made to doubt here, since the
+/// doubt would be answered by that very call.
 #[test]
-fn the_scanner_is_needed_for_files_no_generator_writes() {
+fn deep_paths_asked_together_are_answered_as_git_answers_each_alone() {
     if !alone!() {
         return;
     }
-    /// A doubt, a file and the paths asked below it.
-    type Case = (&'static str, &'static [u8], &'static [&'static [u8]]);
-    let cases: [Case; 5] = [
-        (NUL_IN_IGNORE, b"a\0b\n", &[b"d/a", b"d/a\0b", b"d/b"]),
-        (ENDS_IN_CR, b"a\r", &[b"d/a", b"d/a\r"]),
-        (ENDS_IN_CR, b"x\na/\r", &[b"d/a/", b"d/a"]),
-        (MARKED, b"\xff\xfea\n", &[b"d/a", b"d/\xff\xfea"]),
-        (MARKED, b"+/v8a\n", &[b"d/a", b"d/+/v8a"]),
-    ];
-    for format in FORMATS {
-        let ground = Ground::new(format);
-        for fold in [false, true] {
-            for (doubt, file, paths) in cases {
-                let at = format!("\"{}\" ({format}, fold {fold})", file.escape_ascii());
-                let (repo, _) = ground.repo(fold, &[("d/.gitignore", file)]);
-                // `git` takes no path with a NUL from its standard input.
-                let paths: Vec<&[u8]> = paths.iter().copied().filter(|p| !p.contains(&0)).collect();
-                let rules = agree(&repo, Expect::Git(doubt), |repo| {
-                    repo.ignore_rules(&paths, "cannot ask")
-                });
-                let git: Vec<Row> = rules.unwrap().into_iter().map(row).collect();
-                let opened = library::Repo::open(&repo.root, Purpose::Replaced)
-                    .map_err(|doubt| doubt.0)
-                    .unwrap();
-                let settings = settings(&repo, &opened);
-                let scanned = opened.ignore_rules(&settings, &paths);
-                assert_eq!(scanned.map_err(|doubt| doubt.0), Err(doubt), "{at}");
-                let unscanned = opened
-                    .ignore_rules_unscanned(&settings, &paths)
-                    .map_err(|doubt| doubt.0)
-                    .unwrap();
-                assert_ne!(unscanned, git, "{at}");
-            }
-        }
+    let ground = Ground::new("sha1");
+    for fold in [false, true] {
+        let files: [(&str, &[u8]); 2] = [("p/.gitignore", b"x\n"), ("q/.gitignore", b"x\n")];
+        let (repo, _) = ground.repo(fold, &files);
+        let paths = [
+            [&b"p/"[..], &b"d/".repeat(34), b"x"].concat(),
+            [&b"q/"[..], &b"d/".repeat(62), b"x"].concat(),
+        ];
+        let paths: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
+        let alone: Vec<Row> = (paths.iter())
+            .flat_map(|path| Oracle(&repo).ignore_rules(&[path], "cannot ask").unwrap())
+            .map(row)
+            .collect();
+        let sources = [&b"p/.gitignore"[..], b"q/.gitignore"];
+        let wanted: Vec<Row> = (sources.iter())
+            .map(|source| Some((source.to_vec(), 1, b"x".to_vec())))
+            .collect();
+        assert_eq!(alone, wanted, "fold {fold}");
+        let found = repo.ignore_rules(&paths, "cannot ask").unwrap();
+        let found: Vec<Row> = found.into_iter().map(row).collect();
+        assert_eq!(found, wanted, "fold {fold}");
     }
 }
 
@@ -577,7 +627,7 @@ const LINES: &[&str] = &[
     "a", "b", "c", "*", "*.log", "a/", "b/", "/a", "/b/", "a/b", "a/*", "**/c", "a/**", "!a", "!b",
     "!a/", "!b/", "!*", "!a/b", "!/a", "x", "x/", "!x", "!x/", "*/", "!*/", "/x/a", "x/a/", "!x/a",
     "c.log", "!c.log", "[ab]", "![ab]/", "?", "a/b/", "!a/b/", "/*", "!/*", "**/a/", "!**/a/", "A",
-    "!B/", "#c", "", "\\!a", "b/c",
+    "!B/", "#c", "", "\\!a", "b/c", "[Aa]", "![Bb]/", "[A-C]", "\\c", "x/[!Aa]", "\\a/\\b",
 ];
 const DIRECTORIES: [&str; 9] = ["", "a", "b", "a/b", "x", "x/a", "a/a", "b/a", "a/b/c"];
 const NAMES: [&str; 8] = ["a", "b", "c", "x", "c.log", "A", "B", "!a"];
@@ -619,7 +669,7 @@ fn random_repositories_are_walked_as_git_walks_them() {
         eprintln!("seed {seed}");
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let (mut asked, mut matched, mut answered, mut folded) = (0, 0, 0, 0);
-        let mut left: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut otherwise: Vec<String> = Vec::new();
         for number in 0..REPOSITORIES {
             let format = FORMATS[number % 2];
             let fold = chance(&mut random, 40);
@@ -681,28 +731,36 @@ fn random_repositories_are_walked_as_git_walks_them() {
                 }
             }
             let paths: Vec<&[u8]> = paths.iter().map(String::as_bytes).collect();
-            let (rules, taken) =
-                agree_however(&repo, |repo| repo.ignore_rules(&paths, "cannot ask"));
-            let rules = rules.unwrap();
+            let rows = |rules: Result<Vec<Option<DecidingRule>>>| -> Vec<Row> {
+                rules.unwrap().into_iter().map(row).collect()
+            };
+            let rules = rows(repo.ignore_rules(&paths, "cannot ask"));
+            let by_git = rows(Oracle(&repo).ignore_rules(&paths, "cannot ask"));
             assert_eq!(rules.len(), paths.len());
             asked += paths.len();
-            matched += rules.iter().flatten().count();
+            matched += by_git.iter().flatten().count();
             folded += usize::from(fold);
-            match taken[..] {
-                [Route::Library] => answered += 1,
-                [Route::Subprocess(doubt)] => *left.entry(doubt).or_default() += 1,
-                _ => panic!("{taken:?}"),
+            match rules == by_git {
+                true => answered += 1,
+                false => otherwise.push(described.0.clone()),
             }
             drop(described);
         }
         eprintln!(
             "{REPOSITORIES} repositories, {folded} with folded case, {asked} paths, {matched} \
-             with a rule, {answered} answered by the library, left to git: {left:?}"
+             with a rule, {answered} walked as git walks them"
         );
+        for other in &otherwise {
+            eprintln!("    otherwise: {other}");
+        }
         if own {
             assert!(asked >= 35 * REPOSITORIES && matched * 4 >= asked);
-            assert!(answered * 2 >= REPOSITORIES, "{answered}: {left:?}");
             assert!(folded * 4 >= REPOSITORIES);
+            // Folded case is where the two read some patterns apart.
+            assert!(
+                answered * 10 >= REPOSITORIES * 9,
+                "{answered} of {REPOSITORIES}: {otherwise:?}"
+            );
         }
     }
 }
@@ -775,11 +833,11 @@ impl Fresh {
         Self::paths().iter().map(row).collect()
     }
 
-    /// Both backends, the library answering, give the rows of this state.
+    /// The program and `git`, the library answering, give the rows of this state.
     fn check(&self, repo: &GitRepo, step: &str) {
         let paths = Self::paths();
         let paths: Vec<&[u8]> = paths.iter().map(String::as_bytes).collect();
-        let rules = agree(repo, Expect::Library, |repo| {
+        let rules = agree(repo, Expect::Same, |repo| {
             repo.ignore_rules(&paths, "cannot ask")
         });
         let rules: Vec<Row> = rules.unwrap().into_iter().map(row).collect();
@@ -941,16 +999,14 @@ fn shared(ground: &Ground, fold: bool) -> (GitRepo, Vec<String>) {
 }
 
 fn asked_of_git(repo: &GitRepo, paths: &[&[u8]]) -> Vec<Row> {
-    let rules = repo.ignore_rules_git(paths, "cannot ask").unwrap();
+    let rules = Oracle(repo).ignore_rules(paths, "cannot ask").unwrap();
     rules.into_iter().map(row).collect()
 }
 
-/// One call of the helper with the library asked first, on this thread.
-fn asked_first(repo: &GitRepo, paths: &[&[u8]]) -> (Vec<Row>, Vec<Route>) {
-    let (rules, taken) =
-        routes(|| with_backend(Choice::Library, || repo.ignore_rules(paths, "cannot ask")));
-    let rules = rules.unwrap().into_iter().map(row).collect();
-    (rules, taken.into_iter().map(|(_, route)| route).collect())
+/// One call of the helper on this thread.
+fn asked_first(repo: &GitRepo, paths: &[&[u8]]) -> Vec<Row> {
+    let rules = repo.ignore_rules(paths, "cannot ask");
+    rules.unwrap().into_iter().map(row).collect()
 }
 
 /// Threads that share one `GitRepo` each get `git`'s answer.
@@ -970,8 +1026,7 @@ fn threads_that_ask_at_once_get_the_answer_of_git() {
                 for _ in 0..THREADS {
                     scope.spawn(|| {
                         for _ in 0..CALLS {
-                            let (rules, taken) = asked_first(&repo, &paths);
-                            assert_eq!(taken, [Route::Library]);
+                            let rules = asked_first(&repo, &paths);
                             assert!(rules == wanted, "{format}, fold {fold}");
                         }
                     });
@@ -1015,29 +1070,23 @@ fn threads_that_ask_while_a_file_is_replaced_see_one_of_its_contents() {
         let finished = AtomicBool::new(false);
         let calls = AtomicUsize::new(0);
         let seen = [AtomicUsize::new(0), AtomicUsize::new(0)];
-        let by_git = AtomicUsize::new(0);
         let mut swaps = 0;
         std::thread::scope(|scope| {
             let readers: Vec<_> = (0..THREADS)
                 .map(|_| {
                     scope.spawn(|| {
                         for _ in 0..CALLS {
-                            let (rules, taken) = asked_first(&repo, &paths);
+                            let rules = asked_first(&repo, &paths);
                             let which = match rules {
                                 rules if rules == one => 0,
                                 rules if rules == other => 1,
                                 rules => {
                                     finished.store(true, Ordering::Relaxed);
                                     let rows: Vec<String> = rules.iter().map(shown).collect();
-                                    panic!("neither content ({format}, {taken:?}): {rows:?}");
+                                    panic!("neither content ({format}): {rows:?}");
                                 }
                             };
                             seen[which].fetch_add(1, Ordering::Relaxed);
-                            // A file replaced between two steps of the
-                            // library is `git`'s to read.
-                            if taken != [Route::Library] {
-                                by_git.fetch_add(1, Ordering::Relaxed);
-                            }
                             calls.fetch_add(1, Ordering::Relaxed);
                         }
                     })
@@ -1063,13 +1112,11 @@ fn threads_that_ask_while_a_file_is_replaced_see_one_of_its_contents() {
             assert_eq!(failed, 0);
         });
         let seen = seen.map(AtomicUsize::into_inner);
-        let by_git = by_git.into_inner();
-        eprintln!("{format}: {swaps} swaps, seen {seen:?}, {by_git} calls answered by git");
+        eprintln!("{format}: {swaps} swaps, seen {seen:?}");
         assert_eq!(seen[0] + seen[1], THREADS * CALLS);
         assert!(
             seen[0] > 0 && seen[1] > 0,
             "only one content was ever seen in {swaps} swaps: {seen:?}"
         );
-        assert!(by_git * 2 < THREADS * CALLS, "{by_git}");
     }
 }

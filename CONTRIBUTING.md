@@ -16,80 +16,43 @@ either the test-only filesystem adapter or the CI-owned versioned MinIO service.
 They must not read user credentials, contact a real cloud remote, or depend on
 deleting shared remote objects after the test.
 
-A local Git read answered by the Git library (`src/git/library.rs`) keeps its
-`git` body, and needs a comparison test through `agree` in
-`src/git/backend_tests.rs` that runs both on every repository shape of the
-`Lab`, in SHA-1 and SHA-256, with the expected route. Run the suite three
-times: as above, with `WORKSPACE_MGR_GIT_BACKEND=git`, and with
-`WORKSPACE_MGR_GIT_BACKEND=library` (a value only test builds accept).
-A comparison test starts with `if !alone!() { return; }`: it then runs in a
-process of its own without `GIT_` variables, with `TZ=UTC` and with a home
-directory made for it. A test that writes into that home asserts that the
-file `.workspace-mgr-test-home` is there.
+Every Git helper of `GitRepo` (`src/git.rs`) has one implementation: it is
+done in the process by the `gix` library (`src/git/library.rs`,
+`src/git/facts.rs`) or it runs the `git` executable, never both. The rules:
 
-A local Git write made by the library follows four rules:
+- Do not add a second body, a setting, an environment variable or a list
+  that chooses between the two, and do not run `git` from a helper that is
+  done in the process when the library cannot answer. Where the library
+  cannot give the right answer, return `library::unsupported(...)` with the
+  name of the setup (the error begins `unsupported Git setup:`), or an
+  ordinary error. If a helper cannot be made right for ordinary
+  repositories, the whole helper runs `git`; say why in
+  `docs/architecture.md` under "Helpers that run `git`".
+- Functional equality with `git` is required for ordinary repositories;
+  equal error texts are not. A difference that is left goes into "Known
+  differences from `git`" in `docs/architecture.md`.
+- `gix` is named only in `src/git/library.rs` and `src/git/facts.rs`, and
+  a value from Git's configuration comes from `Facts`.
+- `git` may be run as an oracle in tests. A helper that is done in the
+  process needs a test in `src/git/backend_tests/` that calls the production
+  helper through `agree(repo, Expect::Same, ...)`, which compares its answer
+  with the `git` commands of `backend_tests/oracle.rs`, on the repository
+  shapes of the `Lab`, in SHA-1 and SHA-256. `Expect::Unsupported` and
+  `Expect::Refused` are for the setups that are refused, and `Expect::Own`
+  for a documented difference. A write is made once by the helper and once
+  by `git` on two equal copies of a repository (`compare_written` and
+  `agree_written` in `backend_tests/written.rs`), which have to be equal
+  afterwards. Each refused setup has a test in
+  `backend_tests/unsupported.rs`.
+- A comparison test starts with `if !alone!() { return; }`: it then runs in
+  a process of its own without `GIT_` variables, with `TZ=UTC` and with a
+  home directory made for it. A test that writes into that home asserts
+  that the file `.workspace-mgr-test-home` is there.
 
-- The `git` body stays, with the argument list the call site had. It does the
-  write whenever the library has a doubt, and it is what the tests compare
-  with.
-- The comparison test makes the write once by each on two equal copies of a
-  repository (`compare_written` and `agree_written` in
-  `src/git/backend_tests/written.rs`) and requires equal results, the
-  expected route and equal repositories afterwards, in SHA-1 and SHA-256,
-  for the refusals as well as for the successes.
-- A doubt is allowed only before the first byte is written. The library body
-  returns `Outcome::Failed` for what goes wrong after that, `git` is not run
-  then, and the helper goes through `route_write`, which asks everything
-  that can doubt before the body runs.
-- The helper enters `MOVED` last, in a commit of its own, after the
-  comparison tests, a review of every early return of the body, a mutation
-  check of its guards, repeated runs of its concurrency tests, and the suite
-  in the three modes above.
-
-A helper that compares trees or walks history follows four rules as well:
-
-- Its library body is a port of the rules in Git's source that decide the
-  output (entry order, the range walk, history simplification), over
-  objects read by the checked readers of `src/git/library.rs`. The
-  library's own diff, walk and index code are not used, and the `git` body
-  stays with the argument list the call site had.
-- It is bounded: commits read, trees read, tree depth. A bound that is
-  passed is a doubt.
-- Every doubt comes before any answer. The body returns the whole of what
-  `git` would print or a doubt, never a shortened list, an error or
-  "unknown". What a command reads from the configuration is asked of
-  `Facts::quiet_for`, by section, and an exception to a section needs a row
-  in a comparison test.
-- The comparison tests ask both bodies on random trees and histories from
-  `src/git/backend_tests/generated.rs` (fixed seeds, objects loose, with a
-  commit-graph and packed) and on the constructed cases of the neighbouring
-  tests, with exact equality, order included. The helper enters `MOVED`
-  last, in a commit of its own, under the conditions of a write helper, and
-  only when `bench_backends` shows it faster than `git` in the cases a
-  command reaches: `new_objects` has a body and stays on `git` for that
-  reason.
-
-A helper that reads rule files of the work tree (`ignore_rules` is the
-one) follows the rules of a read helper, and these:
-
-- Its body is Git's own walk over the files, read in Git's order within
-  the call and kept nowhere. It does not use the library's ignore stack,
-  directory walk or status, and it never reads an index.
-- It scans the bytes of every file it reads for the shapes the library
-  matches differently from `git`, and each such shape is a doubt before
-  any answer. A new difference becomes a scan rule with the smallest file
-  that needs it as a row of `ignores.rs`; no rule is loosened without the
-  generated comparison of `ignores_generated.rs` over the widened shape.
-- What it reports is taken from the file's own line, not from the
-  library's parsed pattern.
-- The comparison tests set `core.ignoreCase` and `core.excludesFile` in the
-  repository of each case, so that neither the file system nor the user
-  of the machine decides, and they run the walk once without the scan to
-  show that the generated patterns still reach every scan rule.
-- It enters `MOVED` only when the commands gain on every release platform
-  under the rules `workspace-mgr manage` itself writes. `ignore_rules` has
-  a body and stays on `git`: where case is folded, two of those rules send
-  every query back to `git`.
+The system's Git config (`/etc/gitconfig`) cannot be hidden without a `GIT_`
+variable, so these tests assume it sets nothing that changes how Git stores
+or reads a repository (such as `safe.bareRepository`, `pack.indexVersion` or
+`core.preferSymlinkRefs`).
 
 A read from a Git remote (`ls-remote`, `fetch`) is a function of `GitRepo`
 in `src/git.rs` that runs `git`; it has no library body, and the test that
@@ -101,14 +64,6 @@ process, the test runs in a process of its own with an empty home and
 without a credential helper, proxy variables or an ssh agent, and it never
 contacts a real remote or reads the user's credentials. A test that pins
 behaviour nobody wants carries `known_hazard_` in its name.
-
-A value from Git's configuration comes from `Facts` (`src/git/facts.rs`),
-which is Git's own listing; do not read a config file of the user or the
-system in the library.
-The system's Git config (`/etc/gitconfig`) cannot be hidden without a `GIT_`
-variable, so these tests assume it sets nothing that changes how Git stores
-or reads a repository (such as `safe.bareRepository`, `pack.indexVersion` or
-`core.preferSymlinkRefs`).
 
 ## Information locality
 

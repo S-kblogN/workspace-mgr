@@ -60,95 +60,109 @@ new refusals and wait for a release of their own.
 - A test that fails when `Cargo.lock` gains a network client of the Git
   library or the library's features change.
 
-## [0.8.20] - 2026-12-13
+## [0.8.20] - 2026-12-14
 
-Questions about ignore rules and attributes now go through typed functions,
-and the rule that decides a path has a second body that finds it inside
-the process by Git's own walk over the ignore files. That body is tested
-against `git` and is not used: the `git` executable answers every such
-question as before, and no command starts fewer processes than in
-0.8.19. The only differences a user can meet are the error texts named
-below.
+Every local Git operation now has exactly one implementation. An operation
+is either done inside the process by the `gix` library or run by the `git`
+executable; nothing chooses between the two at run time, and an operation
+done in the process never runs `git` instead. Results are the ones `git`
+gives for ordinary repositories; error texts are the program's own.
+
+### Removed
+
+- The environment variable `WORKSPACE_MGR_GIT_BACKEND` of 0.8.17 to 0.8.19
+  (`auto`, `git`, and the test-only `library`). It is no longer read;
+  setting it changes nothing.
+- The second, `git`-running body of every helper that is done in the
+  process, the list of moved helpers, the routing between the two bodies
+  and every "doubt" that sent a question back to `git`, with the bounds
+  that went with them (object size, `packed-refs` size, history length,
+  number of trees or prefixes).
+- The benchmark `bench_backends` and the test file `tests/git_backends.rs`,
+  which compared the two bodies inside one build.
 
 ### Changed
 
-- Every `git check-ignore` and `git check-attr` call is a function of
-  `GitRepo` with the argument list it had (`ignore_rules`,
-  `shadow_ignore_rules`, `shadow_ignored`, `ignores_unindexed`,
-  `ignores_untracked`, `filter_attribute`), and the test that scans the
-  other source files for raw query commands covers both commands. Two
-  argument lists changed: the query of `plan` and `publish` for hidden
-  content and the query for ignored directories around nested
-  repositories now also pass `--non-matching`, and the former no longer
-  sets `GIT_INDEX_FILE` to the private index, which `--no-index` never
-  read. The answers are tested to be equal.
-- An answer of Git with a missing or misplaced record is now an error in
-  those two queries as well; they used to stop reading at the first short
-  record. The texts `Git returned an incomplete nested ignore inventory`
-  and `Git returned a mismatched nested ignore path` now read `Git
-  returned an incomplete ignore inventory` and `Git returned a mismatched
-  ignore path`.
-- `ignore_rules` (`git check-ignore -v -z --non-matching --no-index
-  --stdin` on the checkout itself: the rule, its file and its line for
-  each path, asked by `plan` and `publish` for the content their scopes
-  hide and by the check of nested repositories) has a library body. It
-  does not use the library's ignore stack, which differed from `git` in a
-  fifth of the rows of 800 random repositories. It reads the root
-  `.gitignore`, the `.gitignore` of each leading directory,
+- Done in the process by `gix`, always: branch and remote name checks;
+  repository discovery, the Git directory and the common directory; config
+  reads and remote URLs; reads of refs, `HEAD` and the current branch; ref
+  updates and creations with their reflog entries; object kinds, blob
+  reads, unreplaced objects, peeling; `hash-object` and blob writes; tree
+  entries, listings (with sizes too) and file content at a revision;
+  ancestry and merge base; changed paths and tree comparisons; the listing
+  of new objects; the changes of the commits of a range; the ignore rule
+  that decides a path. New in the process in this release: the ignore rule
+  that decides a path, with its file and line (`ignore_rules`, was `git
+  check-ignore -v -z --non-matching --no-index --stdin`, asked by `plan`,
+  `publish` and the check of nested repositories); whether the ignore
+  rules hide one path with the index left aside (`ignores_unindexed`, was
+  `git check-ignore --no-index`); whether two trees differ below given
+  paths (`changes_within`, was `git diff --name-only`); and the listing of
+  new objects (`new_objects`, was `git rev-list --objects`, measured by
+  `plan` and `publish`). A plan or a publication now starts no `git
+  check-ignore` and no `git rev-list`.
+- `ignore_rules` is Git's own walk written over the pattern lists of the
+  `gix-ignore` crate, not the library's ignore stack, which differed from
+  `git` in a fifth of the rows of 800 random repositories. It reads the
+  root `.gitignore`, the `.gitignore` of each leading directory,
   `info/exclude` and the file of `core.excludesFile` (or the XDG default)
   in Git's order at each call, asks each leading directory before the
   path, and reports the line as it stands in the file.
-- That body answers only where it is known to match `git`. It scans the
-  bytes of each ignore file and leaves the question to `git` on a NUL
-  byte, a possible byte order mark other than UTF-8's, a carriage return
-  at the end of the file, a blank pattern, a pattern that starts with
-  `\$`, two or more asterisks in a run other than `**` between slashes or
-  the ends of the pattern, and, where `core.ignoreCase` is true, any
-  backslash escape and any class with an upper-case letter, a named class
-  or an unusual range. It also leaves to
-  `git`: a path that is empty, has `.` or `..` in it, lies beyond a
-  symbolic link or is very long; an ignore file that is a symbolic link,
-  not a file, unreadable or larger than 1 MiB; a `core.excludesFile` that
-  is not a plain path; an `info/exclude` that decides in a repository
-  whose `.git` is not a directory or names another common directory; and
-  the cases of 0.8.17 to 0.8.19.
-- `git` still answers this question by default. The root ignore file
-  `workspace-mgr manage` writes holds `[Dd]esktop.ini` and `\#*\#`, and on
-  a file system that folds case (macOS by default) `git init` sets
-  `core.ignoreCase` to true. There the body left every question of a
-  managed repository to `git`, 0.3 to 0.5 ms later than a question sent
-  to `git` at once, and a rename or an archive over ignored directories
-  started one `git config --list` more. With `core.ignoreCase = false` it
-  answered in 0.2 to 0.3 ms instead of 7 ms for up to 50 paths and 1.1 ms
-  instead of 20 ms for 1,000 paths, and a plan or a publication over
-  ignored content started three Git processes fewer, and the publication
-  of an archive four (66 instead of 69 with the library asked first for a
-  plan; Apple M4, Git 2.54.0). Linux
-  was not measured. The body becomes the default once the scan tells the
-  two shapes of the product's rules apart from the ones that do differ.
-- Still always `git`, with no library body: the ignore questions about a
-  directory that stands in for the work tree (before a rename or an
-  archive moves nested repositories, and before files are untracked or
-  tracked again); `git check-ignore --no-index <path>` about the private
-  state in `manage` and the storage import; `git check-ignore --quiet` in
-  `doctor`, the one form that reads the real index; `git check-attr` and
-  every other use of attributes (Git reads the index and the attributes
-  file of its installation; the library's attribute stack differed in 16
-  of 478 measured cases); and every command that applies ignore rules
-  while it walks the work tree (`status --ignored`, `ls-files --others
-  --ignored`, `add -A`). The library reads no index.
-- The refusal of an ignore question that `git` rejects before it reads
-  the paths (an `info/exclude` that is a directory, for one) now always
-  carries the text of the command that asked. It could carry `git failed
-  with exit code 128: ...` instead when Git ended before the paths were
-  written to it.
-- `WORKSPACE_MGR_GIT_BACKEND` works as in 0.8.19. Ignore questions go to
-  the `git` executable under `git` and under the default alike.
-- One dependency was added: `gix-ignore` 0.25.0 (MIT OR Apache-2.0),
-  the version the pinned `gix` 0.91.0 pairs with, without default
-  features, no C code and no network code. Its own dependencies were in
-  `Cargo.lock` already, which gains this one package; `deny.toml` is
-  unchanged. The release binary grows from 12.96 MB to 13.01 MB.
+- Every remaining `git check-ignore` and `git check-attr` call is a
+  function of `GitRepo` (`shadow_ignore_rules`, `shadow_ignored`,
+  `ignores_untracked`, `filter_attribute`), and the test that scans the
+  other source files for raw query commands covers both commands. The
+  texts `Git returned an incomplete nested ignore inventory` and `Git
+  returned a mismatched nested ignore path` now read `Git returned an
+  incomplete ignore inventory` and `Git returned a mismatched ignore
+  path`.
+- One dependency was added: `gix-ignore` 0.25.0 (MIT OR Apache-2.0), the
+  version the pinned `gix` 0.91.0 pairs with, without default features, no
+  C code and no network code. Its own dependencies were in `Cargo.lock`
+  already; `deny.toml` is unchanged.
+- Still run by `git`, always: fetch, push and `ls-remote`; commits; ref
+  deletions; everything that reads or writes the index or the work tree;
+  the worktree listing; the listing of refs under a prefix; on-disk object
+  sizes; clean filters and attributes; ignore questions that read the
+  index or are asked for a stand-in work tree; changed paths with rename
+  detection; the history of a manifest over all refs; commit messages.
+- `GIT_CONFIG_PARAMETERS` (what `git -c` hands to an alias or a hook) is
+  read by the operations done in the process, like the other
+  `GIT_CONFIG_*` variables.
+- A `.gitignore` that begins with a byte order mark other than the one of
+  UTF-8 is read as Git reads it: the mark is part of the first pattern.
+
+### Setups that are now an error
+
+These used to be handed to `git` silently. An operation done in the process
+now fails with `unsupported Git setup: ...` and names the setup:
+
+- refs stored in a reftable (`extensions.refStorage`), an unknown
+  repository extension, and a repository format version above 1 (reported
+  as a repository that cannot be opened);
+- `GIT_DIR` or `GIT_COMMON_DIR` that name another repository than the one
+  the command works in, `GIT_WORK_TREE` that names another directory than
+  its root, and `GIT_OBJECT_DIRECTORY` or
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`;
+- a grafts file (`info/grafts` or `GIT_GRAFT_FILE`), for ancestry, merge
+  base, the listing of new objects and the changes of a range;
+- an object that a partial clone has not fetched: no remote is contacted,
+  fetch the object with `git` and repeat the command;
+- a `reference-transaction` hook (a file in the hooks directory or a
+  `hook.<name>.event` setting), for ref updates, which are not made;
+- a remote that only a legacy `remotes/<name>` or `branches/<name>` file
+  defines, for remote URLs;
+- a tree nested deeper than 128 directories.
+
+### Known differences
+
+`docs/architecture.md`, "Known differences from `git`", lists what is read
+differently from `git` and left so. The ones most likely to be met: on a
+case-folding checkout (`core.ignoreCase`, the default on macOS) an ignore
+pattern with an escaped capital letter or a capital alone in a class is
+folded where Git does not fold it; a `packed-refs.lock` left behind refuses
+a ref update; and a ref update writes a reflog only where
+`core.logAllRefUpdates` begins one.
 
 ## [0.8.19] - 2026-12-12
 
