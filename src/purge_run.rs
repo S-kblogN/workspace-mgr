@@ -294,23 +294,11 @@ impl PurgeRun {
         self.listings.fetch_add(1, Ordering::SeqCst);
         let limit = listing_limit();
         let listing = self.network("a listing of its refs", limit, || {
-            repo.run_within(
-                limit,
-                [
-                    "ls-remote",
-                    "--refs",
-                    "--",
-                    &self.remote,
-                    &branch,
-                    &bindings,
-                ],
-            )
+            repo.remote_refs(Some(limit), &self.remote, &[&branch, &bindings])
         })?;
         let mut refs = RemoteRefs::new();
-        for line in listing.stdout.lines() {
-            let (oid, name) = line
-                .split_once('\t')
-                .ok_or_else(|| Error::message("invalid archive coordination ref response"))?;
+        for row in GitRepo::ref_rows(&listing, "invalid archive coordination ref response") {
+            let (oid, name) = row?;
             // Git also answers for a ref that merely ends in a pattern. Such
             // a ref, a malformed identity or a repeated name is not an answer.
             if !valid_oid(oid)

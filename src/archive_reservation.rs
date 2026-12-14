@@ -170,14 +170,10 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
 }
 
 fn remote_oid(repo: &GitRepo, remote: &str, reference: &str) -> Result<Option<String>> {
-    let output = repo.run(["ls-remote", "--refs", remote, reference])?;
+    let listing = repo.remote_refs(None, remote, &[reference])?;
     let mut oid = None;
-    for line in output.stdout.lines() {
-        let Some((value, name)) = line.split_once('\t') else {
-            return Err(Error::message(
-                "invalid archive source reservation ref response",
-            ));
-        };
+    for row in GitRepo::ref_rows(&listing, "invalid archive source reservation ref response") {
+        let (value, name) = row?;
         if name != reference
             || ![40, 64].contains(&value.len())
             || !value.bytes().all(|byte| byte.is_ascii_hexdigit())

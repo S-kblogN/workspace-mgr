@@ -25,6 +25,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::git::GitRepo;
 use crate::hex::encode_lower;
 use crate::native_s3::{S3Client, S3Error, S3Response};
+#[cfg(test)]
 use crate::process;
 use crate::purge_run::PurgeRun;
 
@@ -927,9 +928,6 @@ fn destination_uploads(store: &impl Storage, context: &Value) -> Result<Vec<Valu
     ))
 }
 
-fn git(repo: &GitRepo, args: &[&str]) -> Result<Vec<u8>> {
-    Ok(process::run_bytes("git", args, &repo.root, &BTreeMap::new(), None, true)?.stdout)
-}
 fn valid_oid(raw: &str) -> bool {
     [40, 64].contains(&raw.len())
         && raw
@@ -1078,7 +1076,7 @@ fn verify_reservation_within(
     CLAIM_SEEN.set(None);
     let mut unanswered = 0;
     let claim = loop {
-        match git(repo, &["ls-remote", "--refs", "--", remote, &reference]) {
+        match repo.remote_refs_bytes(remote, &[&reference]) {
             Ok(claim) => break claim,
             Err(Error::Command { .. }) if unanswered < CLAIM_READ_RETRIES => {
                 unanswered += 1;
@@ -2812,9 +2810,7 @@ fn verify_coordination_shared(
             "archive coordination requires one identical verified Git fetch and push destination",
         ));
     }
-    if git(repo, &["ls-remote", "--refs", "--", remote, reference])?
-        != format!("{oid}\t{reference}\n").as_bytes()
-    {
+    if repo.remote_refs_bytes(remote, &[reference])? != format!("{oid}\t{reference}\n").as_bytes() {
         return Err(message(
             "archive registry Git CAS binding was removed or replaced",
         ));
@@ -2829,7 +2825,7 @@ fn verify_coordination_shared(
         if proof
             .get("base_branch")
             .is_some_and(|value| value != configured.git.branch.as_str())
-            || git(repo, &["ls-remote", "--refs", "--", remote, &branch])?
+            || repo.remote_refs_bytes(remote, &[&branch])?
                 != format!("{revision}\t{branch}\n").as_bytes()
         {
             return Err(message(

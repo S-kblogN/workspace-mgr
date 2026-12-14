@@ -438,12 +438,10 @@ fn local_heads(repo: &GitRepo) -> Result<(BTreeMap<String, String>, BTreeSet<Str
 }
 
 fn remote_heads(repo: &GitRepo, remote: &str) -> Result<BTreeMap<String, String>> {
-    let output = repo.run(["ls-remote", "--heads", remote])?;
+    let listing = repo.remote_heads(remote)?;
     let mut result = BTreeMap::new();
-    for line in output.stdout.lines() {
-        let (id, reference) = line
-            .split_once('\t')
-            .ok_or_else(|| Error::message("invalid remote branch listing"))?;
+    for row in GitRepo::ref_rows(&listing, "invalid remote branch listing") {
+        let (id, reference) = row?;
         let name = reference
             .strip_prefix("refs/heads/")
             .ok_or_else(|| Error::message("remote branch listing escaped heads"))?;
@@ -459,15 +457,7 @@ fn remote_heads(repo: &GitRepo, remote: &str) -> Result<BTreeMap<String, String>
 }
 
 fn remote_default(repo: &GitRepo, remote: &str) -> Result<String> {
-    let output = repo.run(["ls-remote", "--symref", remote, "HEAD"])?;
-    output
-        .stdout
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("ref: refs/heads/")
-                .and_then(|rest| rest.strip_suffix("\tHEAD"))
-                .map(ToOwned::to_owned)
-        })
+    repo.remote_default_branch(remote)?
         .ok_or_else(|| Error::message("cannot identify the remote default branch safely"))
 }
 

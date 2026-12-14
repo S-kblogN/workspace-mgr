@@ -768,18 +768,14 @@ fn destination_binding_snapshot(
         // requested after each of them asked.
         return Ok(PurgeRun::binding_lines(&*run.fresh_refs(repo)?));
     }
-    let observed = repo.run([
-        "ls-remote",
-        "--refs",
-        "--",
+    let observed = repo.remote_refs(
+        None,
         remote,
-        "refs/tags/workspace-mgr/archive-registry/*",
-    ])?;
+        &["refs/tags/workspace-mgr/archive-registry/*"],
+    )?;
     let mut bindings = BTreeMap::new();
-    for line in observed.stdout.lines() {
-        let (oid, reference) = line
-            .split_once('\t')
-            .ok_or_else(|| Error::message("invalid archive destination binding response"))?;
+    for row in GitRepo::ref_rows(&observed, "invalid archive destination binding response") {
+        let (oid, reference) = row?;
         if ![40, 64].contains(&oid.len())
             || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
             || !reference.starts_with("refs/tags/workspace-mgr/archive-registry/")
@@ -823,16 +819,7 @@ fn bound_destination_receipts(
         crate::hex::encode_lower(Sha256::digest(fetch.stdout.as_bytes()))
     );
     let refspec = format!("+refs/tags/workspace-mgr/archive-registry/*:{namespace}/*");
-    let claims = [
-        "fetch",
-        "--quiet",
-        "--prune",
-        "--no-tags",
-        "--no-write-fetch-head",
-        remote,
-        &refspec,
-    ];
-    let fetch_claims = || repo.run(claims).map(drop);
+    let fetch_claims = |limit| repo.fetch_mirror(limit, remote, &[&refspec]);
     let list_claims = || repo.refs_under(&namespace, false);
     // Groups of one run discover the claims at the same time. Their fetches
     // write the same local refs, and Git fails a fetch that finds a ref
@@ -840,14 +827,11 @@ fn bound_destination_receipts(
     let listing = match run {
         // A cleanup run stops a fetch that hangs and repeats it.
         Some(run) => run.protection_refs(
-            || {
-                repo.run_within(crate::purge_run::fetch_limit(), claims)
-                    .map(drop)
-            },
+            || fetch_claims(Some(crate::purge_run::fetch_limit())),
             list_claims,
         )?,
         None => {
-            fetch_claims()?;
+            fetch_claims(None)?;
             list_claims()?
         }
     };

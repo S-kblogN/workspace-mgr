@@ -48,12 +48,10 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
 
 fn remote_oid(repo: &GitRepo, remote: &str, reference: &str) -> Result<Option<String>> {
     validate_remote(repo, remote)?;
-    let listing = repo.run(["ls-remote", "--refs", remote, reference])?;
+    let listing = repo.remote_refs(None, remote, &[reference])?;
     let mut found = None;
-    for line in listing.stdout.lines() {
-        let Some((oid, name)) = line.split_once('\t') else {
-            return Err(Error::message("invalid archive coordination ref response"));
-        };
+    for row in GitRepo::ref_rows(&listing, "invalid archive coordination ref response") {
+        let (oid, name) = row?;
         if name != reference
             || ![40, 64].contains(&oid.len())
             || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())

@@ -1545,13 +1545,14 @@ pub(crate) fn verify_retained_destination_binding(
     let expected = crate::archive_git_control::object_ids(&repo.root, &body, false)?;
     let reference = crate::archive_registry::binding_ref(receipt)?;
     let observed = repo
-        .run_within(
-            crate::purge_run::listing_limit(),
-            ["ls-remote", "--refs", "--", remote, &reference],
+        .remote_refs(
+            Some(crate::purge_run::listing_limit()),
+            remote,
+            &[&reference],
         )
         .map_err(Error::remote_unreachable)?;
-    if observed.stdout != format!("{}\t{reference}\n", expected.commit)
-        && observed.stdout != format!("{}\t{reference}\n", expected.legacy_blob)
+    if observed != format!("{}\t{reference}\n", expected.commit)
+        && observed != format!("{}\t{reference}\n", expected.legacy_blob)
     {
         return Err(Error::message(
             "retained archive destination has no matching canonical Git coordination binding",
@@ -1628,16 +1629,7 @@ fn fetch_current_remote_tips(repo: &GitRepo, remote: &str) -> Result<Vec<String>
     );
     let heads = format!("+refs/heads/*:{namespace}/heads/*");
     let tags = format!("+refs/tags/*:{namespace}/tags/*");
-    repo.run([
-        "fetch",
-        "--quiet",
-        "--prune",
-        "--no-tags",
-        "--no-write-fetch-head",
-        remote,
-        &heads,
-        &tags,
-    ])?;
+    repo.fetch_mirror(None, remote, &[&heads, &tags])?;
     let mut revisions = repo
         .refs_under(&namespace, true)?
         .into_iter()

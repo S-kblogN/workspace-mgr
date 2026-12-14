@@ -653,9 +653,7 @@ pub(crate) fn ensure_review_head(
         return Ok(());
     }
     let reference = format!("refs/pull/{}/head", proof.number);
-    let observed = repo
-        .run(["ls-remote", "--refs", remote, &reference])?
-        .stdout;
+    let observed = repo.remote_refs(None, remote, &[&reference])?;
     let rows = observed
         .lines()
         .filter(|row| !row.is_empty())
@@ -667,15 +665,7 @@ pub(crate) fn ensure_review_head(
             "archive cannot fetch the immutable reviewed PR head; its provider ref is absent or changed",
         ));
     }
-    repo.run([
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--refmap=",
-        remote,
-        &reference,
-    ])?;
+    repo.fetch_objects(remote, &reference)?;
     if !repo.has_commit(&proof.head_commit)? {
         return Err(Error::message(
             "archive immutable review head changed while it was fetched; retry verification",
