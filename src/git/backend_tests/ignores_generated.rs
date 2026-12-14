@@ -755,10 +755,8 @@ fn ignored_in(repo: &GitRepo, character_type: &str, paths: &[&[u8]]) -> Vec<bool
     let output = child.wait_with_output().unwrap();
     let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
     assert_eq!(fields.len(), 4 * paths.len() + 1, "{character_type}");
-    fields
-        .chunks_exact(4)
-        .map(|row| !row[0].is_empty())
-        .collect()
+    let sources = fields.iter().step_by(4).take(paths.len());
+    sources.map(|source| !source.is_empty()).collect()
 }
 
 /// `git` folds case by the table of the user's character type where it
