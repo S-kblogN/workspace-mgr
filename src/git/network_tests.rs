@@ -64,6 +64,11 @@ fn init(root: &Path, bare: bool) -> GitRepo {
         .unwrap();
     // An empty value ends the list of helpers of any other configuration.
     repo.run(["config", "credential.helper", ""]).unwrap();
+    // A fetch that changes a ref starts Git's automatic maintenance, which
+    // may run on after the fetch has returned and hold
+    // `objects/maintenance.lock` while a test looks at what the fetch left.
+    repo.run(["config", "maintenance.auto", "false"]).unwrap();
+    repo.run(["config", "gc.auto", "0"]).unwrap();
     repo
 }
 
