@@ -212,7 +212,15 @@ fn a_history_with_a_commit_that_is_not_stored_is_read_in_process() {
         let first = lab.id("first");
         let path = repo.root.join(".git/objects").join(&first[..2]);
         fs::remove_file(path.join(&first[2..])).unwrap();
-        let doubt = Expect::Same;
+        // `git` 2.54 fails where the walk needs the commit, as the program
+        // does. Older releases (2.39 among them) read the missing commit as
+        // "not an ancestor"; the program refuses there all the same, since
+        // a missing object is never read as an answer.
+        let doubt = if git_at_least(2, 54) {
+            Expect::Same
+        } else {
+            Expect::Refused
+        };
         for (one, two) in [
             ("unrelated", "merge"),
             ("merge", "unrelated"),
@@ -223,6 +231,7 @@ fn a_history_with_a_commit_that_is_not_stored_is_read_in_process() {
         ] {
             let (ancestor, base) = ask(&repo, doubt, lab.id(one), lab.id(two));
             assert_eq!(ancestor.is_ok(), base.is_ok(), "{format} {one} {two}");
+            assert!(ancestor.is_err(), "{format} {one} {two}: {ancestor:?}");
         }
         // Nothing below the commit asked about is needed here.
         let found = ask(&repo, Expect::Same, lab.id("merge"), lab.id("merge"));

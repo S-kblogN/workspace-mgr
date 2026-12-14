@@ -607,15 +607,22 @@ fn deep_paths_asked_together_are_answered_as_git_answers_each_alone() {
             [&b"q/"[..], &b"d/".repeat(62), b"x"].concat(),
         ];
         let paths: Vec<&[u8]> = paths.iter().map(Vec::as_slice).collect();
-        let alone: Vec<Row> = (paths.iter())
-            .flat_map(|path| Oracle(&repo).ignore_rules(&[path], "cannot ask").unwrap())
-            .map(row)
-            .collect();
         let sources = [&b"p/.gitignore"[..], b"q/.gitignore"];
         let wanted: Vec<Row> = (sources.iter())
             .map(|source| Some((source.to_vec(), 1, b"x".to_vec())))
             .collect();
-        assert_eq!(alone, wanted, "fold {fold}");
+        let alone: Result<Vec<Row>> = (paths.iter())
+            .map(|path| Oracle(&repo).ignore_rules(&[path], "cannot ask"))
+            .collect::<Result<Vec<_>>>()
+            .map(|answers| answers.into_iter().flatten().map(row).collect());
+        match alone {
+            Ok(alone) => assert_eq!(alone, wanted, "fold {fold}"),
+            // Other builds of `git` (2.39, and the one of the Linux runner)
+            // stop on a signal for such a path even when it is asked alone;
+            // the rule that decides it is then the one stated above.
+            Err(crate::error::Error::Terminated { .. }) => {}
+            Err(other) => panic!("fold {fold}: {other:?}"),
+        }
         let found = repo.ignore_rules(&paths, "cannot ask").unwrap();
         let found: Vec<Row> = found.into_iter().map(row).collect();
         assert_eq!(found, wanted, "fold {fold}");
