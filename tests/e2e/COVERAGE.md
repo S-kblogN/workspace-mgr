@@ -41,6 +41,34 @@ would make the network lifecycle slower without proving another boundary.
 | Pull-request ownership | The CLI returns a provider-neutral handoff requiring immediate deliverable review creation, turn-end synchronization, one draft PR, agent-managed metadata, user-only merge authority, and an explicit close-before-discard transition | Actual GitHub PR creation/update/close is intentionally agent-owned and outside the CLI/system E2E boundary |
 | Platform and packaging | The same source is built and tested on Linux ARM64 and Apple Silicon; the Linux system job exercises network Git and versioned S3 | Native archive/installer tests and Rust 1.99 compatibility |
 
+## Failures of the Git remote
+
+Only the happy path of Git traffic runs in the system scenario: `run.py` talks
+to a healthy `git daemon` over `git://`, with one intentional server-side
+rejection of a push. A remote that fails is covered in three isolated layers,
+all against listeners on 127.0.0.1 and stand-in scripts for `ssh`.
+`src/git/network_tests.rs` runs every helper that reads from a remote against
+a refused port, a peer that closes, answers with something else or says
+nothing, HTTP answers 401 (with and without a credential helper), 403, 404,
+500, an HTML page and a damaged listing, a path that does not exist, and a
+failing or hanging `ssh`, and pins the class each gives, the time limits, and
+the state a stopped fetch leaves. The `empty_answers` test modules of the
+callers (`purge_run.rs`, `s3_purge.rs`, `native_versions_tests.rs`,
+`native_archive_tests.rs`, `branch_cleanup.rs`, `archive.rs`,
+`archive_registry.rs`, `archive_reservation.rs`) pin what each caller does
+with an HTTP answer `200` without a body, which Git reads as a remote without
+refs, including the cases named `known_hazard_*` where that answer lets an
+action go ahead. `tests/network_failures.rs` runs the compiled CLI: `refresh`,
+`plan` and `publish` against each of those failures end with exit status 2 and
+Git's own sentence and leave the checkout and the remote unchanged, and
+`refresh` waits for a silent remote without a time limit. Pinned nowhere: a
+certificate that is not trusted, a name that does not resolve, a connection
+attempt that is never answered, a real `ssh` or `sshd`, a real credential
+helper or keychain, a proxy, a failure after a push has begun, and the time
+limits of a cleanup run at the level of the binary (they are 60 and 600
+seconds and can be shortened only inside the crate, where `src/purge_run.rs`
+tests them).
+
 ## Deliberate external boundaries
 
 - Tests never contact the real B2/S3 account, read developer credentials, or

@@ -39,6 +39,11 @@ versions exist before the corresponding Git ref, and that remote failure cannot
 produce a Git commit pointing to missing content. Every command and assertion is
 recorded in `evidence.jsonl`.
 
+A Git remote that fails (refused, unauthorized, not found, silent, or answering
+with something that is no repository) is not part of the scenario: the section
+"Failures of the Git remote" of `COVERAGE.md` names the isolated tests that
+cover it and what no test covers.
+
 `scripts/test_archive_s3.py` adds a separate complete-history archive scenario.
 It uses the same real Git/MinIO services and a feature-gated synthetic GitHub
 merge response. It checks a fresh unmaterialized clone, standalone and directory
