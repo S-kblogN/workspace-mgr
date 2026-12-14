@@ -1569,6 +1569,14 @@ fn plan_with_ignored_content_as_cloned(run: &Run) {
     ignored_content(run, &shared);
 }
 
+fn plan_with_ignored_content_and_folded_case(run: &Run) {
+    let shared = run.managed();
+    // What `git init` finds on macOS and on Windows, set here so that the
+    // file system of the tests does not decide.
+    run.git(&shared, &["config", "core.ignoreCase", "true"]);
+    ignored_content(run, &shared);
+}
+
 /// Whether `git init` finds that the file system of the tests folds case.
 fn folds_case() -> bool {
     let directory = tempfile::tempdir().unwrap();
@@ -1598,12 +1606,17 @@ fn a_plan_over_ignored_content_names_the_rule_alike() {
     assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1 + moved]);
     // The root ignore file of the product holds a class with a capital
     // letter and escaped number signs; the library reads both as `git`
-    // does where case is folded, which is what `git init` finds here on
-    // macOS.
-    let compared = compare("sha1", Home::Empty, plan_with_ignored_content_as_cloned);
+    // does where case is folded, which is what `git init` finds on macOS
+    // and what the second scenario sets on any machine.
     println!("as cloned, core.ignoreCase is {}", folds_case());
-    assert_eq!(compared.counts(&RULES), [1, 0, moved]);
-    assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1 + moved]);
+    for scenario in [
+        plan_with_ignored_content_as_cloned,
+        plan_with_ignored_content_and_folded_case,
+    ] {
+        let compared = compare("sha1", Home::Empty, scenario);
+        assert_eq!(compared.counts(&RULES), [1, 0, moved]);
+        assert_eq!(compared.counts(&["check-ignore"]), [2, 1, 1 + moved]);
+    }
 }
 
 /// What a scenario puts into the scopes of its task for ignore rules to
@@ -1615,9 +1628,16 @@ enum Hidden {
     AsCloned,
     /// Hidden content, in a checkout whose `core.ignoreCase` is false.
     Unfolded,
+    /// Hidden content, in a checkout whose `core.ignoreCase` is true.
+    Folded,
 }
 
-const HIDDEN: [Hidden; 3] = [Hidden::Nothing, Hidden::AsCloned, Hidden::Unfolded];
+const HIDDEN: [Hidden; 4] = [
+    Hidden::Nothing,
+    Hidden::AsCloned,
+    Hidden::Unfolded,
+    Hidden::Folded,
+];
 /// The ignore file a task carries in the scenarios with hidden content.
 const TASK_RULES: &str = "*.log\n/vendor/\n";
 
@@ -1638,10 +1658,15 @@ fn nest_a_repository(task: &Path) {
     std::fs::write(task.join("vendor/local-content"), "opaque payload\n").unwrap();
 }
 
-fn unfold(run: &Run, shared: &Path, hidden: Hidden) {
-    if hidden == Hidden::Unfolded {
-        run.git(shared, &["config", "core.ignoreCase", "false"]);
-    }
+/// Sets `core.ignoreCase` where the scenario does not leave it as `git
+/// clone` found it.
+fn fold_case(run: &Run, shared: &Path, hidden: Hidden) {
+    let fold = match hidden {
+        Hidden::Nothing | Hidden::AsCloned => return,
+        Hidden::Unfolded => "false",
+        Hidden::Folded => "true",
+    };
+    run.git(shared, &["config", "core.ignoreCase", fold]);
 }
 
 const FLOWS: [&str; 7] = [
@@ -1657,7 +1682,7 @@ const FLOWS: [&str; 7] = [
 /// The commands of [`FLOWS`] in their order.
 fn work_through_a_task(run: &Run, hidden: Hidden) {
     let shared = run.managed();
-    unfold(run, &shared, hidden);
+    fold_case(run, &shared, hidden);
     let task = create_task(run, &shared);
     std::fs::write(task.join("record.md"), "# Record\n\nFirst result.\n").unwrap();
     std::fs::write(task.join("result.txt"), "one\n").unwrap();
@@ -1698,7 +1723,7 @@ fn archive_a_task(run: &Run, hidden: Hidden) {
         gh,
         ..
     } = completed_task(run, rules);
-    unfold(run, &shared, hidden);
+    fold_case(run, &shared, hidden);
     if hidden != Hidden::Nothing {
         hide_content(&shared.join(SOURCE));
         nest_a_repository(&shared.join(SOURCE));
@@ -1786,7 +1811,9 @@ fn assert_flows(flows: &[&str], scenario: fn(&Run, Hidden)) {
                 assert!(asked >= 2, "{rules:?}");
                 as_cloned = vec![apart(0), apart(1), apart(2)];
             }
-            Hidden::Unfolded => assert_eq!(vec![apart(0), apart(1), apart(2)], as_cloned),
+            Hidden::Unfolded | Hidden::Folded => {
+                assert_eq!(vec![apart(0), apart(1), apart(2)], as_cloned, "{hidden:?}");
+            }
         }
     }
 }

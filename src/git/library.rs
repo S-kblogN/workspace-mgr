@@ -3253,6 +3253,9 @@ const ASTERISKS: &str = "two asterisks beside other text";
 const ODD_SET: &str = "a bracket and a colon that name no set";
 const FOLDED_ESCAPE: &str = "an escape while case is folded";
 const FOLDED_CLASS: &str = "a class while case is folded";
+const FOLDED_BYTE: &str = "a byte beyond ASCII in a pattern while case is folded";
+const FOLDED_CHARSET: &str = "a character set of the user's while case is folded";
+const MANY_ASTERISKS: &str = "a pattern with very many asterisks";
 const EXCLUDE_NAME: &str = "info/exclude under a name of git's";
 
 /// `git` reads an ignore file of up to 100 MiB since 2.45.3 and of any
@@ -3264,6 +3267,32 @@ pub(super) const LARGEST_IGNORE: u64 = 1024 * 1024;
 const LONGEST_QUERY: usize = 1000;
 
 const UTF8_MARK: &[u8] = b"\xef\xbb\xbf";
+
+/// The library gives up on a pattern, and takes it for one that does not
+/// match, once it has gone this many asterisks deep; `git` goes on.
+const DEEPEST_ASTERISKS: usize = 64;
+
+/// Why the library does not fold case as the `git` of this user does,
+/// `character_type` being the locale `git` reads `LC_CTYPE` from. Where it
+/// holds a name or its end against a path, `git` folds with the C
+/// library's table of that locale. The table of the C locale and, on the
+/// systems looked at, that of a UTF-8 locale leave an ASCII byte to ASCII
+/// and never bring another byte to one; the table of a character set of
+/// one byte may (in `tr_TR.ISO8859-9` the byte 0xdd is a capital of `i`).
+pub(super) fn character_type_doubt(fold: bool, character_type: Option<&[u8]>) -> Answer<()> {
+    let name = character_type.unwrap_or_default();
+    let name = name.split(|byte| *byte == b'@').next().unwrap_or_default();
+    let plain = name.is_empty() || name == b"C" || name == b"POSIX";
+    let codeset = name.rsplit(|byte| *byte == b'.').next().unwrap_or_default();
+    // `UTF-8` alone is a locale of macOS.
+    let unicode = name == b"UTF-8"
+        || (name.contains(&b'.')
+            && (codeset.eq_ignore_ascii_case(b"UTF-8") || codeset.eq_ignore_ascii_case(b"UTF8")));
+    match !fold || plain || unicode {
+        true => Ok(()),
+        false => doubt(FOLDED_CHARSET),
+    }
+}
 
 #[cfg(unix)]
 fn byte_path(bytes: &[u8]) -> Answer<&Path> {
@@ -3345,6 +3374,9 @@ fn ignore_line_doubt(line: &[u8], fold: bool) -> Option<&'static str> {
     if core.starts_with(b"\\$") {
         return Some(ESCAPED_DOLLAR);
     }
+    if core.iter().filter(|byte| **byte == b'*').count() >= DEEPEST_ASTERISKS {
+        return Some(MANY_ASTERISKS);
+    }
     // `git` before 2.52 reads two asterisks beside other text in another
     // way than later versions and the library do.
     let mut at = 0;
@@ -3375,6 +3407,12 @@ fn ignore_line_doubt(line: &[u8], fold: bool) -> Option<&'static str> {
     }
     if !fold {
         return None;
+    }
+    // In a UTF-8 locale the C library of some systems folds the bytes from
+    // 0xc0 on as the letters of Latin-1, so that `git` takes the name
+    // `\xc9` for the pattern `\xe9`; the library folds ASCII alone.
+    if !core.is_ascii() {
+        return Some(FOLDED_BYTE);
     }
     folded_line_doubt(core)
 }
@@ -3942,9 +3980,7 @@ mod tests {
             (b"+/v8-", Some(MARKED)),
             (b"+/w", None),
             (b"a+/v", None),
-            (b"a\x80\n", None),
             (b"\xef\xbb\xbf", None),
-            (b"\xef\xbb\xbf\x80\n", None),
             (b"\xef\xbb\xbf+/v\n", None),
             (b"\xef\xbb", Some(MARKED)),
             (b"a\r", Some(ENDS_IN_CR)),
@@ -4034,7 +4070,16 @@ mod tests {
             (b"\\#*\\#", None),
             (b".\\#*", None),
             (b"\\a\\z\\0\\[\\]\\*\\?\\\\", None),
-            (b"\\\xc9", None),
+            (b"\\\xc9", Some(FOLDED_BYTE)),
+            (b"a\x80\n", Some(FOLDED_BYTE)),
+            (b"\xef\xbb\xbf\x80\n", Some(FOLDED_BYTE)),
+            (b"caf\xc3\xa9", Some(FOLDED_BYTE)),
+            (b"a\n!*\xe3\x81\x82\n", Some(FOLDED_BYTE)),
+            (b"[\xc9\xe9]", Some(FOLDED_BYTE)),
+            (b"[a-\xff]", Some(FOLDED_BYTE)),
+            (b"\\A\xc9", Some(FOLDED_BYTE)),
+            (b"# caf\xc3\xa9\na\n", None),
+            (b"a\x7f", None),
             (b"[A]", Some(FOLDED_CLASS)),
             (b"[Dd]esktop.ini", None),
             (b"[dD]", None),
@@ -4107,10 +4152,71 @@ mod tests {
             assert_eq!(ignore_file_doubt(bytes, true), *doubt, "{bytes:?}");
             assert_eq!(ignore_file_doubt(bytes, false), None, "{bytes:?}");
         }
+        for fold in [false, true] {
+            let below = DEEPEST_ASTERISKS - 1;
+            for (unit, count, doubt) in [
+                (&b"*a"[..], below, None),
+                (b"*a", below + 1, Some(MANY_ASTERISKS)),
+                (b"?*", below + 1, Some(MANY_ASTERISKS)),
+                (b"*/", below + 1, Some(MANY_ASTERISKS)),
+                (b"\\*", below + 1, Some(MANY_ASTERISKS)),
+                (b"**/", below / 2, None),
+                (b"**/", below / 2 + 1, Some(MANY_ASTERISKS)),
+            ] {
+                let mut file = [&unit.repeat(count)[..], b"y\n"].concat();
+                assert_eq!(ignore_file_doubt(&file, fold), doubt, "{unit:?} {count}");
+                file.splice(0..0, *b"!");
+                assert_eq!(ignore_file_doubt(&file, fold), doubt, "{unit:?} {count}");
+                // Lines are counted one by one, and a comment is none.
+                let lines = [&b"*a\n"[..]].concat().repeat(count);
+                assert_eq!(ignore_file_doubt(&lines, fold), None);
+                file.splice(0..0, *b"#");
+                assert_eq!(ignore_file_doubt(&file, fold), None);
+            }
+        }
         let largest = vec![b'a'; LARGEST_IGNORE as usize];
         assert_eq!(ignore_file_doubt(&largest, false), None);
         let larger = vec![b'a'; LARGEST_IGNORE as usize + 1];
         assert_eq!(ignore_file_doubt(&larger, false), Some(LARGE_IGNORE));
+    }
+
+    #[test]
+    fn case_is_folded_by_the_library_in_the_c_locale_and_in_utf_8_ones() {
+        let sure: &[Option<&[u8]>] = &[
+            None,
+            Some(b""),
+            Some(b"C"),
+            Some(b"POSIX"),
+            Some(b"UTF-8"),
+            Some(b"C.UTF-8"),
+            Some(b"en_US.UTF-8"),
+            Some(b"zh_CN.utf8"),
+            Some(b"tr_TR.UTF-8"),
+            Some(b"sr_RS.UTF-8@latin"),
+        ];
+        for name in sure {
+            for fold in [false, true] {
+                assert!(character_type_doubt(fold, *name).is_ok(), "{name:?}");
+            }
+        }
+        let unsure: &[&[u8]] = &[
+            b"tr_TR.ISO8859-9",
+            b"en_US.ISO8859-1",
+            b"en_US",
+            b"ru_RU.KOI8-R",
+            b"zh_CN.GBK",
+            b"utf8",
+            b"c",
+            b"en_US.UTF-8.x",
+            b"en_US.UTF-16",
+            b"de_DE@euro",
+            b"\xff",
+        ];
+        for name in unsure {
+            let found = character_type_doubt(true, Some(name)).map_err(|doubt| doubt.0);
+            assert_eq!(found, Err(FOLDED_CHARSET), "{name:?}");
+            assert!(character_type_doubt(false, Some(name)).is_ok(), "{name:?}");
+        }
     }
 
     #[cfg(unix)]

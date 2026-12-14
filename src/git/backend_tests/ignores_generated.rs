@@ -25,6 +25,9 @@ const ASTERISKS: &str = "two asterisks beside other text";
 const ODD_SET: &str = "a bracket and a colon that name no set";
 const FOLDED_ESCAPE: &str = "an escape while case is folded";
 const FOLDED_CLASS: &str = "a class while case is folded";
+const FOLDED_BYTE: &str = "a byte beyond ASCII in a pattern while case is folded";
+const FOLDED_CHARSET: &str = "a character set of the user's while case is folded";
+const MANY_ASTERISKS: &str = "a pattern with very many asterisks";
 
 /// Source, line and pattern, or no rule.
 type Row = Option<library::IgnoreRule>;
@@ -650,7 +653,11 @@ fn the_scanner_is_needed_for_files_no_generator_writes() {
     }
     /// A doubt, a file and the paths asked below it.
     type Case = (&'static str, &'static [u8], &'static [&'static [u8]]);
-    let cases: [Case; 5] = [
+    let cases: [Case; 8] = [
+        // The library gives up 64 asterisks deep and `git` does not.
+        (MANY_ASTERISKS, b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a\n", &[b"d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b"d/b"]),
+        (MANY_ASTERISKS, b"?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*?*z\n", &[b"d/qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz"]),
+        (MANY_ASTERISKS, b"**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/**/a\n", &[b"d/a", b"d/x/a"]),
         (NUL_IN_IGNORE, b"a\0b\n", &[b"d/a", b"d/a\0b", b"d/b"]),
         (ENDS_IN_CR, b"a\r", &[b"d/a", b"d/a\r"]),
         (ENDS_IN_CR, b"x\na/\r", &[b"d/a/", b"d/a"]),
@@ -682,6 +689,108 @@ fn the_scanner_is_needed_for_files_no_generator_writes() {
                 assert_ne!(unscanned, git, "{at}");
             }
         }
+    }
+}
+
+/// Whether the `git` of a user with this character type finds a rule for
+/// each path, asked as this program asks it.
+#[cfg(target_os = "macos")]
+fn ignored_in(repo: &GitRepo, character_type: &str, paths: &[&[u8]]) -> Vec<bool> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo.root)
+        .args(["check-ignore", "-v", "-z", "--non-matching", "--no-index"])
+        .arg("--stdin")
+        .env_remove("LC_ALL")
+        .env("LC_CTYPE", character_type)
+        .env("LC_MESSAGES", "C")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for path in paths {
+        input.write_all(&[path, &b"\0"[..]].concat()).unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+    assert_eq!(fields.len(), 4 * paths.len() + 1, "{character_type}");
+    fields
+        .chunks_exact(4)
+        .map(|row| !row[0].is_empty())
+        .collect()
+}
+
+/// `git` folds case by the table of the user's character type where it
+/// holds a name against a path, and the library folds ASCII. On macOS the
+/// table of a UTF-8 locale folds the bytes from 0xc0 on as Latin-1, and
+/// that of a character set of one byte may bring such a byte to an ASCII
+/// letter. The first is a doubt of the scanner, the second one of the
+/// query; without them the library gives another answer than that `git`.
+#[cfg(target_os = "macos")]
+#[test]
+fn git_folds_bytes_beyond_ascii_by_the_character_type_of_the_user() {
+    if !alone!() {
+        return;
+    }
+    /// A character type, a file and a path `git` matches there only.
+    type Case = (&'static str, &'static [u8], &'static [u8]);
+    let in_patterns: [Case; 6] = [
+        ("en_US.UTF-8", b"a\xc9\n", b"d/a\xe9"),
+        ("en_US.UTF-8", b"*\xc9c\n", b"d/\xe9c"),
+        ("UTF-8", b"/a\xc9\n", b"d/a\xe9"),
+        // A pattern and a path that are both UTF-8.
+        ("zh_CN.UTF-8", b"/\xc3\x89*\n", b"d/\xe3\x89\x80"),
+        (
+            "en_US.UTF-8",
+            b"notes-\xe3\x81\x82.txt\n",
+            b"d/notes-\xc3\x81\x82.txt",
+        ),
+        ("tr_TR.ISO8859-9", b"x\xdd\n", b"d/xi"),
+    ];
+    let ground = Ground::new("sha1");
+    for (character_type, file, path) in in_patterns {
+        let at = format!("\"{}\" ({character_type})", file.escape_ascii());
+        let (repo, _) = ground.repo(true, &[("d/.gitignore", file)]);
+        assert_eq!(ignored_in(&repo, character_type, &[path]), [true], "{at}");
+        assert_eq!(ignored_in(&repo, "C", &[path]), [false], "{at}");
+        let opened = library::Repo::open(&repo.root, Purpose::Replaced)
+            .map_err(|doubt| doubt.0)
+            .unwrap();
+        let settings = settings(&repo, &opened);
+        let scanned = opened.ignore_rules(&settings, &[path]);
+        assert_eq!(scanned.map_err(|doubt| doubt.0), Err(FOLDED_BYTE), "{at}");
+        let unscanned = opened.ignore_rules_unscanned(&settings, &[path]);
+        assert_eq!(unscanned.map_err(|doubt| doubt.0), Ok(vec![None]), "{at}");
+        // Without folded case the bytes are held as they are by both.
+        let (repo, _) = ground.repo(false, &[("d/.gitignore", file)]);
+        assert_eq!(ignored_in(&repo, character_type, &[path]), [false], "{at}");
+    }
+    // A pattern of ASCII alone: no scan of the file can tell.
+    let (repo, _) = ground.repo(true, &[("d/.gitignore", b"ix\n")]);
+    let paths: [&[u8]; 3] = [b"d/\xddx", b"d/Ix", b"d/\xfdx"];
+    let turkish = "tr_TR.ISO8859-9";
+    assert_eq!(ignored_in(&repo, turkish, &paths), [true, true, false]);
+    let opened = library::Repo::open(&repo.root, Purpose::Replaced)
+        .map_err(|doubt| doubt.0)
+        .unwrap();
+    let settings = settings(&repo, &opened);
+    assert!(settings.fold);
+    let found = opened
+        .ignore_rules(&settings, &paths)
+        .map_err(|doubt| doubt.0);
+    let found = found.unwrap();
+    let found: Vec<bool> = found.iter().map(Option::is_some).collect();
+    assert_eq!(found, [false, true, false]);
+    let doubt = library::character_type_doubt(true, Some(turkish.as_bytes()));
+    assert_eq!(doubt.map_err(|doubt| doubt.0), Err(FOLDED_CHARSET));
+    // In the C locale and in the UTF-8 ones the library's answer is
+    // `git`'s for a pattern of ASCII.
+    for sure in ["C", "UTF-8", "en_US.UTF-8", "tr_TR.UTF-8", "zh_CN.UTF-8"] {
+        assert_eq!(ignored_in(&repo, sure, &paths), found, "{sure}");
+        assert!(library::character_type_doubt(true, Some(sure.as_bytes())).is_ok());
     }
 }
 

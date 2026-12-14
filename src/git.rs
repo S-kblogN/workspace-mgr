@@ -2688,6 +2688,11 @@ impl GitRepo {
                     std::env::var_os("XDG_CONFIG_HOME"),
                 );
                 let settings = facts.ignore_settings(home.as_deref(), xdg.as_deref())?;
+                let character_type = crate::process::git_character_type();
+                let character_type = character_type
+                    .as_deref()
+                    .map(std::ffi::OsStr::as_encoded_bytes);
+                library::character_type_doubt(settings.fold, character_type)?;
                 let rules = repo.ignore_rules(&settings, paths)?;
                 let named = |(source, line, pattern)| DecidingRule {
                     source,
