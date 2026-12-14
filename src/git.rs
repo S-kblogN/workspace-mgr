@@ -12,6 +12,10 @@ use crate::process::{
 mod backend_tests;
 mod facts;
 mod library;
+#[cfg(all(test, unix))]
+mod network_faults;
+#[cfg(all(test, unix))]
+mod network_tests;
 
 #[derive(Debug, Clone)]
 pub struct GitRepo {
