@@ -54,13 +54,14 @@ nothing, HTTP answers 401 (with and without a credential helper), 403, 404,
 failing or hanging `ssh`, and pins the class each gives, the time limits, and
 the state a stopped fetch leaves. Tests of the callers in `purge_run.rs`,
 `s3_purge.rs`, `native_versions_tests.rs`, `native_archive_tests.rs`,
-`branch_cleanup.rs`, `archive.rs`, `archive_registry.rs` and
-`archive_reservation.rs` pin what each does with an HTTP answer `200`
-without a body, which Git reads as a remote without refs, including the
-cases named `known_hazard_*` where that answer lets an action go ahead. The
-callers of `remote_branch_oid` in `scaffold.rs`, `discard.rs`,
-`transaction.rs`, `archive_cancel.rs`, `task_rename.rs` and
-`archive_adoption.rs` were read and have no such test.
+`branch_cleanup.rs`, `archive.rs`, `archive_registry.rs`,
+`archive_reservation.rs`, `discard.rs` and `task_rename_tests.rs` pin what
+each does with an HTTP answer `200` without a body, which Git reads as a
+remote without refs: each refuses it, and where the answer could decide
+that a ref is absent, because the listing does not hold the shared branch.
+The other callers of `remote_branch_oid`, in `scaffold.rs`,
+`transaction.rs`, `archive_cancel.rs` and `archive_adoption.rs`, were read
+and have no such test.
 `tests/network_failures.rs` runs the compiled CLI: `refresh`, `plan` and
 `publish` against ten of those failures (a refused `git://` port, a `git://`
 answer that is no pkt-line, HTTP 404, 401 without a credential helper, 500,

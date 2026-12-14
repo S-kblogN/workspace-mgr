@@ -407,8 +407,14 @@ fn purge_run(repo: &GitRepo, config: &Config, remote: &str) -> Result<PurgeRepor
         .filter(|receipt| published.contains(receipt))
         .cloned()
         .collect::<Vec<_>>();
-    let mut protected_objects =
-        referenced_objects_at(repo, remote, &state.pending, &published, client)?;
+    let mut protected_objects = referenced_objects_at(
+        repo,
+        remote,
+        &config.git.branch,
+        &state.pending,
+        &published,
+        client,
+    )?;
     // A task publication can remove every live pointer at the original path
     // before its copied receipt reaches the shared branch. Those generic
     // aliases are still archive SOURCE retirement, and must wait for the same
@@ -1342,20 +1348,29 @@ fn referenced_objects(
 ) -> Result<Vec<ObjectVersion>> {
     let base = repo.fetch_branch(remote, &config.git.branch)?;
     let published = archive_receipts_at(repo, &base, &[])?;
-    referenced_objects_at(repo, remote, candidates, &published, None)
+    referenced_objects_at(
+        repo,
+        remote,
+        &config.git.branch,
+        candidates,
+        &published,
+        None,
+    )
 }
 
 /// The queued versions a live branch or tag of the remote still needs.
-/// `published_receipts` are the copied receipts of the shared branch the
-/// caller fetched for this run; they are not fetched or read a second time.
+/// `published_receipts` are the copied receipts of the shared branch
+/// `branch` the caller fetched for this run; they are not fetched or read a
+/// second time.
 fn referenced_objects_at(
     repo: &GitRepo,
     remote: &str,
+    branch: &str,
     candidates: &[ObjectVersion],
     published_receipts: &[serde_json::Value],
     client: Option<&crate::native_s3::S3Client>,
 ) -> Result<Vec<ObjectVersion>> {
-    let revisions = fetch_current_remote_tips(repo, remote)?;
+    let revisions = fetch_current_remote_tips(repo, remote, branch)?;
     let published_archive_candidates =
         crate::archive_migration::purge_candidates(published_receipts)?;
     let published_archive_sources = published_receipts
@@ -1620,7 +1635,12 @@ fn archive_source_trees(
         .collect())
 }
 
-fn fetch_current_remote_tips(repo: &GitRepo, remote: &str) -> Result<Vec<String>> {
+/// Every live branch and tag of `remote`, mirrored by a pruning fetch. The
+/// mirror must hold the shared branch `branch`, which the run has fetched
+/// from the same remote: Git reads some failed answers as a remote without
+/// refs, and the fetch then empties the mirror, which would leave every
+/// version that only a live branch names unprotected.
+fn fetch_current_remote_tips(repo: &GitRepo, remote: &str, branch: &str) -> Result<Vec<String>> {
     let mut hasher = Sha256::new();
     hasher.update(remote.as_bytes());
     let namespace = format!(
@@ -1630,8 +1650,16 @@ fn fetch_current_remote_tips(repo: &GitRepo, remote: &str) -> Result<Vec<String>
     let heads = format!("+refs/heads/*:{namespace}/heads/*");
     let tags = format!("+refs/tags/*:{namespace}/tags/*");
     repo.fetch_mirror(None, remote, &[&heads, &tags])?;
-    let mut revisions = repo
-        .refs_under(&namespace, true)?
+    let mirrored = repo.refs_under(&namespace, true)?;
+    let shared = format!("{namespace}/heads/{branch}");
+    if !mirrored.iter().any(|entry| entry.name == shared) {
+        return Err(crate::git::no_shared_branch(
+            remote,
+            branch,
+            "the fetch of its branches and tags",
+        ));
+    }
+    let mut revisions = mirrored
         .into_iter()
         .map(|entry| entry.peeled.unwrap_or(entry.oid))
         .collect::<Vec<_>>();
@@ -4376,13 +4404,25 @@ mod tests {
                 .stdout
         }
 
-        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
-        // stay with git" in docs/architecture.md. The fetch of the live
-        // branches and tags prunes its mirror on such an answer, and
-        // nothing requires the shared branch, which the run has just
-        // fetched from the same remote, to be among the tips.
+        /// The refusal of an answer of `origin` without the shared branch
+        /// `main` to the fetch of its live branches and tags.
+        fn refused_tips_answer(error: &Error) {
+            assert!(error.is_transient(), "{error:?}");
+            let error = error.to_string();
+            assert!(
+                error.contains(
+                    "Git remote \"origin\" answered the fetch of its branches and tags without the shared branch \"main\""
+                ),
+                "{error}"
+            );
+        }
+
+        // The fetch of the live branches and tags prunes its mirror on such
+        // an answer. The mirror must hold the shared branch, which the run
+        // has just fetched from the same remote, or the answer is refused:
+        // read as it is, no live branch would protect anything.
         #[test]
-        fn known_hazard_an_empty_tips_answer_drops_live_branch_protection() {
+        fn an_empty_tips_answer_is_refused_and_drops_no_live_branch_protection() {
             if !apart!() {
                 return;
             }
@@ -4391,20 +4431,18 @@ mod tests {
             let candidates = [old.clone()];
             let base = repo.fetch_branch("origin", "main").unwrap();
             let published = archive_receipts_at(&repo, &base, &[]).unwrap();
+            let protected =
+                || referenced_objects_at(&repo, "origin", "main", &candidates, &published, None);
             // Only the live branch `parent-live` still names the object.
-            assert_eq!(
-                referenced_objects_at(&repo, "origin", &candidates, &published, None).unwrap(),
-                [old]
-            );
+            assert_eq!(protected().unwrap(), [old]);
             assert_eq!(protection_refs(&repo).lines().count(), 3);
 
             let Some(empty) = Remote::empty(&repo) else {
                 return;
             };
             empty.answer_for(&repo, "origin");
-            let protected =
-                referenced_objects_at(&repo, "origin", &candidates, &published, None).unwrap();
-            assert!(protected.is_empty(), "{protected:?}");
+            refused_tips_answer(&protected().unwrap_err());
+            // Git has pruned the mirror; the next run fetches it anew.
             assert_eq!(protection_refs(&repo), "");
             assert!(empty.served() >= 1);
             // With every request answered that way the run stops earlier:
@@ -4425,11 +4463,12 @@ mod tests {
         /// branch `parent-live` still names. The remote is served over
         /// HTTP; with [`Tips::Empty`] its second listing, the one of the
         /// fetch of the live branches and tags, is answered empty, and
-        /// every other request as the remote answers.
+        /// every other request as the remote answers. What the run gave,
+        /// the storage requests, the listings and the queue afterwards.
         /// `None` when this Git cannot speak HTTP.
         fn cleanup_of_a_version_a_live_branch_names(
             tips: Tips,
-        ) -> Option<(PurgeReport, Vec<WireRequest>, usize)> {
+        ) -> Option<(Result<PurgeReport>, Vec<WireRequest>, usize, PurgeReport)> {
             let (directory, repo, _reference) = parent_reference_fixture(false);
             let old = retired_child_version();
             let retired = std::sync::atomic::AtomicBool::new(false);
@@ -4487,8 +4526,13 @@ mod tests {
                 tips == Tips::Empty && listing == 2
             })?;
             remote.answer_for(&repo, "origin");
-            let report = purge_run(&repo, &config, "origin").unwrap();
-            Some((report, worker.finish_requests(), remote.listings()))
+            let report = purge_run(&repo, &config, "origin");
+            Some((
+                report,
+                worker.finish_requests(),
+                remote.listings(),
+                preview(&repo).unwrap(),
+            ))
         }
 
         fn mutations(requests: &[WireRequest]) -> usize {
@@ -4504,11 +4548,12 @@ mod tests {
                 return;
             }
             let old = retired_child_version();
-            let Some((report, requests, listings)) =
+            let Some((report, requests, listings, _)) =
                 cleanup_of_a_version_a_live_branch_names(Tips::Answered)
             else {
                 return;
             };
+            let report = report.unwrap();
             assert_eq!(report.status, "cleanup_pending");
             assert_eq!(report.protected.as_slice(), std::slice::from_ref(&old));
             assert_eq!(report.pending, [old]);
@@ -4518,40 +4563,29 @@ mod tests {
             assert_eq!(listings, 2);
         }
 
-        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
-        // stay with git" in docs/architecture.md. One listing answered
-        // empty, the one of the fetch of the live branches and tags, and
-        // every other request answered by the remote: no later check
-        // stops the run, and the version the live branch names is deleted.
+        // One listing answered empty, the one of the fetch of the live
+        // branches and tags, and every other request answered by the
+        // remote. Read as it is, that answer would leave the version the
+        // live branch names unprotected, and no later check would stop its
+        // deletion. The run stops before any group instead, and the
+        // version stays queued.
         #[test]
-        fn known_hazard_a_cleanup_run_deletes_a_version_a_live_branch_names_after_one_empty_tips_answer()
-         {
+        fn a_cleanup_run_refuses_one_empty_tips_answer_and_deletes_nothing() {
             if !apart!() {
                 return;
             }
             let old = retired_child_version();
-            let Some((report, requests, listings)) =
+            let Some((report, requests, listings, queued)) =
                 cleanup_of_a_version_a_live_branch_names(Tips::Empty)
             else {
                 return;
             };
-            assert!(report.errors.is_empty(), "{:?}", report.errors);
-            assert!(report.protected.is_empty());
-            assert_eq!(report.deleted, [old]);
-            assert!(report.pending.is_empty());
-            let deletions = requests
-                .iter()
-                .filter(|request| !matches!(request.method.as_str(), "GET" | "HEAD"))
-                .map(|request| format!("{} {}", request.method, request.target))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                deletions,
-                ["DELETE /fixture-bucket/root/task/data/child/a.bin?versionId=old-version"]
-            );
-            // After the two fetches the deletion request asked the remote
-            // again, for the registry claims and for its refs, and was
-            // answered by the remote each time.
-            assert!(listings > 2, "{listings}");
+            refused_tips_answer(&report.err().unwrap());
+            assert_eq!(mutations(&requests), 0);
+            assert_eq!(queued.pending, [old]);
+            // The shared branch and the live branches and tags, and no
+            // request of a group.
+            assert_eq!(listings, 2);
         }
     }
 }

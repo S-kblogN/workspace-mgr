@@ -256,7 +256,8 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
             "infrastructure publication requires the shared checkout to match the fetched base branch; run workspace-mgr refresh first, preserving task overlays, then retry with the task's --manifest",
         ));
     }
-    let remote_target_oid = repo.remote_branch_oid(&task.remote, &task.branch)?;
+    let remote_target_oid =
+        repo.remote_branch_oid(&task.remote, &task.branch, &task.base_branch)?;
     let has_remote_target = remote_target_oid.is_some();
     let (base_ref, base_oid) = if let Some(remote_target_oid) = remote_target_oid {
         let fetched = repo.fetch_branch(&task.remote, &task.branch)?;
@@ -803,7 +804,7 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
     let refspec = format!("{commit_oid}:refs/heads/{}", task.branch);
     repo.run(["push", "--porcelain", &task.remote, &refspec])?;
     let observed = repo
-        .remote_branch_oid(&task.remote, &task.branch)?
+        .remote_branch_oid(&task.remote, &task.branch, &task.base_branch)?
         .ok_or_else(|| Error::message("remote branch disappeared after push"))?;
     if observed != commit_oid {
         return Err(Error::message(format!(

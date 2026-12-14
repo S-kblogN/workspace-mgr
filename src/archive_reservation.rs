@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::archive_git_control::{ControlOids, object_ids};
-use crate::config::Config;
+use crate::config::{Config, GitConfig};
 use crate::error::{Error, IoContext, Result};
 use crate::git::GitRepo;
 use crate::hex::encode_lower;
@@ -169,10 +169,16 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
     Ok(())
 }
 
-fn remote_oid(repo: &GitRepo, remote: &str, reference: &str) -> Result<Option<String>> {
-    let listing = repo.remote_refs(None, remote, &[reference])?;
+/// Where `reference` is on the configured remote, asked together with the
+/// shared branch: an answer without that branch is an error, never "no
+/// reservation", which would let a release forget a reservation that stays.
+fn remote_oid(repo: &GitRepo, git: &GitConfig, reference: &str) -> Result<Option<String>> {
+    let listing = repo.remote_refs_with_shared(None, &git.remote, &git.branch, &[reference])?;
     let mut oid = None;
-    for row in GitRepo::ref_rows(&listing, "invalid archive source reservation ref response") {
+    for row in GitRepo::ref_rows(
+        &listing.rows,
+        "invalid archive source reservation ref response",
+    ) {
         let (value, name) = row?;
         if name != reference
             || ![40, 64].contains(&value.len())
@@ -219,8 +225,8 @@ pub fn reserve(repo: &GitRepo, receipt: &Value) -> Result<Value> {
     let canonical = format!("refs/tags/workspace-mgr/archive-registry/{key}");
     // An existing canonical mapping is never adopted by a new copy attempt.
     // The existing reservation owner may retry its already completed copy.
-    let held = remote_oid(repo, &config.git.remote, &reference)?;
-    if remote_oid(repo, &config.git.remote, &canonical)?.is_some()
+    let held = remote_oid(repo, &config.git, &reference)?;
+    if remote_oid(repo, &config.git, &canonical)?.is_some()
         && (existing_state.is_none() || held.is_none())
     {
         return Err(Error::message(
@@ -244,7 +250,7 @@ pub fn reserve(repo: &GitRepo, receipt: &Value) -> Result<Value> {
         let refspec = format!("{oid}:{reference}");
         let pushed =
             repo.run_unchecked(["push", "--porcelain", &lease, &config.git.remote, &refspec])?;
-        if remote_oid(repo, &config.git.remote, &reference)?.as_deref() != Some(&oid) {
+        if remote_oid(repo, &config.git, &reference)?.as_deref() != Some(&oid) {
             return Err(Error::message(format!(
                 "archive source compare-and-create failed; no S3 copy was authorized: {}",
                 pushed.stderr.trim()
@@ -284,7 +290,7 @@ pub fn release(repo: &GitRepo, receipt: &Value) -> Result<()> {
         identity(&planned)?
     );
     let (ids, _) = control(repo, &state, false)?;
-    if let Some(held) = remote_oid(repo, &config.git.remote, &reference)? {
+    if let Some(held) = remote_oid(repo, &config.git, &reference)? {
         if held != ids.commit && held != ids.legacy_blob {
             // Cancellation has already proved this attempt's copies absent
             // and restored its local directory. A failed contender, or an
@@ -293,7 +299,7 @@ pub fn release(repo: &GitRepo, receipt: &Value) -> Result<()> {
             let lease = format!("--force-with-lease={reference}:{held}");
             let refspec = format!(":{reference}");
             repo.run_unchecked(["push", "--porcelain", &lease, &config.git.remote, &refspec])?;
-            if remote_oid(repo, &config.git.remote, &reference)?.is_some() {
+            if remote_oid(repo, &config.git, &reference)?.is_some() {
                 return Err(Error::message(
                     "archive source reservation remains or changed after cancel; retry release",
                 ));
@@ -333,6 +339,7 @@ mod tests {
         )
         .unwrap();
         let first = checkout(temp.path().join("first"), &remote);
+        first.push_shared_branch();
         let second = checkout(temp.path().join("second"), &remote);
         let receipt = json!({"schema_version":1,"status":"planned","remote":"workspace-mgr","bucket":"fixture",
             "remote_prefix":"storage","source":"task","destination":"2026/07/task","task_id":"fixture-task",
@@ -371,9 +378,13 @@ mod tests {
         let proof = reserve(winner, winner_receipt).unwrap();
         release(loser, loser_receipt).unwrap();
         assert_eq!(
-            remote_oid(winner, "origin", proof["ref"].as_str().unwrap())
-                .unwrap()
-                .as_deref(),
+            remote_oid(
+                winner,
+                &GitConfig::default(),
+                proof["ref"].as_str().unwrap()
+            )
+            .unwrap()
+            .as_deref(),
             proof["oid"].as_str()
         );
     }
@@ -393,9 +404,13 @@ mod tests {
         release(&first, &copied).unwrap();
         release(&first, &copied).unwrap();
         assert!(
-            remote_oid(&first, "origin", proof["ref"].as_str().unwrap())
-                .unwrap()
-                .is_none()
+            remote_oid(
+                &first,
+                &GitConfig::default(),
+                proof["ref"].as_str().unwrap()
+            )
+            .unwrap()
+            .is_none()
         );
         let retried = reserve(&first, &receipt).unwrap();
         assert_ne!(retried["attempt_nonce"], proof["attempt_nonce"]);
@@ -464,7 +479,9 @@ mod tests {
         release(&first, &receipt).unwrap();
         release(&first, &receipt).unwrap();
         assert_eq!(
-            remote_oid(&first, "origin", reference).unwrap().as_deref(),
+            remote_oid(&first, &GitConfig::default(), reference)
+                .unwrap()
+                .as_deref(),
             Some(foreign_oid.as_str())
         );
         assert!(!path.exists());
@@ -525,7 +542,7 @@ mod tests {
         assert_eq!(reserve(&repo, &receipt).unwrap(), proof);
         release(&repo, &receipt).unwrap();
         assert!(
-            remote_oid(&repo, "origin", proof["ref"].as_str().unwrap())
+            remote_oid(&repo, &GitConfig::default(), proof["ref"].as_str().unwrap())
                 .unwrap()
                 .is_none()
         );
@@ -552,12 +569,18 @@ mod tests {
         let legacy = reserve(&repo, &receipt).unwrap();
         assert_eq!(legacy["oid"], ids.legacy_blob);
         assert_eq!(
-            remote_oid(&repo, "origin", reference).unwrap().as_deref(),
+            remote_oid(&repo, &GitConfig::default(), reference)
+                .unwrap()
+                .as_deref(),
             Some(ids.legacy_blob.as_str())
         );
         assert_eq!(legacy["attempt_nonce"], new["attempt_nonce"]);
         release(&repo, &receipt).unwrap();
-        assert!(remote_oid(&repo, "origin", reference).unwrap().is_none());
+        assert!(
+            remote_oid(&repo, &GitConfig::default(), reference)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// What the reservation of a source does when the Git remote answers
@@ -585,6 +608,21 @@ mod tests {
             .is_empty()
         }
 
+        /// The refusal of a listing of `origin` answered without the shared
+        /// branch `main`.
+        fn no_shared_branch(error: &Error) {
+            assert!(error.is_transient(), "{error:?}");
+            let error = error.to_string();
+            assert!(
+                error.contains(
+                    "Git remote \"origin\" answered a listing of its refs without the shared branch \"main\""
+                ),
+                "{error}"
+            );
+        }
+
+        // The first listing already refuses the answer, before anything is
+        // remembered or pushed.
         #[test]
         fn an_empty_listing_reserves_nothing() {
             if !apart!() {
@@ -595,28 +633,20 @@ mod tests {
                 return;
             };
             empty.answer_for(&first, "origin");
-            let error = reserve(&first, &receipt).unwrap_err().to_string();
-            assert!(
-                error.contains(
-                    "archive source compare-and-create failed; no S3 copy was authorized"
-                ),
-                "{error}"
-            );
+            no_shared_branch(&reserve(&first, &receipt).unwrap_err());
             assert!(!held(&temp, "refs/tags/workspace-mgr/archive-copy"));
-            // The attempt is remembered, and not as one that holds the source.
-            let state = read_state(&state_path(&first, &receipt).unwrap())
-                .unwrap()
-                .unwrap();
-            assert_eq!(state["acquired"], false);
-            assert!(empty.served() >= 3, "{}", empty.served());
+            assert_eq!(
+                read_state(&state_path(&first, &receipt).unwrap()).unwrap(),
+                None
+            );
+            assert!(empty.served() >= 1, "{}", empty.served());
         }
 
-        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
-        // stay with git" in docs/architecture.md. No S3 data is deleted on
-        // it: the reservation stays on the remote while the checkout
-        // forgets the attempt that owns it.
+        // Read as "no reservation", such an answer would let the release
+        // forget the attempt that owns a reservation the remote still
+        // holds. The release is refused, and the attempt stays remembered.
         #[test]
-        fn known_hazard_an_empty_listing_makes_a_release_forget_a_reservation_that_remains() {
+        fn an_empty_listing_makes_a_release_refuse_and_keep_the_reservation() {
             if !apart!() {
                 return;
             }
@@ -628,10 +658,17 @@ mod tests {
             let Some(empty) = Remote::empty(&first) else {
                 return;
             };
-            empty.answer_for(&first, "origin");
+            let healthy = empty.answer_for(&first, "origin");
+            no_shared_branch(&release(&first, &receipt).unwrap_err());
+            assert!(state.exists());
+            assert!(held(&temp, reference));
+            // Answered by the remote, the release completes.
+            first
+                .run(["remote", "set-url", "origin", &healthy])
+                .unwrap();
             release(&first, &receipt).unwrap();
             assert!(!state.exists());
-            assert!(held(&temp, reference));
+            assert!(!held(&temp, reference));
         }
     }
 }

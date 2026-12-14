@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::archive_git_control::object_ids;
 use crate::archive_migration::RECEIPT_NAME;
-use crate::config::Config;
+use crate::config::{Config, GitConfig};
 use crate::error::{Error, Result};
 use crate::git::GitRepo;
 use crate::hex::encode_lower;
@@ -46,11 +46,15 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
     Ok(())
 }
 
-fn remote_oid(repo: &GitRepo, remote: &str, reference: &str) -> Result<Option<String>> {
-    validate_remote(repo, remote)?;
-    let listing = repo.remote_refs(None, remote, &[reference])?;
+/// Where `reference` is on the configured remote, asked together with the
+/// shared branch: an answer without that branch is an error, never "no
+/// binding", which would let a release report success while the claim
+/// stays.
+fn remote_oid(repo: &GitRepo, git: &GitConfig, reference: &str) -> Result<Option<String>> {
+    validate_remote(repo, &git.remote)?;
+    let listing = repo.remote_refs_with_shared(None, &git.remote, &git.branch, &[reference])?;
     let mut found = None;
-    for row in GitRepo::ref_rows(&listing, "invalid archive coordination ref response") {
+    for row in GitRepo::ref_rows(&listing.rows, "invalid archive coordination ref response") {
         let (oid, name) = row?;
         if name != reference
             || ![40, 64].contains(&oid.len())
@@ -67,7 +71,7 @@ fn remote_oid(repo: &GitRepo, remote: &str, reference: &str) -> Result<Option<St
 
 pub fn has_binding(repo: &GitRepo, receipt: &Value) -> Result<bool> {
     let config = Config::load(repo)?;
-    Ok(remote_oid(repo, &config.git.remote, &binding_ref(receipt)?)?.is_some())
+    Ok(remote_oid(repo, &config.git, &binding_ref(receipt)?)?.is_some())
 }
 
 /// Produces a proof only for the owning private journal or an exact receipt
@@ -192,9 +196,9 @@ fn coordinate_with_authority(
         }
         proof["publication_oid"] = base.into();
         proof["receipt_path"] = path.into();
-        proof["base_branch"] = config.git.branch.into();
+        proof["base_branch"] = config.git.branch.clone().into();
     }
-    if let Some(existing) = remote_oid(repo, &config.git.remote, &reference)? {
+    if let Some(existing) = remote_oid(repo, &config.git, &reference)? {
         if existing != ids.commit && existing != ids.legacy_blob {
             return Err(Error::message(
                 "another archive transaction owns the canonical registry binding; its objects and mapping were preserved",
@@ -213,7 +217,7 @@ fn coordinate_with_authority(
     let pushed =
         repo.run_unchecked(["push", "--porcelain", &lease, &config.git.remote, &refspec])?;
     // This read also recovers a lost response after the remote accepted CAS.
-    let observed = remote_oid(repo, &config.git.remote, &reference)?;
+    let observed = remote_oid(repo, &config.git, &reference)?;
     if observed
         .as_ref()
         .is_none_or(|held| held != &ids.commit && held != &ids.legacy_blob)
@@ -244,7 +248,7 @@ fn release_binding(repo: &GitRepo, receipt: &Value, allow_foreign: bool) -> Resu
     let reference = binding_ref(receipt)?;
     let body = serde_json::to_string(receipt).map_err(|error| Error::message(error.to_string()))?;
     let ids = object_ids(&repo.root, &body, false)?;
-    let Some(existing) = remote_oid(repo, &config.git.remote, &reference)? else {
+    let Some(existing) = remote_oid(repo, &config.git, &reference)? else {
         return Ok(());
     };
     if existing != ids.commit && existing != ids.legacy_blob {
@@ -258,7 +262,7 @@ fn release_binding(repo: &GitRepo, receipt: &Value, allow_foreign: bool) -> Resu
     let lease = format!("--force-with-lease={reference}:{existing}");
     let refspec = format!(":{reference}");
     repo.run_unchecked(["push", "--porcelain", &lease, &config.git.remote, &refspec])?;
-    if remote_oid(repo, &config.git.remote, &reference)?.is_some() {
+    if remote_oid(repo, &config.git, &reference)?.is_some() {
         return Err(Error::message(
             "archive registry binding changed or remains after cancellation; retry cleanup",
         ));
@@ -283,6 +287,7 @@ mod tests {
             .unwrap();
         repo.run(["remote", "add", "origin", remote.to_str().unwrap()])
             .unwrap();
+        repo.push_shared_branch();
         fs::write(
             repo.root.join(".workspace-mgr.toml"),
             "[git]\nremote='origin'\nbranch='main'\n",
@@ -382,17 +387,25 @@ mod tests {
                 .contains("another archive transaction")
         );
         assert_eq!(
-            remote_oid(&repo, "origin", winner["ref"].as_str().unwrap())
-                .unwrap()
-                .as_deref(),
+            remote_oid(
+                &repo,
+                &GitConfig::default(),
+                winner["ref"].as_str().unwrap()
+            )
+            .unwrap()
+            .as_deref(),
             winner["oid"].as_str()
         );
         assert!(release(&repo, &other).is_err());
         release_if_owned(&repo, &other).unwrap();
         assert_eq!(
-            remote_oid(&repo, "origin", winner["ref"].as_str().unwrap())
-                .unwrap()
-                .as_deref(),
+            remote_oid(
+                &repo,
+                &GitConfig::default(),
+                winner["ref"].as_str().unwrap()
+            )
+            .unwrap()
+            .as_deref(),
             winner["oid"].as_str()
         );
         release(&repo, &receipt).unwrap();
@@ -428,7 +441,9 @@ mod tests {
             "{error}"
         );
         assert!(
-            remote_oid(&repo, "origin", &reference).unwrap().is_none(),
+            remote_oid(&repo, &GitConfig::default(), &reference)
+                .unwrap()
+                .is_none(),
             "cleanup must not write the claim it is asked to prove"
         );
         // The owning publication binds the receipt; cleanup then proves it.
@@ -585,11 +600,17 @@ mod tests {
         assert_eq!(legacy["oid"], ids.legacy_blob);
         assert_eq!(coordinate(&repo, &receipt, false).unwrap(), legacy);
         assert_eq!(
-            remote_oid(&repo, "origin", &reference).unwrap().as_deref(),
+            remote_oid(&repo, &GitConfig::default(), &reference)
+                .unwrap()
+                .as_deref(),
             Some(ids.legacy_blob.as_str())
         );
         release(&repo, &receipt).unwrap();
-        assert!(remote_oid(&repo, "origin", &reference).unwrap().is_none());
+        assert!(
+            remote_oid(&repo, &GitConfig::default(), &reference)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// What the claim of a registry does when the Git remote answers with
@@ -617,8 +638,23 @@ mod tests {
             .is_empty()
         }
 
+        /// The refusal of a listing of `origin` answered without the shared
+        /// branch `main`.
+        fn no_shared_branch(error: &Error) {
+            assert!(error.is_transient(), "{error:?}");
+            let error = error.to_string();
+            assert!(
+                error.contains(
+                    "Git remote \"origin\" answered a listing of its refs without the shared branch \"main\""
+                ),
+                "{error}"
+            );
+        }
+
+        // Such an answer shows no binding, and is refused before anything
+        // is pushed.
         #[test]
-        fn an_empty_listing_shows_no_binding_and_no_claim_is_reported_as_taken() {
+        fn an_empty_listing_is_refused_and_no_claim_is_reported_as_taken() {
             if !apart!() {
                 return;
             }
@@ -628,32 +664,19 @@ mod tests {
                 return;
             };
             empty.answer_for(&repo, "origin");
-            assert!(!has_binding(&repo, &receipt).unwrap());
-            assert_eq!(remote_oid(&repo, "origin", &reference).unwrap(), None);
-            let error = coordinate(&repo, &receipt, false).unwrap_err().to_string();
-            assert!(
-                error.contains("archive registry has no canonical Git coordination binding"),
-                "{error}"
-            );
-            // The push that would create the claim goes to the same
-            // destination, and the listing after it is empty again.
-            let error = coordinate(&repo, &receipt, true).unwrap_err().to_string();
-            assert!(
-                error.contains(
-                    "archive registry compare-and-create failed; no S3 registry write was authorized"
-                ),
-                "{error}"
-            );
+            no_shared_branch(&has_binding(&repo, &receipt).unwrap_err());
+            no_shared_branch(&remote_oid(&repo, &GitConfig::default(), &reference).unwrap_err());
+            no_shared_branch(&coordinate(&repo, &receipt, false).unwrap_err());
+            no_shared_branch(&coordinate(&repo, &receipt, true).unwrap_err());
             assert!(!held(&temp, &reference));
             assert!(empty.served() >= 4, "{}", empty.served());
         }
 
-        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
-        // stay with git" in docs/architecture.md. No S3 data is deleted on
-        // it: the claim stays on the remote, where it keeps the source
-        // from every later attempt, while its release is reported as done.
+        // Read as "no binding", such an answer would report the release as
+        // done while the claim stays on the remote, where it keeps the
+        // source from every later attempt. The release is refused.
         #[test]
-        fn known_hazard_an_empty_listing_makes_a_release_succeed_while_the_binding_remains() {
+        fn an_empty_listing_makes_a_release_refuse_while_the_binding_remains() {
             if !apart!() {
                 return;
             }
@@ -664,9 +687,14 @@ mod tests {
             let Some(empty) = Remote::empty(&repo) else {
                 return;
             };
-            empty.answer_for(&repo, "origin");
-            release(&repo, &receipt).unwrap();
+            let healthy = empty.answer_for(&repo, "origin");
+            no_shared_branch(&release(&repo, &receipt).unwrap_err());
+            no_shared_branch(&release_if_owned(&repo, &receipt).unwrap_err());
             assert!(held(&temp, reference));
+            // Answered by the remote, the release completes.
+            repo.run(["remote", "set-url", "origin", &healthy]).unwrap();
+            release(&repo, &receipt).unwrap();
+            assert!(!held(&temp, reference));
         }
     }
 }

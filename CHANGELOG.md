@@ -3,45 +3,84 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
-## [Unreleased]
+## [0.8.21] - 2026-12-14
+
+An answer that Git reads as a remote without refs no longer lets a
+deletion, a release or a lifted refusal go ahead. Over http(s), Git reads
+an answer `200` with an empty body, or with one line that does not end in
+a newline, that is not of the smart content type as a remote without refs:
+a ref listing is then empty, and a pruning fetch empties its local mirror
+with exit status 0. Every ref listing whose answer can decide that a ref
+is absent now asks for the shared branch in the same request, and the
+fetch of the live branches and tags of a cleanup run must bring it; an
+answer without the shared branch is refused as a failure that may differ
+when repeated, with the sentence `Git remote "<remote>" answered ...
+without the shared branch "<branch>", which it must have; ...`.
 
 The commands that read from a Git remote (`ls-remote`, `fetch`) were
 measured against the Git library and stay with the `git` executable, on
 every transport: the library could not be stopped at a limit when a remote
 stops answering, does not read all of the credentials and transport
 configuration `git` reads, and needs C code or a second HTTP and TLS stack
-for http(s). No command behaves differently, and no dependency changed.
-The measurements, their limits (gix 0.91.0, Git 2.54.0, macOS on Apple
-Silicon; Linux not run) and what would reopen the question are in
-`docs/architecture.md` under "Network operations stay with git". This
-closes the move to the library that 0.8.17 began.
+for http(s). No dependency changed. The measurements, their limits (gix
+0.91.0, Git 2.54.0, macOS on Apple Silicon; Linux not run) and what would
+reopen the question are in `docs/architecture.md` under "Network
+operations stay with git". This closes the move to the library that
+0.8.17 began.
 
-Known and not changed here: over http(s), Git reads an answer `200` with
-an empty body, or with one line that does not end in a newline, that is
-not of the smart content type as a remote without refs. A ref listing is
-then empty and a pruning fetch empties its local mirror with exit status
-0. Most checks refuse such an answer. A cleanup run does not when exactly
-its fetch of the live branches and tags is answered that way: it then
-permanently deletes a version that a live branch other than the shared
-one still names. A deletion request whose claims fetch and ref listings
-are all answered that way deletes the copies that only a registry claim
-keeps, and a release of an archive reservation or binding reports success
-while the claim stays on the remote. Read from the code and not run: an
-empty answer to the listing of `remote_branch_oid` reads as "the branch is
-not on the remote", which lifts the refusals that guard a cancel, a discard
-and a rename before they delete copied versions. Tests named
-`known_hazard_...` pin the cases that run; the guards (the shared branch
-must be in every such answer) are new refusals and wait for a release of
-their own.
+### Fixed
+
+- A cleanup run whose fetch of the live branches and tags alone was
+  answered that way, every other request being answered by the remote,
+  permanently deleted a version that a live branch other than the shared
+  one still named. The run now stops before any group, and the version
+  stays queued.
+- A deletion request whose claims fetch and ref listings were all answered
+  that way permanently deleted the copies that only a registry claim
+  keeps. The listing is refused, and the request deletes nothing.
+- Releasing an archive reservation or a registry binding on such an
+  answer reported success while the claim stayed on the remote, and
+  removed the reservation's private state file. The release is refused
+  and can be repeated.
+- One such answer to the listing of a task branch read as "the branch is
+  not on the remote", which lifted the refusals that guard an archive
+  cancel of a pushed attempt, a discard of a merged task, a rename, and a
+  legacy adoption whose remote branch has commits that its merged pull
+  request does not. The listing is refused.
 
 ### Changed
 
+- `remote_branch_oid` takes the shared branch and asks for it together
+  with the task branch in one `git ls-remote`; the new
+  `remote_refs_with_shared` does the same for the ref listings of a
+  cleanup run and of a deletion request, and for the listings of the
+  registry bindings and the archive reservations. These listings ask for
+  branches and tags only (`--heads`, and `--tags` when a tag is asked
+  for), so a ref elsewhere whose name ends in one asked for, such as
+  `refs/original/refs/heads/main`, is neither listed nor refused, and a
+  ref that Git lists only because its name ends in the shared branch's is
+  left out. A remote that has lost its shared branch is refused by each
+  of them with the same sentence; there `task create` used to fail at its
+  fetch of the shared branch, and with `--dry-run` said `remote base
+  branch does not exist`.
+- A cleanup run asks a ref listing answered without the shared branch
+  three more times before it refuses it, as it does when the remote
+  cannot be reached. It no longer refuses an answer that also lists a ref
+  whose name merely ends in the shared branch's, such as a branch
+  `x/refs/heads/main`: that ref is left out, and the shared branch is
+  read from its own row.
+- The cleanup of merged branches after `refresh` makes no plan from a
+  listing of the remote's branches that lacks the shared branch, and
+  deletes no branch when the listing that confirms it lacks it. On such
+  an answer it used to delete the local branch of a merged pull request
+  and report the remote branch as absent.
 - Every `git ls-remote` and `git fetch` call is a function of `GitRepo`
   that runs `git` (`remote_branch_oid`, `remote_refs`,
-  `remote_refs_bytes`, `remote_heads`, `remote_default_branch`,
-  `fetch_branch`, `fetch_branch_objects`, `fetch_objects`,
-  `fetch_mirror`), and the test that scans the other source files for raw
-  query commands covers both commands. Pushes are as they were.
+  `remote_refs_with_shared`, `remote_refs_bytes`, `remote_heads`,
+  `remote_default_branch`, `fetch_branch`, `fetch_branch_objects`,
+  `fetch_objects`, `fetch_mirror`), and the test that scans the other
+  source files for raw query commands covers both commands. Pushes are as
+  they were.
 - Three ref listings now pass `--` before the remote name: the reviewed
   head of an archive, the registry binding and the archive reservation.
   Three others, in the archive code, now pass `-C <root>` instead of
@@ -58,12 +97,12 @@ their own.
   is no repository, a missing path, a failing ssh. They run at the
   `GitRepo` functions (the error, the limit, and the state a stopped
   fetch leaves), at the callers of a ref listing in the cleanup, archive,
-  registry and branch-cleanup code (what an empty answer leads to; the
-  callers of `remote_branch_oid` in scaffold, discard, transaction,
-  archive cancel, rename and adoption were read and not run) and at the
-  binary for ten of the failures (`refresh`, `plan` and `publish` fail
-  with Git's sentence and change nothing). `tests/e2e/COVERAGE.md` lists
-  what no test covers.
+  registry, branch-cleanup, discard and rename code (what an empty answer
+  leads to; the callers of `remote_branch_oid` in scaffold, transaction,
+  archive cancel and adoption were read and not run) and at the binary
+  for ten of the failures (`refresh`, `plan` and `publish` fail with Git's
+  sentence and change nothing). `tests/e2e/COVERAGE.md` lists what no
+  test covers.
 - A test that fails when `Cargo.lock` gains a network client of the Git
   library or the library's features change.
 

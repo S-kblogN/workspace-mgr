@@ -1103,11 +1103,13 @@ fn large_purge_adapter_deletes_retry_history_without_argv_or_neighbor_deletion()
 
     let (directory, repo) = repo();
     repo.run(["init", "-q"]).unwrap();
-    let remote = directory.path().join("empty-remote.git");
+    // A remote without archive claims; it has its shared branch.
+    let remote = directory.path().join("remote.git");
     repo.run(["init", "-q", "--bare", remote.to_str().unwrap()])
         .unwrap();
     repo.run(["remote", "add", "origin", remote.to_str().unwrap()])
         .unwrap();
+    repo.push_shared_branch();
     let payload = oversized_purge_candidates();
     let candidates = payload.as_array().unwrap();
     assert_eq!(candidates.len(), 6_869);
@@ -1987,10 +1989,12 @@ fn generic_destination_guard_fixture(
     let requests = worker.finish_requests();
     match fault {
         DestinationGuardFault::None => (result.unwrap(), requests),
-        // The fixture's provider answers no batch deletion, so only what
-        // was sent to it says what the request did.
+        // What the request gave, and what it sent to the provider.
         #[cfg(unix)]
-        DestinationGuardFault::EmptyGitAnswers => (json!({"sent":true}), requests),
+        DestinationGuardFault::EmptyGitAnswers => (
+            json!({"error": result.err().map(|error| error.to_string())}),
+            requests,
+        ),
         _ => {
             let error = result.unwrap_err().to_string();
             assert!(
@@ -3230,7 +3234,6 @@ fn cleanup_request_probes_no_registry_above_objects_inside_its_prefix_and_rememb
 mod empty_answers {
     use super::*;
     use crate::git::empty_answer::{Remote, apart};
-    use crate::purge_run::RemoteRefs;
 
     const PROTECTION: &str = "refs/workspace-mgr/archive-destination-protection";
 
@@ -3246,8 +3249,24 @@ mod empty_answers {
             .count()
     }
 
+    /// The refusal of a listing of `origin` answered without the shared
+    /// branch `main`: no answer, and one that may differ when repeated.
+    fn no_shared_branch(error: &Error) {
+        assert!(error.is_transient(), "{error:?}");
+        let error = error.to_string();
+        assert!(
+            error.contains(
+                "Git remote \"origin\" answered a listing of its refs without the shared branch \"main\""
+            ),
+            "{error}"
+        );
+    }
+
+    // An answer without the shared branch would hold no binding at all, and
+    // every binding would look withdrawn. It is no answer: asked again as
+    // a remote that could not be reached would be, and then refused.
     #[test]
-    fn an_empty_listing_for_a_run_holds_no_ref_and_is_no_proof_of_a_binding() {
+    fn an_empty_listing_for_a_run_is_no_answer_and_no_proof_of_a_binding() {
         if !apart!() {
             return;
         }
@@ -3259,23 +3278,27 @@ mod empty_answers {
             return;
         };
         empty.answer_for(&fixture.repo, "origin");
-        assert_eq!(*run.fresh_refs(&fixture.repo).unwrap(), RemoteRefs::new());
-        assert_eq!(*run.known_refs(&fixture.repo).unwrap(), RemoteRefs::new());
-        let refused =
-            "archive registry has no canonical Git coordination binding; cleanup never creates one";
+        no_shared_branch(&run.fresh_refs(&fixture.repo).unwrap_err());
+        // A refused question left no answer behind.
+        no_shared_branch(&run.known_refs(&fixture.repo).unwrap_err());
+        // Four requests each: the question and its three repeats.
+        assert_eq!(run.round_trips(), (2, 1));
+        let served = empty.served();
+        assert!(served >= 8, "{served}");
         let error =
             crate::archive_registry::coordinate_cleanup(&run, &fixture.repo, &fixture.receipt)
                 .unwrap_err();
-        assert!(!error.is_transient());
-        assert!(error.to_string().contains(refused), "{error}");
+        no_shared_branch(&error);
         let error = crate::storage_metadata::version_purge_delete(
             &run,
             &fixture.repo,
             &cleanup_request(&fixture.receipt),
         )
         .unwrap_err();
-        assert!(error.to_string().contains(refused), "{error}");
-        assert!(empty.served() >= 3, "{}", empty.served());
+        assert!(
+            error.to_string().contains("without the shared branch"),
+            "{error}"
+        );
         assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
     }
 
@@ -3285,7 +3308,8 @@ mod empty_answers {
             return;
         }
         // The proof is built while the remote answers; the confirmation the
-        // deletion waits for is the first request answered empty.
+        // deletion waits for is the first request answered empty. Read as
+        // it is, that answer holds no binding; it is no answer instead.
         let fixture = cleanup_run_fixture(|home| {
             let url = fs::read_to_string(home.join("empty-url")).unwrap();
             GitRepo::at(home.join("checkout"))
@@ -3303,13 +3327,7 @@ mod empty_answers {
             &cleanup_request(&fixture.receipt),
         )
         .unwrap_err();
-        assert!(!error.is_transient());
-        assert!(
-            error
-                .to_string()
-                .contains("archive registry Git CAS binding was removed or replaced"),
-            "{error}"
-        );
+        no_shared_branch(&error);
         assert!(empty.served() >= 1);
         assert_eq!(mutations(&fixture.worker.finish_requests()), 0);
     }
@@ -3340,7 +3358,7 @@ mod empty_answers {
     }
 
     #[test]
-    fn an_empty_listing_after_the_claims_were_read_is_a_change_of_the_claims() {
+    fn an_empty_listing_after_the_claims_were_read_is_no_answer() {
         if !apart!() {
             return;
         }
@@ -3359,17 +3377,10 @@ mod empty_answers {
             return;
         };
         empty.answer_for(&fixture.repo, "origin");
-        assert_eq!(
-            destination_binding_snapshot(&fixture.repo, "origin", None).unwrap(),
-            ""
-        );
+        no_shared_branch(&destination_binding_snapshot(&fixture.repo, "origin", None).unwrap_err());
         for run in [None, Some(&run)] {
-            let error = verify_destination_catalog(&fixture.repo, run, &catalog)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("archive destination claims changed during retirement"),
-                "{error}"
+            no_shared_branch(
+                &verify_destination_catalog(&fixture.repo, run, &catalog).unwrap_err(),
             );
         }
     }
@@ -3377,10 +3388,14 @@ mod empty_answers {
     /// The claims are read twice from a remote served over HTTP. The first
     /// reading is answered by the remote: listing 1 is its fetch, listing 2
     /// the answer the fetched claims are compared with. Of the second
-    /// reading the fetch (3) is answered empty and, with `both`, the
-    /// listing (4) as well. What the second reading gave, and how many
-    /// claims its local mirror holds afterwards.
-    fn second_reading(with_run: bool, both: bool) -> Option<(Result<DestinationCatalog>, usize)> {
+    /// reading the fetch (3) is answered empty and, with `both`, every
+    /// listing after it as well. What the second reading gave, how many
+    /// claims its local mirror holds afterwards, and how many listings the
+    /// remote was asked for in all.
+    fn second_reading(
+        with_run: bool,
+        both: bool,
+    ) -> Option<(Result<DestinationCatalog>, usize, usize)> {
         let fixture = cleanup_run_fixture(|_| {});
         let remote = Remote::serving(&fixture.repo, &bare(&fixture), move |listing| {
             listing == 3 || (both && listing > 3)
@@ -3394,8 +3409,7 @@ mod empty_answers {
         assert_eq!(refs(&fixture.repo, PROTECTION), 1);
         assert_eq!(remote.listings(), 2);
         let second = bound_destination_receipts(client, &fixture.repo, run);
-        assert_eq!(remote.listings(), 4);
-        Some((second, refs(&fixture.repo, PROTECTION)))
+        Some((second, refs(&fixture.repo, PROTECTION), remote.listings()))
     }
 
     #[test]
@@ -3404,7 +3418,7 @@ mod empty_answers {
             return;
         }
         for with_run in [false, true] {
-            let Some((second, mirrored)) = second_reading(with_run, false) else {
+            let Some((second, mirrored, listings)) = second_reading(with_run, false) else {
                 return;
             };
             let error = second.err().unwrap().to_string();
@@ -3414,40 +3428,38 @@ mod empty_answers {
             );
             // The fetch succeeded and removed the claim from the mirror.
             assert_eq!(mirrored, 0);
+            assert_eq!(listings, 4);
         }
     }
 
-    // KNOWN HAZARD, pinned and not fixed here: see "Network operations stay
-    // with git" in docs/architecture.md. When the fetch of the claims and
-    // the listing it is compared with are both answered empty, the two
-    // agree, and the request goes on without any claim.
+    // When the fetch of the claims and the listing it is compared with are
+    // both answered empty, the two would agree on "no claim". The listing
+    // asks for the shared branch as well, and an answer without it is
+    // refused; a run asks three times more first.
     #[test]
-    fn known_hazard_an_empty_claims_fetch_and_an_empty_listing_agree_on_no_claim() {
+    fn an_empty_claims_fetch_and_an_empty_listing_are_refused() {
         if !apart!() {
             return;
         }
-        for with_run in [false, true] {
-            let Some((second, mirrored)) = second_reading(with_run, true) else {
+        for (with_run, asked) in [(false, 4), (true, 7)] {
+            let Some((second, mirrored, listings)) = second_reading(with_run, true) else {
                 return;
             };
-            let catalog = second.unwrap();
-            assert!(catalog.receipts.is_empty());
-            assert_eq!(
-                catalog.binding_snapshot,
-                Some(("origin".into(), String::new()))
-            );
+            no_shared_branch(&second.err().unwrap());
             assert_eq!(mirrored, 0);
+            assert_eq!(listings, asked);
         }
     }
 
-    // KNOWN HAZARD, the consequence of the one above: the copies that only
-    // a registry claim keeps (its receipt is in no live tree) are deleted
-    // for good by a deletion request whose questions to the Git remote are
-    // all answered empty. With the remote answering,
+    // Read as they are, empty answers to every question of a deletion
+    // request to the Git remote would let it delete for good the copies
+    // that only a registry claim keeps (its receipt is in no live tree).
+    // The request is refused and sends no deletion. With the remote
+    // answering,
     // `generic_retirement_preserves_canonical_destination_history_without_a_live_receipt`
     // shows the same request keeping both.
     #[test]
-    fn known_hazard_empty_answers_let_a_deletion_request_delete_the_copies_a_claim_keeps() {
+    fn empty_answers_make_a_deletion_request_refuse_and_delete_nothing() {
         if !apart!() {
             return;
         }
@@ -3456,18 +3468,17 @@ mod empty_answers {
         if result.is_null() {
             return;
         }
-        let deletions = requests
-            .iter()
-            .filter(|request| !matches!(request.method.as_str(), "GET" | "HEAD"))
-            .collect::<Vec<_>>();
-        assert_eq!(deletions.len(), 1);
-        assert_eq!(
-            batch_delete_items(deletions[0])
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            ["dst", "dst-marker", "later-edit"]
-                .map(|version| ("root/archive/task/a".to_owned(), version.to_owned()))
-                .into()
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("without the shared branch"), "{error}");
+        assert!(
+            requests
+                .iter()
+                .all(|request| matches!(request.method.as_str(), "GET" | "HEAD")),
+            "{:?}",
+            requests
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.target))
+                .collect::<Vec<_>>()
         );
     }
 }

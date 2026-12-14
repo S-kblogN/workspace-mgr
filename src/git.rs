@@ -31,6 +31,42 @@ pub(crate) struct RefEntry {
     pub peeled: Option<String>,
 }
 
+/// A ref listing of a remote that holds the shared branch, from
+/// [`GitRepo::remote_refs_with_shared`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SharedListing {
+    /// Where the shared branch of the remote is.
+    pub tip: String,
+    /// The other rows, as `git ls-remote` printed them; the caller checks
+    /// their names.
+    pub rows: String,
+}
+
+/// The error for an answer of `remote` to `request` that does not hold the
+/// shared branch `shared`. Every remote the program works with has that
+/// branch, and Git reads some failed answers as a remote without refs, an
+/// HTTP answer `200` without a body among them, so such an answer proves no
+/// ref absent and is not used. It may differ when repeated and leaves
+/// nothing pending.
+pub(crate) fn no_shared_branch(remote: &str, shared: &str, request: &str) -> Error {
+    Error::Transient {
+        detail: format!(
+            "Git remote {remote:?} answered {request} without the shared branch {shared:?}, which it must have; Git reads some failed answers, an HTTP answer 200 without a body among them, as a remote without refs, so the answer was not used. Check that the remote has {shared:?} and answers, then retry"
+        ),
+        unanswered: false,
+    }
+}
+
+/// Whether `git ls-remote` lists the ref `name` for `pattern`: Git matches
+/// a pattern against the whole name or against a part of it that starts
+/// after a `/`. `pattern` is a ref name, or a ref name ending in `/*`.
+fn listed_for(name: &str, pattern: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix) || name.contains(&format!("/{prefix}")),
+        None => name == pattern || name.ends_with(&format!("/{pattern}")),
+    }
+}
+
 /// One checkout from Git's worktree listing. `branch` is the name below
 /// `refs/heads/`, and is absent for a detached or bare entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1134,6 +1170,30 @@ impl GitRepo {
             .collect())
     }
 
+    /// Gives the remote `origin` of this checkout its shared branch `main`,
+    /// as every remote of a checkout has: an empty commit on the branch the
+    /// checkout is on, pushed. A listing that can decide that a ref is
+    /// absent refuses an answer without the shared branch.
+    #[cfg(test)]
+    pub(crate) fn push_shared_branch(&self) {
+        self.run([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "shared",
+        ])
+        .unwrap();
+        self.run(["push", "-q", "origin", "HEAD:refs/heads/main"])
+            .unwrap();
+    }
+
     /// A new SHA-1 repository on `main` that keeps its refs as files,
     /// whatever Git's defaults are: fixtures write ref files by hand to get
     /// refs that no Git command agrees to create.
@@ -1668,6 +1728,76 @@ impl GitRepo {
             .stdout)
     }
 
+    /// The branches and tags of `remote` that match `patterns`, listed
+    /// together with the shared branch `refs/heads/<shared>`, whose row is
+    /// taken out. An answer without that row is the error
+    /// [`no_shared_branch`], never a listing in which nothing matched: Git
+    /// reads some failed answers as a remote without refs, and a ref that
+    /// such an answer leaves out would look absent.
+    ///
+    /// A pattern is a branch or a tag, or ends in `/*` below `refs/heads/`
+    /// or `refs/tags/`. Only branches (`--heads`) and, when a tag is asked
+    /// for, tags (`--tags`) are listed, so the remote is asked for those
+    /// alone and a ref elsewhere (`refs/original/`, `refs/pull/`) is never a
+    /// row. Git lists every ref whose name ends in a pattern: a row listed
+    /// only because its name ends in the shared branch's is left out, and
+    /// every other row is the caller's to check. Stopped when a `limit` is
+    /// given and the remote has not answered within it. Stays on `git`.
+    pub(crate) fn remote_refs_with_shared(
+        &self,
+        limit: Option<std::time::Duration>,
+        remote: &str,
+        shared: &str,
+        patterns: &[&str],
+    ) -> Result<SharedListing> {
+        let branch = format!("refs/heads/{shared}");
+        for pattern in patterns {
+            let name = pattern.strip_suffix("/*").unwrap_or(pattern);
+            if name.contains('*')
+                || !["refs/heads/", "refs/tags/"]
+                    .iter()
+                    .any(|place| name.starts_with(place))
+            {
+                return Err(Error::message(format!(
+                    "a listing with the shared branch lists branches and tags only, not {pattern:?}"
+                )));
+            }
+        }
+        let mut args = vec!["ls-remote", "--heads"];
+        if patterns
+            .iter()
+            .any(|pattern| pattern.starts_with("refs/tags/"))
+        {
+            args.push("--tags");
+        }
+        args.extend(["--refs", "--", remote, branch.as_str()]);
+        args.extend_from_slice(patterns);
+        let output = match limit {
+            Some(limit) => self.run_within(limit, args)?,
+            None => self.run(args)?,
+        };
+        let mut tip = None;
+        let mut rows = String::new();
+        for line in output.stdout.split_inclusive('\n') {
+            match line.trim_end_matches('\n').split_once('\t') {
+                Some((oid, name)) if name == branch => {
+                    if !is_oid(oid) || tip.replace(oid.to_owned()).is_some() {
+                        return Err(Error::message(format!(
+                            "Git remote {remote:?} answered an invalid or repeated row for {branch}"
+                        )));
+                    }
+                }
+                // Listed for the shared branch, which it is not.
+                Some((_, name))
+                    if listed_for(name, &branch)
+                        && !patterns.iter().any(|pattern| listed_for(name, pattern)) => {}
+                _ => rows.push_str(line),
+            }
+        }
+        let tip = tip.ok_or_else(|| no_shared_branch(remote, shared, "a listing of its refs"))?;
+        Ok(SharedListing { tip, rows })
+    }
+
     /// The rows `<oid>\t<name>` of a ref listing, one at a time; a line
     /// without a tab is the error `invalid`. Neither field is checked: each
     /// caller knows what it asked for.
@@ -1698,29 +1828,35 @@ impl GitRepo {
         }))
     }
 
-    pub fn remote_branch_oid(&self, remote: &str, branch: &str) -> Result<Option<String>> {
+    /// Where `branch` of `remote` is, `None` when the remote has no such
+    /// branch. The same listing asks for the shared branch `shared`, and an
+    /// answer without it is an error, never "no such branch" (see
+    /// [`Self::remote_refs_with_shared`]). Stays on `git`.
+    pub fn remote_branch_oid(
+        &self,
+        remote: &str,
+        branch: &str,
+        shared: &str,
+    ) -> Result<Option<String>> {
         let reference = format!("refs/heads/{branch}");
-        let output = self.run(["ls-remote", "--heads", remote, &reference])?;
-        let lines: Vec<&str> = output
-            .stdout
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        if lines.is_empty() {
-            return Ok(None);
+        let listing = self.remote_refs_with_shared(None, remote, shared, &[&reference])?;
+        let mut found = None;
+        for row in Self::ref_rows(&listing.rows, "invalid remote branch listing") {
+            // Git also lists a branch whose name merely ends in this one's.
+            let (oid, name) = row?;
+            if name != reference {
+                return Err(Error::message(format!("unexpected remote ref {name:?}")));
+            }
+            if !is_oid(oid) || found.replace(oid.to_owned()).is_some() {
+                return Err(Error::message(format!(
+                    "remote returned multiple or invalid matches for {reference}"
+                )));
+            }
         }
-        if lines.len() != 1 {
-            return Err(Error::message(format!(
-                "remote returned multiple matches for {reference}"
-            )));
-        }
-        let mut parts = lines[0].split_whitespace();
-        let oid = parts.next().unwrap_or_default();
-        let actual = parts.next().unwrap_or_default();
-        if actual != reference {
-            return Err(Error::message(format!("unexpected remote ref {actual:?}")));
-        }
-        Ok(Some(oid.to_owned()))
+        Ok(match branch == shared {
+            true => Some(listing.tip),
+            false => found,
+        })
     }
 
     pub fn ensure_branch_not_checked_out(&self, branch: &str) -> Result<()> {

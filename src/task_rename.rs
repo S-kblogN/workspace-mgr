@@ -378,7 +378,8 @@ fn inspect_remote_task(
     task: &ResolvedTask,
     remote_base_oid: &str,
 ) -> Result<Option<String>> {
-    let Some(observed) = repo.remote_branch_oid(&task.remote, &task.branch)? else {
+    let Some(observed) = repo.remote_branch_oid(&task.remote, &task.branch, &task.base_branch)?
+    else {
         return Ok(None);
     };
     let fetched = repo.fetch_branch(&task.remote, &task.branch)?;

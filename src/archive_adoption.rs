@@ -305,7 +305,8 @@ fn legacy_review(
         ));
     }
     let local = repo.optional_oid(&format!("refs/heads/{}", pr.head_ref_name))?;
-    let remote = repo.remote_branch_oid(&config.git.remote, &pr.head_ref_name)?;
+    let remote =
+        repo.remote_branch_oid(&config.git.remote, &pr.head_ref_name, &config.git.branch)?;
     if let Some(oid) = &remote {
         repo.fetch_branch_objects(&config.git.remote, &pr.head_ref_name, oid)?;
     }

@@ -910,7 +910,7 @@ pub fn create_task(options: &TaskCreateOptions) -> Result<TaskCreateReport> {
         .optional_oid(&format!("refs/heads/{branch}"))?
         .is_some()
         || repo
-            .remote_branch_oid(&config.git.remote, &branch)?
+            .remote_branch_oid(&config.git.remote, &branch, &config.git.branch)?
             .is_some()
     {
         return Err(Error::message(format!(
@@ -918,14 +918,10 @@ pub fn create_task(options: &TaskCreateOptions) -> Result<TaskCreateReport> {
         )));
     }
     let base_oid = if options.dry_run {
+        // An answer without the shared branch is refused.
         let oid = repo
-            .remote_branch_oid(&config.git.remote, &config.git.branch)?
-            .ok_or_else(|| {
-                Error::message(format!(
-                    "remote base branch does not exist: {}/{}",
-                    config.git.remote, config.git.branch
-                ))
-            })?;
+            .remote_refs_with_shared(None, &config.git.remote, &config.git.branch, &[])?
+            .tip;
         repo.fetch_branch_objects(&config.git.remote, &config.git.branch, &oid)?;
         oid
     } else {

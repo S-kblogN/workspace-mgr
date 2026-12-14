@@ -202,11 +202,13 @@ impl PurgeRun {
     /// One question to the remote, `question` being what the run is waiting
     /// for and `limit` the time `call` gives one attempt. A call that Git
     /// could not complete, that was stopped at its time limit, or whose
-    /// output did not end is repeated. A fetch that could not lock a local
-    /// ref is not: the remote answered, and the lock is still there when the
-    /// fetch is repeated. The question is asked under a lock of the run, so
-    /// the groups that wait for the lock wait for this answer too: one line,
-    /// once per question, says so when it takes long.
+    /// output did not end is repeated, and so is a listing answered without
+    /// the shared branch ([`crate::git::no_shared_branch`]). A fetch that
+    /// could not lock a local ref is not: the remote answered, and the lock
+    /// is still there when the fetch is repeated. The question is asked
+    /// under a lock of the run, so the groups that wait for the lock wait
+    /// for this answer too: one line, once per question, says so when it
+    /// takes long.
     fn network<T>(
         &self,
         question: &str,
@@ -235,7 +237,8 @@ impl PurgeRun {
                     Err(
                         ref error @ (Error::Command { .. }
                         | Error::Stopped { .. }
-                        | Error::Unfinished { .. }),
+                        | Error::Unfinished { .. }
+                        | Error::Transient { .. }),
                     ) if failed < GIT_NETWORK_RETRIES && !error.is_local_ref_lock() => {
                         failed += 1;
                         thread::sleep(crate::native_s3::retry_delay(
@@ -279,7 +282,8 @@ impl PurgeRun {
 
     /// One remote answer for the shared branch and every binding. The fetch
     /// and push destination is checked with each question, so an answer never
-    /// comes from a remote that pushes would not reach.
+    /// comes from a remote that pushes would not reach. An answer without the
+    /// shared branch is none: it would show no binding at all.
     fn ask(&self, repo: &GitRepo) -> Result<RemoteRefs> {
         self.validate_remote(repo)?;
         let fetch = repo.remote_urls(&self.remote, false, true)?;
@@ -289,20 +293,19 @@ impl PurgeRun {
                 "archive coordination requires one identical verified Git fetch and push destination",
             ));
         }
-        let branch = self.branch_ref();
         let bindings = format!("{BINDING_NAMESPACE}*");
         self.listings.fetch_add(1, Ordering::SeqCst);
         let limit = listing_limit();
         let listing = self.network("a listing of its refs", limit, || {
-            repo.remote_refs(Some(limit), &self.remote, &[&branch, &bindings])
+            repo.remote_refs_with_shared(Some(limit), &self.remote, &self.branch, &[&bindings])
         })?;
-        let mut refs = RemoteRefs::new();
-        for row in GitRepo::ref_rows(&listing, "invalid archive coordination ref response") {
+        let mut refs = RemoteRefs::from([(self.branch_ref(), listing.tip)]);
+        for row in GitRepo::ref_rows(&listing.rows, "invalid archive coordination ref response") {
             let (oid, name) = row?;
             // Git also answers for a ref that merely ends in a pattern. Such
             // a ref, a malformed identity or a repeated name is not an answer.
             if !valid_oid(oid)
-                || (name != branch && !name.starts_with(BINDING_NAMESPACE))
+                || !name.starts_with(BINDING_NAMESPACE)
                 || refs.insert(name.to_owned(), oid.to_owned()).is_some()
             {
                 return Err(Error::message(
@@ -931,20 +934,32 @@ pub(crate) mod tests {
         assert_eq!(round_trips(log), 2 + GIT_NETWORK_RETRIES + 1);
     }
 
+    // Git lists a ref whose name merely ends in the shared branch's as
+    // well. It is not the shared branch, whose tip comes from its own row,
+    // and it is left out of the answer; its versions are protected as those
+    // of any live branch, by the fetch of the live branches and tags.
     #[test]
-    fn answer_naming_a_ref_that_only_ends_in_the_branch_or_another_push_destination_is_refused() {
+    fn a_ref_that_only_ends_in_the_branch_is_not_it_and_another_push_destination_is_refused() {
         let (temp, repo, log) = fixture();
         let run = PurgeRun::new(&repo).unwrap();
         let tip = head(&repo);
+        let other = repo
+            .run(["commit-tree", "-m", "other", &format!("{tip}^{{tree}}")])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_owned();
         repo.run([
             "push",
             "-q",
             "origin",
-            &format!("{tip}:refs/heads/x/refs/heads/main"),
+            &format!("{other}:refs/heads/x/refs/heads/main"),
         ])
         .unwrap();
-        let error = run.fresh_refs(&repo).unwrap_err().to_string();
-        assert!(error.contains("ambiguous"), "{error}");
+        assert_eq!(
+            *run.fresh_refs(&repo).unwrap(),
+            RemoteRefs::from([("refs/heads/main".to_owned(), tip.clone())])
+        );
         repo.run(["push", "-q", "origin", ":refs/heads/x/refs/heads/main"])
             .unwrap();
         run.fresh_refs(&repo).unwrap();
@@ -1029,11 +1044,13 @@ pub(crate) mod tests {
     }
 
     // An HTTP `200` without a body, which Git reads as a remote without
-    // refs, is an answer to the run and not a failure: what must refuse is
-    // whoever needs a ref the answer does not hold. The fetch of the shared
-    // branch does fail. The test runs in a process of its own.
+    // refs, is no answer to the run: it does not hold the shared branch,
+    // which the remote has, and it would hold no binding either. It is asked
+    // again as a remote that could not be reached would be, and then
+    // refused. The fetch of the shared branch fails. The test runs in a
+    // process of its own.
     #[test]
-    fn an_empty_http_answer_is_an_answer_without_refs_and_fails_the_fetch_of_the_shared_branch() {
+    fn an_empty_http_answer_is_no_answer_and_fails_the_fetch_of_the_shared_branch() {
         use crate::git::empty_answer::{Remote, apart};
 
         if !apart!() {
@@ -1046,16 +1063,29 @@ pub(crate) mod tests {
             return;
         };
         empty.answer_for(&repo, "origin");
-        assert_eq!(*run.fresh_refs(&repo).unwrap(), RemoteRefs::new());
-        // Asked once: an answer is not repeated.
+        let refused = |error: Error| {
+            assert!(error.is_transient(), "{error:?}");
+            let error = error.to_string();
+            assert!(
+                error.contains(
+                    "Git remote \"origin\" answered a listing of its refs without the shared branch \"main\""
+                ),
+                "{error}"
+            );
+        };
+        refused(run.fresh_refs(&repo).unwrap_err());
         assert_eq!(run.round_trips(), (2, 0));
-        assert_eq!(PurgeRun::binding_lines(&run.known_refs(&repo).unwrap()), "");
+        let served = empty.served();
+        assert!(served > GIT_NETWORK_RETRIES, "{served}");
+        // The refusal left no answer behind for a later reader.
+        refused(run.known_refs(&repo).unwrap_err());
+        assert_eq!(run.round_trips(), (3, 0));
         let error = run.base(&repo).unwrap_err();
         assert!(error.is_transient());
         assert!(
             error.to_string().contains("couldn't find remote ref"),
             "{error}"
         );
-        assert_eq!(run.round_trips(), (2, 1));
+        assert_eq!(run.round_trips(), (3, 1));
     }
 }

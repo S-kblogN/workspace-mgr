@@ -243,11 +243,22 @@ Why every command that talks to a remote runs `git` is under
   or a revision that is not a tree is an error and is never read as absent,
   because several of these answers decide whether S3 data may be deleted.
 - Every read from a remote is a function of `GitRepo` that runs `git`:
-  ref listings (`remote_branch_oid`, `remote_refs`, `remote_refs_bytes`,
-  `remote_heads`, `remote_default_branch`) and fetches (`fetch_branch`,
+  ref listings (`remote_branch_oid`, `remote_refs`,
+  `remote_refs_with_shared`, `remote_refs_bytes`, `remote_heads`,
+  `remote_default_branch`) and fetches (`fetch_branch`,
   `fetch_branch_objects`, `fetch_objects`, `fetch_mirror`). The scan named
   above covers `ls-remote` and `fetch` as well. Pushes still pass their
   argument lists at the call site and are not scanned.
+- A listing whose answer can decide that a ref is absent asks for the
+  shared branch in the same request (`remote_refs_with_shared`, which
+  lists branches and tags only, and `remote_branch_oid`, which uses it),
+  and an answer without that branch is an error that may differ when
+  repeated, never "no such ref": every remote the program works with has
+  the shared branch, and Git reads some failed answers as a remote without
+  refs (see "Known about the git path" below). The pruning fetch of the
+  live branches and tags of a cleanup run requires the shared branch in
+  its mirror for the same reason, and so does the cleanup of merged
+  branches in the listing of all branches it plans from.
 
 ### Helpers done in the process
 
@@ -541,7 +552,10 @@ remote ends in one of these ways:
 
 - an answer with refs;
 - an empty answer: `git` ended with status 0 and printed nothing. No call
-  passes `--exit-code`, so this is "the remote has no such ref";
+  passes `--exit-code`, so this is "the remote has no such ref", except
+  in a listing that asks for the shared branch as well: there an answer
+  without that branch is refused as one that may differ when repeated
+  (since 0.8.21);
 - an answer that is not what was asked for: a line without a tab, a ref
   nobody named, two rows where one was expected. The caller refuses it
   with a text of its own;
@@ -558,7 +572,9 @@ A failed, stopped or unfinished command becomes "the remote could not be
 reached" (`Error::remote_unreachable`) in two places: a question of a
 cleanup run (its ref listing, its fetch of the shared branch, its fetch of
 the archive claims), after up to three repeats, and the listing that
-checks a retained archive destination, which is asked once. The check of
+checks a retained archive destination, which is asked once. The ref
+listing of a cleanup run repeats an answer without the shared branch the
+same way. The check of
 an archive reservation repeats a failed command up to three times and
 returns the last failure as it is. Every other call is made once.
 
@@ -656,10 +672,11 @@ fourth for http(s).
   and an ssh transport. It would give the limit and nothing else, and it
   was not tried.
 
-### Known about the git path, and unchanged
+### Known about the git path
 
-The tests of this decision pin what `git` does today, and some of it is
-not what one would want. None of the following was changed.
+The tests of this decision pin what `git` does, and some of it is not what
+one would want. All of it stands, except the cases that 0.8.21 made
+refusals, named in the second item.
 
 - **An empty HTTP answer is a remote without refs.** Over http(s), an
   answer `200` whose content type is not the smart one and whose body is
@@ -680,39 +697,65 @@ not what one would want. None of the following was changed.
   before a deletion, the binding of a retained destination, a reservation,
   a registry binding, a publication proof, the reviewed head of an archive,
   the branch cleanup plan. Each is pinned by a test beside its code whose
-  name says so. These do not refuse, and are open:
+  name says so. Until 0.8.21 the following cases did not refuse. Each does
+  now, because its listing asks for the shared branch as well, or its
+  fetch must bring it, and an answer without it is refused:
   - One empty answer to the fetch of the live branches and tags of a
-    cleanup run, with every other request answered by the remote, empties
-    the mirror the run takes its protected versions from. The run then
-    permanently deletes a version that a live branch other than the shared
-    one still names, and no later check stops it
-    (`s3_purge::tests::empty_answers::known_hazard_a_cleanup_run_deletes_a_version_a_live_branch_names_after_one_empty_tips_answer`).
-    Proposed guard: after that fetch, require the shared branch in the
-    mirror; the run has just fetched that branch from the same remote.
+    cleanup run, with every other request answered by the remote, emptied
+    the mirror the run takes its protected versions from, and the run
+    permanently deleted a version that a live branch other than the shared
+    one still named. The run now stops before any group, and the version
+    stays queued
+    (`s3_purge::tests::empty_answers::a_cleanup_run_refuses_one_empty_tips_answer_and_deletes_nothing`).
   - When the claims fetch of a deletion request and every ref listing of
-    that request are answered empty, the two agree on "no claim", and the
-    request permanently deletes the copies that only a registry claim
-    keeps
-    (`native_versions::transport_tests::empty_answers::known_hazard_empty_answers_let_a_deletion_request_delete_the_copies_a_claim_keeps`;
-    shown at the deletion request, not in a whole cleanup run). With only
-    the fetch empty the request refuses. Proposed guard: a ref listing of
-    a cleanup run that does not hold the shared branch is no answer.
+    that request were answered empty, the two agreed on "no claim", and
+    the request permanently deleted the copies that only a registry claim
+    keeps. The listing is now refused and the request sends no deletion
+    (`native_versions::transport_tests::empty_answers::empty_answers_make_a_deletion_request_refuse_and_delete_nothing`).
+    With only the fetch empty the request refused already. A cleanup run
+    asks such a listing three more times before it refuses, as it does
+    when the remote cannot be reached.
   - Releasing an archive reservation or a registry binding on an empty
-    listing reports success while the claim stays on the remote, and the
-    reservation's private state file is removed. No S3 data is deleted by
-    it; the source stays blocked until the tag is removed by hand
-    (`known_hazard_an_empty_listing_makes_a_release_...` in
-    `archive_registry.rs` and `archive_reservation.rs`). Proposed guard:
-    ask for the shared branch in the same listing.
-  - Read from the code and not run: one empty listing of a task branch
-    lifts the refusal to cancel an archive attempt whose branch is pushed,
-    the refusal to discard a merged task, and a check of a task rename.
+    listing reported success while the claim stayed on the remote, and
+    removed the reservation's private state file. The release is now
+    refused and can be repeated
+    (`an_empty_listing_makes_a_release_...` in `archive_registry.rs` and
+    `archive_reservation.rs`).
+  - One empty listing of a task branch (`remote_branch_oid`) read as "the
+    branch is not on the remote", which lifted the refusal to cancel an
+    archive attempt whose branch is pushed, the refusal to discard a
+    merged task, the checks of a task rename, and the refusal of a legacy
+    adoption whose remote branch has commits that its merged pull request
+    does not. The listing is now refused (`git::network_tests`, and at two
+    of the callers
+    `discard::tests::an_empty_listing_of_the_task_branch_is_refused` and
+    `task_rename::tests::an_empty_listing_of_the_task_branch_is_refused`;
+    the archive cancel and the adoption were read from the code).
+  - The cleanup of merged branches after `refresh` planned from an empty
+    listing of the remote's branches, and with the listing that confirms
+    a branch empty as well, it deleted the local branch of a merged pull
+    request, which that pull request allows, and reported the remote
+    branch as absent. It now makes no plan from a listing without the
+    shared branch, and deletes nothing when the confirmation lacks it
+    (`branch_cleanup::tests::empty_answers::an_empty_branch_listing_makes_no_cleanup_plan`,
+    `..::an_empty_confirmation_deletes_no_branch`).
 
-  These guards are new refusals in code that decides deletions. They are
-  not part of this change and wait for a release of their own.
-- **Most network calls have no limit.** Of the 17 reads from a remote (12
-  ref listings, 5 fetches), 13 never have one, and the fetches of the
-  shared branch and of the claims have theirs only inside a cleanup run.
+  A remote that has lost its shared branch gives the same refusal, whose
+  sentence names both causes.
+- **The shared branch proves an answer, not that it is whole or current.**
+  Git keeps every complete line of a listing that is not of the smart
+  type and drops an unended last one, so such a listing cut after the
+  line of the shared branch passes the checks above, and so does a stale
+  copy of a listing that a cache serves. A pruning fetch of the live
+  branches and tags then removes the refs it leaves out from the mirror of
+  a cleanup run, and the versions only those refs name are no longer
+  protected. Neither was seen with a smart server; nothing guards against
+  them.
+- **Most network calls have no limit.** Only the questions of a cleanup
+  run have one: its ref listing, its fetch of the shared branch and its
+  fetch of the archive claims. The same fetches outside a run, the fetch
+  of its live branches and tags (below) and every other read from a
+  remote have none.
   Against a peer that accepts the connection and says nothing, `refresh`
   runs until the peer goes away
   (`git::network_tests::without_a_limit_a_silent_peer_is_waited_for_until_it_goes_away`,
