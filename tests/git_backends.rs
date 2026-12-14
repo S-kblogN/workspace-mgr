@@ -662,8 +662,9 @@ const DEFAULT_COMPARES_TREES: bool = true;
 const DEFAULT_NAMES_PATHS: bool = true;
 const DEFAULT_SHOWS_HISTORIES: bool = true;
 /// Whether the library names the rule that decides a path for such a user.
-/// Not yet: the query has a library body and is not among the moved ones.
-const DEFAULT_RESOLVES_RULES: bool = false;
+/// It does, under the root ignore file of the product as well, whether
+/// case is folded or not.
+const DEFAULT_RESOLVES_RULES: bool = true;
 
 /// The `git` processes behind the comparisons, the listings and the
 /// histories.

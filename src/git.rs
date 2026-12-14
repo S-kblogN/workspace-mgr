@@ -230,6 +230,7 @@ const MOVED: &[Helper] = &[
     Helper::TreeChanges,
     Helper::ChangedPaths,
     Helper::HistoryChanges,
+    Helper::IgnoreRules,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -890,10 +891,14 @@ impl GitRepo {
     /// equal repositories, and enters `MOVED` last. One that compares trees
     /// or walks history is a port of Git's own rules with a bound on what
     /// it reads, doubts before it answers anything, is compared with `git`
-    /// on random trees and histories, and enters `MOVED` only when it is
-    /// measured to be faster. One that reads rule files of the work tree
-    /// scans their bytes for the shapes the library reads differently,
-    /// doubts on each, and never reads an index.
+    /// on random trees and histories, and enters `MOVED` when it is shown
+    /// to be equal to `git` (the listing of new objects is equal, slower
+    /// than `git`, and the one body that still waits). One that reads rule
+    /// files of the work tree scans their bytes for the shapes the library
+    /// reads differently, doubts on each, never reads an index, and enters
+    /// `MOVED` when the generated comparisons hold over every shape it
+    /// answers: the library answers wherever it is sure, whether or not
+    /// that saves time.
     fn decide<T>(
         &self,
         helper: Helper,

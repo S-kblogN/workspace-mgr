@@ -219,8 +219,8 @@ executable. The rules for the first are under
 [Queries answered in the process](#queries-answered-in-the-process),
 [Writes made in the process](#writes-made-in-the-process),
 [Comparisons and walks made in the process](#comparisons-and-walks-made-in-the-process).
-The one question about ignore rules that has a library body, and why `git`
-still answers it, is under
+The one question about ignore rules that the library answers, and what it
+leaves to `git`, is under
 [Ignore rules resolved in the process](#ignore-rules-resolved-in-the-process).
 
 - Git 2.36.0 or newer is required. The version is asked once per process,
@@ -721,10 +721,9 @@ directories an ignore rule makes opaque and for the rule that hides each
 nested repository. No answer authorizes a deletion, and every caller stops
 on an error.
 
-In a release `git` answers it, as it answers every other question about
-ignore rules and attributes. The library body passes the tests below and
-runs only in them and under the test-only backend value `library`. The
-reason follows the list of doubts below, and the numbers are under
+The library is asked first by default and answers wherever it is sure;
+`git` answers each of the doubts listed below, and every other question
+about ignore rules and attributes. The numbers are under
 [Performance](performance.md#measurements).
 
 The body does not use the library's own ignore stack, directory walk or
@@ -766,11 +765,24 @@ to a byte order mark other than UTF-8's; a carriage return at the end of
 the file; a pattern that is empty or blank after Git's trim; a pattern
 that starts with `\$`; asterisks in a run other than `**` between slashes
 or the ends of the pattern, which Git reads differently from version 2.52
-on; and, where `core.ignoreCase` is true, any backslash and any class with
-an upper-case letter in its line, a named class, or a range that is not
-between two lower-case letters or two digits in order (Git folds the path
-and the literal text of a pattern and compares the members of a class as
-they are, the library folds both sides). A path is `git`'s when it is
+on; a bracket and a colon that do not spell one of Git's twelve named
+sets, or that follow a hyphen (inside a class the library goes on from
+them in a way of its own, whatever the case); and, where
+`core.ignoreCase` is true, a backslash before an upper-case letter or at
+the end of the pattern, a named set, and a class to which `git` and the
+library give different bytes. Git folds the path and the literal text of
+a pattern, holds the folded byte against the members of a class and
+against an escaped byte as they are written, and tries a range once more
+with the upper-case byte; the library folds both sides. An escaped
+capital and a class with a capital alone (`\D`, `[D]`, `[!D]`) therefore
+match nothing, or everything, for `git` only, and a range from one case
+into the other (`[A-z]`, `[a-Z]`, `[X-b]`) holds other bytes for the two.
+The scan reads each class as Git does, asks the library's own `wildmatch`
+which bytes it lets stand for the class, and compares that with Git's
+rule byte by byte: `[Dd]`, `[!Dd]`, `[A-Z]`, `[A-Ca-c]`, `[a-p]`,
+`[0-9]`, and every escape of a byte that is no capital (`\#`, `\ `,
+`\*`, `\a`) are one thing to both and are answered; a class that does
+not end matches nothing for either. A path is `git`'s when it is
 empty, starts with `/` or `:`, has an empty, `.` or `..` component, lies
 beyond a symbolic link, cannot be examined, or makes 1,000 bytes with the
 root. A source is `git`'s when a `.gitignore` is a symbolic link, not a
@@ -786,25 +798,24 @@ platform other than Unix every call is `git`'s. The cases of
 as well, among them a `GIT_` variable off the short list, an include in
 the configuration, a bare repository and replace refs.
 
-The root ignore file `workspace-mgr manage` writes holds `[Dd]esktop.ini`
-and `\#*\#`. Where `core.ignoreCase` is true, as `git init` and `git
-clone` set it on a file system that folds case (macOS by default), the
-scan doubts both, and that file is read for every path. With the library
-asked first, every such query of a managed repository there came back to
-`git`, about half a millisecond later than a query sent to `git` at once,
-and a rename or an archive over ignored directories started one `git
-config --list` it does not start now. Where case is not folded the
-library answers under these rules, in 0.2 to 0.5 ms instead of 6 to 7 ms,
-and a plan or a publication over ignored content starts three processes
-fewer (four for the publication of an archive); that was measured with `core.ignoreCase = false` on macOS and not
-on Linux. A gain on one platform and a small loss on the other is not
-what a query moves for, so `ignore_rules` is not among the queries the
-library answers by default. The scan would have to tell `[Dd]` (which
-both read alike) from `[D]`, and an escaped character that is not a
-letter from an escaped letter, and the generated comparison would have to
-hold over the widened shapes, before that changes.
+The root ignore file `workspace-mgr manage` writes holds `[Dd]esktop.ini`,
+`[._]*.sw[a-p]`, `\#*\#` and `.\#*`, and that file is read for every
+path. Where `core.ignoreCase` is true, as `git init` and `git clone` set
+it on a file system that folds case (macOS by default), the first version
+of the scan doubted every backslash and every class with a capital, so
+every query of a managed repository there came back to `git`. The scan
+now tells `[Dd]` from `[D]` and `\#` from `\D`, a test requires that the
+whole generated file passes it under both values of `core.ignoreCase`,
+and the library answers under these rules on both kinds of file system:
+a plan or a publication over ignored content starts three processes
+fewer than with `git` asked, the publication of an archive four, and a
+rename or an archive over ignored directories two fewer and one `git
+config --list` more. A query enters the default when it is shown equal to
+`git` over what it answers, not when it is shown faster: `ignore_rules`
+is among the queries the library answers by default. Linux was not
+measured.
 
-Known and recorded for that day: the library reads each ignore file once
+Known and recorded: the library reads each ignore file once
 per question, where `git` reads the `.gitignore` of a directory again
 whenever the paths of one question leave it and come back, so with a file
 replaced in between Git's own answer can mix two contents and the
@@ -849,9 +860,15 @@ per doubt with the smallest file that needs it; `ignore_sources.rs` on
 sources that are links, directories, unreadable, missing or too large, on
 odd paths, on every shape of repository and, in child processes, under
 `HOME` and `XDG_CONFIG_HOME` in each state; `ignores_generated.rs` on
-12,000 generated patterns with 98,000 pattern and path pairs a run, on 200
+16,000 generated patterns with 130,000 pattern and path pairs a run, on 200
 random repositories, with every source edited between two calls, and from
-eight threads beside a writer. The same file asks the walk with the scan
+eight threads beside a writer. A quarter of the patterns come from a
+generator of the shapes folded case reads in two ways: classes with
+letters of both cases, ranges that cross from one case into the other,
+classes turned around, named sets whole and broken, and a backslash
+before every punctuation mark of ASCII, letters of both cases and
+digits, beside asterisks, question marks, `**` and plain text, each with
+paths built from the bytes of its own classes. The same file asks the walk with the scan
 switched off and requires that it then differs from `git`, so that the
 generator cannot drift away from the shapes the scan exists for. The
 callers are run under both backends in `src/transaction.rs` and

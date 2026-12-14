@@ -86,10 +86,13 @@ one) follows the rules of a read helper, and these:
   repository of each case, so that neither the file system nor the user
   of the machine decides, and they run the walk once without the scan to
   show that the generated patterns still reach every scan rule.
-- It enters `MOVED` only when the commands gain on every release platform
-  under the rules `workspace-mgr manage` itself writes. `ignore_rules` has
-  a body and stays on `git`: where case is folded, two of those rules send
-  every query back to `git`.
+- It enters `MOVED` when it is shown equal to `git` over every shape it
+  answers; the library is the default wherever it is sure, and a gain in
+  time is not a condition. `ignore_rules` is in `MOVED`. The rules
+  `workspace-mgr manage` itself writes must stay among the shapes it
+  answers under both values of `core.ignoreCase`
+  (`the_rules_of_the_product_are_answered_by_the_library`), so that a
+  managed repository is not sent back to `git` by the product's own file.
 
 A value from Git's configuration comes from `Facts` (`src/git/facts.rs`),
 which is Git's own listing; do not read a config file of the user or the

@@ -100,21 +100,23 @@ prints, with these known differences, each avoided by
   refuse a tree the library reads.
 
 Questions about ignore rules and attributes (`git check-ignore`, `git
-check-attr`) are answered by the `git` executable under every value of the
-variable. The rule that decides a path has a library body as well, which
-gives the source, line and pattern `git check-ignore -v` prints in every
-case it answers; it is tested and not used, for a reason of the platforms:
+check-attr`) are answered by the `git` executable, with one exception: the
+rule that decides a path of the checkout itself is found by the library
+under the default value of the variable, with the source, line and pattern
+`git check-ignore -v` prints, and by `git` wherever the library is not
+sure. One of its doubts depends on the platform:
 
 - On a file system that folds case, `git init` and `git clone` set
-  `core.ignoreCase` to true: macOS by default. There the library and `git`
-  match a class with an upper-case letter and a backslash escape
-  differently, so the body leaves a pattern file with either to `git`. The
-  root ignore file `workspace-mgr manage` writes holds `[Dd]esktop.ini`
-  and `\#*\#`. In a managed repository on macOS every question would
-  therefore come back to `git`, half a millisecond later than now, and no
-  process would be saved; only a checkout that does not fold case (Linux
-  by default) would gain three processes in a plan or a publication over
-  ignored content, and four in the publication of an archive.
+  `core.ignoreCase` to true: macOS by default. There `git` holds the
+  folded path against the members of a class and against an escaped byte
+  as they are written, and the library folds both sides. A pattern file
+  with a backslash before an upper-case letter (`\D`), a named set
+  (`[[:upper:]]`), or a class that holds other bytes for the two (`[D]`,
+  `[!D]`, `[A-z]`) is left to `git` there; `[Dd]`, `[A-Z]`, `[a-p]` and
+  `\#` are read alike and answered. The root ignore file `workspace-mgr
+  manage` writes holds `[Dd]esktop.ini` and `\#*\#` and is answered by
+  the library on both kinds of file system. A checkout that does not fold
+  case (Linux by default) has none of these doubts; it was not measured.
 
 The body and what is known to differ from `git` are described under
 [Ignore rules resolved in the process](architecture.md#ignore-rules-resolved-in-the-process).

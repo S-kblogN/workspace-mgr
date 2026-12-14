@@ -8,12 +8,13 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 ## [0.8.20] - 2026-12-13
 
 Questions about ignore rules and attributes now go through typed functions,
-and the rule that decides a path has a second body that finds it inside
-the process by Git's own walk over the ignore files. That body is tested
-against `git` and is not used: the `git` executable answers every such
-question as before, and no command starts fewer processes than in
-0.8.19. The only differences a user can meet are the error texts named
-below.
+and the rule that decides a path is found inside the process, by Git's own
+walk over the ignore files, wherever that walk is known to give what `git`
+gives: a plan or a publication over ignored content starts three Git
+processes fewer than in 0.8.19, the publication of an archive four. The
+`git` executable answers every doubt of that walk and every other
+question about ignore rules and attributes as before. Apart from that the
+only differences a user can meet are the error texts named below.
 
 ### Changed
 
@@ -36,7 +37,8 @@ below.
 - `ignore_rules` (`git check-ignore -v -z --non-matching --no-index
   --stdin` on the checkout itself: the rule, its file and its line for
   each path, asked by `plan` and `publish` for the content their scopes
-  hide and by the check of nested repositories) has a library body. It
+  hide and by the check of nested repositories) has a library body, and
+  the library is asked first by default. It
   does not use the library's ignore stack, which differed from `git` in a
   fifth of the rows of 800 random repositories. It reads the root
   `.gitignore`, the `.gitignore` of each leading directory,
@@ -48,29 +50,44 @@ below.
   byte, a possible byte order mark other than UTF-8's, a carriage return
   at the end of the file, a blank pattern, a pattern that starts with
   `\$`, two or more asterisks in a run other than `**` between slashes or
-  the ends of the pattern, and, where `core.ignoreCase` is true, any
-  backslash escape and any class with an upper-case letter, a named class
-  or an unusual range. It also leaves to
+  the ends of the pattern, a bracket and a colon that do not spell one of
+  Git's twelve named sets or that follow a hyphen, and, where
+  `core.ignoreCase` is true, a backslash before an upper-case letter or at
+  the end of a pattern, a named set, and a class to which `git` and the
+  library give different bytes. `git` folds the path and holds it against
+  the members of a class, and against an escaped byte, as they are
+  written; the library folds both sides. So `[D]` and `\D` match nothing
+  for `git`, `[A-z]` matches `_` for `git` alone, and these stay with
+  `git`; `[Dd]`, `[!Dd]`, `[A-Z]`, `[a-p]`, `\#` and `\a` are one thing
+  to both and are answered by the library. It also leaves to
   `git`: a path that is empty, has `.` or `..` in it, lies beyond a
   symbolic link or is very long; an ignore file that is a symbolic link,
   not a file, unreadable or larger than 1 MiB; a `core.excludesFile` that
   is not a plain path; an `info/exclude` that decides in a repository
   whose `.git` is not a directory or names another common directory; and
   the cases of 0.8.17 to 0.8.19.
-- `git` still answers this question by default. The root ignore file
-  `workspace-mgr manage` writes holds `[Dd]esktop.ini` and `\#*\#`, and on
-  a file system that folds case (macOS by default) `git init` sets
-  `core.ignoreCase` to true. There the body left every question of a
-  managed repository to `git`, 0.3 to 0.5 ms later than a question sent
-  to `git` at once, and a rename or an archive over ignored directories
-  started one `git config --list` more. With `core.ignoreCase = false` it
-  answered in 0.2 to 0.3 ms instead of 7 ms for up to 50 paths and 1.1 ms
-  instead of 20 ms for 1,000 paths, and a plan or a publication over
-  ignored content started three Git processes fewer, and the publication
-  of an archive four (66 instead of 69 with the library asked first for a
-  plan; Apple M4, Git 2.54.0). Linux
-  was not measured. The body becomes the default once the scan tells the
-  two shapes of the product's rules apart from the ones that do differ.
+- The library answers this question by default, and `git` what the
+  library doubts. The root ignore file `workspace-mgr manage` writes holds
+  `[Dd]esktop.ini`, `[._]*.sw[a-p]`, `\#*\#` and `.\#*`, and on a file
+  system that folds case (macOS by default) `git init` sets
+  `core.ignoreCase` to true. All of them are among the shapes the library
+  answers there, and a test holds the whole generated file to that. In a
+  managed repository on macOS, over content that ignore rules hide, a plan
+  starts 67 Git processes instead of 70, a first publication 111 instead
+  of 114, a second 117 instead of 120 and the publication of an archive
+  150 instead of 154: no `git check-ignore` is left in them. A rename
+  starts 25 instead of 26 and an archive 32 instead of 33 (two
+  `check-ignore` fewer, one `git config --list` more). One question about 50
+  paths under those rules took 0.6 ms by the library and 17 to 21 ms by
+  `git` with case folded, all 200 calls answered by the library (Apple M4,
+  Git 2.54.0, a machine loaded by other work; on a quiet one `git` took 7
+  to 8 ms and the library 0.2 to 0.3 ms with case not folded). Linux was
+  not measured. The widened
+  shapes were held against `git` first: 640,000 generated patterns with
+  5.2 million pattern and path pairs under 40 seeds beside the 16,000
+  patterns of every test run, in SHA-1 and SHA-256, with and without
+  folded case, and 4,200 random repositories; no answer of the library
+  differed.
 - Still always `git`, with no library body: the ignore questions about a
   directory that stands in for the work tree (before a rename or an
   archive moves nested repositories, and before files are untracked or
@@ -87,8 +104,9 @@ below.
   carries the text of the command that asked. It could carry `git failed
   with exit code 128: ...` instead when Git ended before the paths were
   written to it.
-- `WORKSPACE_MGR_GIT_BACKEND` works as in 0.8.19. Ignore questions go to
-  the `git` executable under `git` and under the default alike.
+- `WORKSPACE_MGR_GIT_BACKEND` works as in 0.8.19: under `git` every
+  ignore question goes to the `git` executable, under the default the
+  library is asked first.
 - One dependency was added: `gix-ignore` 0.25.0 (MIT OR Apache-2.0),
   the version the pinned `gix` 0.91.0 pairs with, without default
   features, no C code and no network code. Its own dependencies were in

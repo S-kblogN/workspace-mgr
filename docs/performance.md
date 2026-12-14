@@ -508,11 +508,12 @@ and 54 s after, in two runs each with other work on the machine: no
 difference that can be told from the load.
 
 The rule that decides whether a path is ignored (`ignore_rules`, `git
-check-ignore -v --no-index --stdin`) got a library body in 0.8.20 and was
-measured the same way (`bench_backends`, same machine, release build, the
-second of two runs, SHA-1; SHA-256 within 10%; 200 calls each, medians): a
-repository with five `.gitignore` files, `info/exclude` and an exclude
-file of the user, `core.ignoreCase` false.
+check-ignore -v --no-index --stdin`) is answered by the library by default
+from 0.8.20 on and was measured the same way (`bench_backends`, same
+machine, release build, the second of two runs, SHA-1; SHA-256 within
+10%; 200 calls each, medians): a repository with five `.gitignore` files,
+`info/exclude` and an exclude file of the user, `core.ignoreCase` false,
+and for the last row one with the root rules `manage` writes.
 
 | Question, time per call | `git` | Library |
 | --- | --- | --- |
@@ -522,49 +523,73 @@ file of the user, `core.ignoreCase` false.
 | 1,000 paths, one call each, in total | 8.1 s | 0.19 s |
 | First call of a process, 50 paths | 14.2 ms | 20.6 ms |
 | The root rules `manage` writes, 50 paths, case not folded | 7.8 ms | 0.24 ms |
-| The same, case folded (left to `git`) | 7.9 ms | 8.2 ms |
 
-The last row is why `git` still answers this question in 0.8.20. On a
-file system that folds case (macOS by default) the library leaves two of
-the product's own root rules to `git`, so in a managed repository there
-every question comes back to `git` after the library has read and scanned
-the files: 0.3 to 0.5 ms later in the two runs. The commands of a task
+On a file system that folds case (macOS by default) `git init` sets
+`core.ignoreCase` to true, and the product's own root rules hold a class
+with a capital letter and escaped number signs. The first version of the
+scan left every pattern file with either to `git`: under those rules with
+case folded a question took 7.9 ms by `git` and 8.2 ms with the library
+asked first, none of 200 calls answered by the library. The scan now
+admits what both read alike (see
+[Ignore rules resolved in the process](architecture.md#ignore-rules-resolved-in-the-process)),
+and the two questions under the product's rules were measured again
+(`bench_ignores`, the ignore part of `bench_backends` alone) while other
+work loaded the machine, so that every time is about twice what the table
+shows: with case not folded 12.3 and 21.2 ms by `git` against 0.58 and
+0.62 ms by the library in the two object formats, with case folded 16.6
+and 20.8 ms against 0.58 and 0.57 ms, and 200 of 200 calls answered by
+the library in each. The first call of a process is slower with the
+library, which opens the repository and asks `git` for its configuration
+once; a command that has asked any other question before has paid that
+already. The commands of a task
 were counted with Git's trace over content that ignore rules hide (a file
 under the task's own rule, one under a root rule, a directory of
 by-products, and for the rename and the archive a nested repository under
-a rule of the task; `tests/git_backends.rs`, run with `--nocapture`):
+a rule of the task; `tests/git_backends.rs`, run with `--nocapture`), in
+a checkout as `manage` leaves it on macOS, `core.ignoreCase` true:
 
-| Command, Git processes | With `git` | Default | Library asked first, case folded | Library asked first, case not folded |
-| --- | --- | --- | --- | --- |
-| `plan` of a new task | 129 | 70 | 69 | 66 |
-| First `publish` | 216 | 114 | 112 | 109 |
-| Second `publish` | 251 | 120 | 116 | 113 |
-| `refresh` beside the task | 82 | 29 | 29 | 29 |
-| `task rename` | 55 | 26 | 27 | 25 |
-| `archive` | 91 | 33 | 34 | 32 |
-| `publish` of the archive | 358 | 154 | 152 | 148 |
+| Command, Git processes | With `git` | Default before the library answered | Default |
+| --- | --- | --- | --- |
+| `plan` of a new task | 129 | 70 | 67 |
+| First `publish` | 216 | 114 | 111 |
+| Second `publish` | 251 | 120 | 117 |
+| `refresh` beside the task | 82 | 29 | 29 |
+| `task rename` | 55 | 26 | 25 |
+| `archive` | 91 | 33 | 32 |
+| `publish` of the archive | 358 | 154 | 150 |
 
 Without hidden content the same commands start 123, 210, 245, 82, 50, 86
 and 350 processes with `git` and 64, 108, 114, 29, 22, 29 and 146 by
 default, as in 0.8.19; a plan or a publication of the task over hidden
 content starts three `git check-ignore`, two `status` and one `ls-files`
-more than one without, and the publication of the archive four, two and
-two. The columns with the library asked first differ from the default by
-the `rev-list --objects` of the listings (one in a plan, two in a first
-publication and in the publication of the archive, four in a second
-publication), which the library has a body for as well (see above), and
-by the ignore questions: where case is folded none is saved, and a rename
-or an archive starts one `git config --list` more; where it is not, a
-plan and a publication of the task start three `check-ignore` fewer, the
-publication of the archive four, a rename and an archive two fewer and
-that one `config --list` more. The second setting was made with `core.ignoreCase =
-false` on macOS; no Linux machine was measured. A refresh asks for no
+more than one without when `git` is asked, and the publication of the
+archive four, two and two. By default none of those `check-ignore` is
+left: a plan and a publication of the task start three processes fewer
+than before, the publication of the archive four, and a rename and an
+archive two `check-ignore` fewer and one `git config --list` more (the
+one `check-ignore` they keep asks about a directory that stands in for
+the work tree, which stays with `git`). The same counts were found with
+`core.ignoreCase = false` in the same checkout; a test requires both. No
+Linux machine was measured. A refresh asks for no
 ignore rule (the refresh of 1,205 paths starts 32 processes by default
 and 87 with `git`, as before). The discard preview with its purge plan
 starts 79 processes by default and 196 with `git`, and the refreshes of
 `tests/refresh_cleanup.rs` 279 and 840, in 0.8.19 and in 0.8.20: no
 ignore helper is on a purge path, and the `check-ignore` in those traces
 are the ones of `manage` about its private state.
+
+Before the scan was widened, the shapes it now admits were held against
+`git` (2.54.0, macOS): 16,000 generated patterns a run under fixed seeds, in SHA-1 and SHA-256, with
+and without folded case, a quarter of them built from the widened shapes;
+under 40 further seeds 640,000 patterns with 5.2 million pattern and path
+pairs, of which the library answered 444,168 patterns and 3.57 million
+pairs, among them 35,064 patterns and 269,516 pairs of the widened shapes
+with case folded; and 4,200 random repositories under 21 seeds, each
+answered by the library. No answer of the library differed from `git`'s.
+The same runs, asked without the scan, differed from `git` where case is
+folded for 13,915 patterns with a class and 3,870 with an escape that the
+scan still leaves to `git`, and for 1,859 with a bracket and a colon that
+name no set (these differ where case is not folded as well).
 
 The release binary grew from 12,959,856 to 13,009,264 bytes (0.4%) with one new
 crate, `gix-ignore`, whose own dependencies were in the build already. A

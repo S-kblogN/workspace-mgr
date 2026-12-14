@@ -403,6 +403,11 @@ fn the_rules_of_the_product_are_answered_by_the_library() {
             let found = agree(&repo, Expect::Library, |repo| {
                 repo.ignore_rules(&paths, "cannot ask")
             });
+            // And so by default.
+            let (_, taken) = routes(|| {
+                with_backend(Choice::Default, || repo.ignore_rules(&paths, "cannot ask"))
+            });
+            assert_eq!(taken, [(Helper::IgnoreRules, Route::Library)]);
             for ((path, rule, folded), found) in rows.iter().zip(found.unwrap()) {
                 let rule = rule.or(folded.filter(|_| fold));
                 let wanted = rule.map(|rule| DecidingRule {
@@ -416,14 +421,14 @@ fn the_rules_of_the_product_are_answered_by_the_library() {
     }
 }
 
-/// The library body exists and is compared, and no command reaches it
-/// yet.
+/// The library is asked first by default and `git` answers what it
+/// doubts.
 #[test]
-fn ignore_rules_stay_with_git_by_default() {
+fn ignore_rules_are_the_library_s_by_default() {
     if !alone!() {
         return;
     }
-    assert!(!super::super::MOVED.contains(&Helper::IgnoreRules));
+    assert!(super::super::MOVED.contains(&Helper::IgnoreRules));
     let ground = Ground::new("sha1");
     let (repo, _) = ground.repo(false, &[(".gitignore", b"x\n")]);
     let ask = |choice| {
@@ -437,8 +442,10 @@ fn ignore_rules_stay_with_git_by_default() {
         assert_eq!(lines, [Some(1), None]);
         taken
     };
-    let unmoved = Route::Subprocess("the query has not moved");
-    assert_eq!(ask(Choice::Default), [(Helper::IgnoreRules, unmoved)]);
+    assert_eq!(
+        ask(Choice::Default),
+        [(Helper::IgnoreRules, Route::Library)]
+    );
     let chosen = Route::Subprocess("the git backend is chosen");
     assert_eq!(ask(Choice::Subprocess), [(Helper::IgnoreRules, chosen)]);
     assert_eq!(
