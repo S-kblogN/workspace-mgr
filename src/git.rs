@@ -7469,6 +7469,75 @@ mod tests {
             );
         }
 
+        /// What the manifest says about `gix`: its features in order, and
+        /// whether the default ones are off. Reads the line of the
+        /// repository and the table `cargo package` rewrites it into.
+        fn library_features(manifest: &str) -> (Vec<String>, bool) {
+            let text = match manifest.split_once("\n[dependencies.gix]\n") {
+                Some((_, table)) => table.split("\n[").next().unwrap().to_owned(),
+                None => manifest
+                    .lines()
+                    .find(|line| line.starts_with("gix = "))
+                    .expect("Cargo.toml names gix")
+                    .to_owned(),
+            };
+            let list = text.split_once("features = [").expect("gix has features").1;
+            let features = list
+                .split_once(']')
+                .unwrap()
+                .0
+                .split(',')
+                .map(|feature| feature.trim().trim_matches('"').to_owned())
+                .filter(|feature| !feature.is_empty())
+                .collect();
+            (features, text.contains("default-features = false"))
+        }
+
+        // Reads from a remote stay on `git` (docs/architecture.md, "Network
+        // operations stay with git"). A feature of the library that brings
+        // its network client would show here before it shows anywhere else.
+        #[test]
+        fn the_git_library_is_built_without_its_network_client() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+            assert!(lock.contains("name = \"gix\"\n"), "Cargo.lock names gix");
+            for package in [
+                "gix-credentials",
+                "gix-prompt",
+                "gix-negotiate",
+                "curl-sys",
+                "reqwest",
+                "aws-lc-sys",
+                "openssl-sys",
+            ] {
+                assert!(
+                    !lock.contains(&format!("name = \"{package}\"\n")),
+                    "Cargo.lock holds {package}: a network client of the Git library came in"
+                );
+            }
+            let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+            let (features, plain) = library_features(&manifest);
+            assert_eq!(features, ["sha1", "sha256", "revision"]);
+            assert!(plain, "gix is built without its default features");
+        }
+
+        #[test]
+        fn the_features_of_the_library_are_read_from_both_manifest_forms() {
+            let line = "[dependencies]\ngix = { version = \"=1\", default-features = false, features = [\"sha1\", \"x\"] }\ngix-ignore = { version = \"=1\" }\n";
+            assert_eq!(
+                library_features(line),
+                (vec!["sha1".to_owned(), "x".to_owned()], true)
+            );
+            let table = "[dependencies.clap]\nfeatures = [\"derive\"]\n\n[dependencies.gix]\nversion = \"=1\"\nfeatures = [\n    \"sha1\",\n    \"blocking-network-client\",\n]\n\n[dependencies.gix-ignore]\ndefault-features = false\n";
+            assert_eq!(
+                library_features(table),
+                (
+                    vec!["sha1".to_owned(), "blocking-network-client".to_owned()],
+                    false
+                )
+            );
+        }
+
         fn sources(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
             for entry in fs::read_dir(directory).unwrap() {
                 let path = entry.unwrap().path();

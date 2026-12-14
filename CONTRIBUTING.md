@@ -91,6 +91,17 @@ one) follows the rules of a read helper, and these:
   a body and stays on `git`: where case is folded, two of those rules send
   every query back to `git`.
 
+A read from a Git remote (`ls-remote`, `fetch`) is a function of `GitRepo`
+in `src/git.rs` that runs `git`; it has no library body, and the test that
+scans the other source files fails on a raw `ls-remote` or `fetch` there.
+The reasons are in `docs/architecture.md`, "Network operations stay with
+git". A test of a network failure uses the listeners and stand-in programs
+of `src/git/network_faults.rs`: they listen on 127.0.0.1 inside the test
+process, the test runs in a process of its own with an empty home and
+without a credential helper, proxy variables or an ssh agent, and it never
+contacts a real remote or reads the user's credentials. A test that pins
+behaviour nobody wants carries `known_hazard_` in its name.
+
 A value from Git's configuration comes from `Facts` (`src/git/facts.rs`),
 which is Git's own listing; do not read a config file of the user or the
 system in the library.

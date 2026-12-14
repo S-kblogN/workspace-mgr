@@ -26,6 +26,11 @@ chooses who does them:
 - `git`: every local read, every comparison and walk, and every one of
   these writes runs the `git` executable, as releases up to 0.8.15 did.
 
+Neither value changes a command that talks to a remote: ref listings of a
+remote, fetches and pushes always run the `git` executable, with the
+credentials and the transport configuration `git` reads
+([Network operations stay with git](architecture.md#network-operations-stay-with-git)).
+
 Any other value is an error. Set `WORKSPACE_MGR_GIT_BACKEND=git` when a
 command reads or writes something other than what `git` does for the same
 repository: it lets you keep working, and the difference is a bug to report.

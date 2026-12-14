@@ -222,6 +222,8 @@ executable. The rules for the first are under
 The one question about ignore rules that has a library body, and why `git`
 still answers it, is under
 [Ignore rules resolved in the process](#ignore-rules-resolved-in-the-process).
+Why every command that talks to a remote runs `git` is under
+[Network operations stay with git](#network-operations-stay-with-git).
 
 - Git 2.36.0 or newer is required. The version is asked once per process,
   before the first Git command, and an older Git is refused with one error.
@@ -259,9 +261,18 @@ still answers it, is under
   including the absent and error cases.
 - Ref updates, loose object writes, object IDs, config reads and remote
   URLs are functions of `GitRepo` as well (`update_ref`, `write_blob`,
-  `hash_object`, `config_read`, `remote_urls`). Ref deletions, commits, index
-  and work-tree operations, and network operations (`fetch`, `push`,
-  `ls-remote`) call Git with their argument lists as before.
+  `hash_object`, `config_read`, `remote_urls`). Ref deletions, commits and
+  index and work-tree operations call Git with their argument lists as
+  before.
+- Every read from a remote is a function of `GitRepo` that runs `git`:
+  ref listings (`remote_branch_oid`, `remote_refs`, `remote_refs_bytes`,
+  `remote_heads`, `remote_default_branch`) and fetches (`fetch_branch`,
+  `fetch_branch_objects`, `fetch_objects`, `fetch_mirror`). They have no
+  library body, and `WORKSPACE_MGR_GIT_BACKEND` chooses nothing for them.
+  The scan named above covers `ls-remote` and `fetch` as well. Pushes
+  still pass their argument lists at the call site and are not scanned.
+  The reasons are under
+  [Network operations stay with git](#network-operations-stay-with-git).
 
 ### Queries answered in the process
 
@@ -355,7 +366,9 @@ These stay on `git` by design: ref listings (`refs_under`: the library takes
 its `packed-refs` snapshot before it walks the loose refs, so a ref packed in
 between could be missing from a listing that protects S3 data), the worktree
 listing, on-disk object sizes, everything that touches the index or the work
-tree, every network operation, and the writes listed under
+tree, every network operation
+([Network operations stay with git](#network-operations-stay-with-git)), and
+the writes listed under
 [Writes made in the process](#writes-made-in-the-process).
 
 The library reads the repository's config file only, and never the user's,
@@ -540,7 +553,8 @@ These stay on `git` by design:
 - `git hash-object` with filters, `git var`, `git remote`, the reads of
   `core.worktree`, and `git config --list` itself.
 - Everything that touches the index or the work tree, and every network
-  operation.
+  operation
+  ([Network operations stay with git](#network-operations-stay-with-git)).
 
 Tests in `src/git/backend_tests/` make each write once by `git` and once by
 the library on two copies of one repository and require equal results and
@@ -858,6 +872,295 @@ callers are run under both backends in `src/transaction.rs` and
 `src/nested_git.rs`, and `tests/git_backends.rs` counts the `git`
 processes of a task's commands over hidden content by subcommand, with
 `git`, with the library asked first and by default.
+
+## Network operations stay with git
+
+The last question of the move to the Git library was whether the commands
+that read from a remote, `git ls-remote` and `git fetch` in every form the
+code uses, can be done inside the process. Pushes were never part of it.
+Four things had to be shown, with tests against servers started on the
+same machine:
+
+- A failure is told apart as it is today: no credentials, no connection,
+  no answer in time, no such remote, an empty answer and an answer that is
+  not Git's must each end as the code ends them now.
+- Every phase, from the name lookup to the ref update, can be ended within
+  a bound when a limit passes, and leaves nothing that a later `git`
+  command misreads.
+- The credentials and the transport configuration a user has today keep
+  working unchanged.
+- The cost in dependencies is acceptable: no C code, no second HTTP or TLS
+  stack, licences within `deny.toml`.
+
+**Nothing moves.** No `ls-remote` and no `fetch` is done in the process,
+on any transport, not by default and not as a tested body beside the `git`
+one. The library is still built without its network features, and
+`Cargo.toml`, `Cargo.lock` and `deny.toml` did not change; a test fails
+when the lock file gains a network client. What this decision left in the
+code is a function of `GitRepo` for every read from a remote, the scan
+that keeps raw `ls-remote` and `fetch` commands out of the other source
+files, and tests that pin what the `git` path does when the remote fails.
+
+Everything below was measured with gix 0.91.0 and Git 2.54.0 on macOS on
+Apple Silicon. Linux was not run.
+
+### What the code tells apart today
+
+The code does not classify a network failure by its cause. A read from a
+remote ends in one of these ways:
+
+- an answer with refs;
+- an empty answer: `git` ended with status 0 and printed nothing. No call
+  passes `--exit-code`, so this is "the remote has no such ref";
+- an answer that is not what was asked for: a line without a tab, a ref
+  nobody named, two rows where one was expected. The caller refuses it
+  with a text of its own;
+- `git` failed (`Error::Command`). Its status and its sentence are shown;
+  whether a password, a name lookup, a certificate or the repository was
+  the cause is not decided anywhere;
+- stopped at a limit (`Error::Stopped`), or output that never ended after
+  `git` had gone (`Error::Unfinished`);
+- `git` ended by a signal (`Error::Terminated`);
+- a ref of this repository was locked: read from Git's sentence
+  (`Error::is_local_ref_lock`), and not a failure of the remote.
+
+A failed, stopped or unfinished command becomes "the remote could not be
+reached" (`Error::remote_unreachable`) in two places: a question of a
+cleanup run (its ref listing, its fetch of the shared branch, its fetch of
+the archive claims), after up to three repeats, and the listing that
+checks a retained archive destination, which is asked once. The check of
+an archive reservation repeats a failed command up to three times and
+returns the last failure as it is. Every other call is made once.
+
+Limits exist in four places. A ref listing of a cleanup run and the
+listing that checks a retained archive destination are stopped after 60
+seconds. Inside a cleanup run the fetch of the shared branch and the fetch
+of the archive claims are stopped after 10 minutes. Every other network
+call has no limit and waits for as long as `git` does.
+
+So the first requirement comes down to this: an error stays an error, an
+empty answer stays an empty answer, a limit ends the call, and the user
+still reads Git's sentence.
+
+### What was measured
+
+A prototype made each listing and each fetch once with `git` and once
+with the library, 1,076 rows in all, against a bare repository by path
+and by `file://`, a `git daemon`, `git http-backend` behind a small HTTP
+server with and without a password and a certificate, an unprivileged
+`sshd` with a host key and a key pair made for the run, and listeners
+that refuse, close, answer something else or say nothing.
+
+| Transport | Failures as today | Ended within a bound | Configuration unchanged | Cost |
+| --- | --- | --- | --- | --- |
+| path, `file://` | equal in 8 cases; differs when `remote.<name>.uploadpack` is set (`git` fails, the library answers), and the remote's own message is lost | yes while data flows; a stall could not be produced | no: `remote.<name>.uploadpack` is not read | 7 or 8 packages, 1.4 MB; `git upload-pack` is still started |
+| `git://` | same kind of outcome in 14 fault cases; causes only as I/O error kinds | no: 13 of 13 stalled runs | `insteadOf`, `protocol.*.allow` and `protocol.version` are read | as above |
+| ssh | same kind of outcome in 19 rows, classed by English substrings of ssh's output | no: 2 of 2, and the `ssh` process stays behind | no: a refused key sends the library to the credential helpers | as above; `ssh` is still started |
+| http(s) | no, in both directions | no: 16 of 16 stalled runs | no | C code, or 59 to 69 packages |
+
+In detail:
+
+- **Limits.** With a peer that stopped answering, the library did not
+  return within 8 seconds of the interrupt flag in any run: `git://` 13 of
+  13, http 16 of 16, ssh 2 of 2, in the connection, the handshake, the ref
+  listing, the wait for a negotiation answer and inside a pack. Its
+  `connect` and its ref listing take no interrupt flag, the fetch reads
+  its flag only between protocol steps and when bytes arrive, and no read
+  has a timeout. `git` ended within 35 ms of `SIGTERM` in 31 stalled runs
+  and in 47 interrupted transfers. A call that cannot be ended can only be
+  abandoned on its thread, with its socket, its `ssh` process and its
+  temporary files.
+- **ssh.** The library classes a failure by looking for `Permission
+  denied`, `resolve hostname` and `connect to host` in what `ssh` printed.
+  A login banner that contains "Permission denied" failed a listing that
+  `git` completes. A wrong host key and a missing repository gave the same
+  error, without ssh's sentence. After a refused key the library asked the
+  credential helpers for a password, connected again as the user they
+  named, and told them to erase the entry; `git` does none of that.
+- **http(s).** The library has two clients. One is libcurl, which is C
+  code. The other is reqwest, which with TLS brings `aws-lc-sys` (C
+  again), 59 to 69 packages and a second HTTP and TLS stack beside the one
+  the S3 client uses. It ignores `http.proxy`, so it answered where `git`
+  could not connect; it ignores `http.sslCAInfo`, so a remote behind a
+  private certificate authority failed where `git` answers; it ignores the
+  low-speed keys, reads no cookie file and sends no client certificate.
+- **Paths.** `remote.<name>.uploadpack` is not read. The test remotes of
+  the cleanup code count and refuse their round trips through that key,
+  and a library call would pass them by. `transfer.fsckObjects` and
+  `fetch.fsckObjects` are not read either: the library stored a ref whose
+  objects `git` refused.
+- **Fetch.** The library has no pruning; the two mirrors that decide what
+  a cleanup protects are pruning fetches, and a ref the remote had dropped
+  stayed in 16 of 16 runs. A fetch that updates no ref left a `.keep` file
+  beside its pack in 16 of 16 runs, and so did a fetch that failed on a
+  locked ref. An abandoned fetch left `objects/pack/.tmp*` files, up to 30
+  MiB, which `git gc --prune=now` does not remove; `git` leaves
+  `tmp_pack_*`, which it does. No `reference-transaction` hook runs, no
+  maintenance follows, and a locked local ref fails the whole update where
+  `git` updates the other refs.
+- **Cost and gain.** The network client without http adds 7 or 8
+  packages, all Rust, and 1.4 MB (listing only) to 3.3 MB (with fetch) to
+  a probe binary. Over `file://`, process start included on both sides, a
+  listing took 15 to 20 ms instead of 21 to 28 ms and a fetch with nothing
+  to fetch 16 to 21 ms instead of 52 to 75 ms: 6 to 12 ms and 30 to 50 ms
+  saved, against a round trip to a real remote of hundreds. `git
+  upload-pack`, `ssh` and every named credential helper are still started
+  as programs.
+
+The second requirement fails on every transport a real remote uses, and
+that alone decides. The third fails on each of them as well, and the
+fourth for http(s).
+
+### Why no part moves
+
+- Listings over paths and `file://` only: no real remote is reached that
+  way. The call would still start `git upload-pack`, would pass by the
+  test remotes that work through `remote.<name>.uploadpack`, and would
+  need the library's network client in every binary for 6 to 12 ms.
+- A body that only tests run, as `ignore_rules` has: it needs the same
+  feature and the same packages in the released binary, and its comparison
+  could not require equality in the stalled and failing cases, which are
+  the ones that matter.
+- Transports of our own handed to the library, so that the socket and the
+  `ssh` process are ours to close: that is writing and owning a `git://`
+  and an ssh transport. It would give the limit and nothing else, and it
+  was not tried.
+
+### Known about the git path, and unchanged
+
+The tests of this decision pin what `git` does today, and some of it is
+not what one would want. None of the following was changed.
+
+- **An empty HTTP answer is a remote without refs.** Over http(s), an
+  answer `200` whose content type is not the smart one and whose body is
+  empty, or one line that does not end in a newline, is read by Git as the
+  listing of a remote that has no refs. A ref listing is then an empty
+  answer, and a pruning fetch with wildcards empties its local mirror and
+  ends with status 0. A page with a final newline, an answer of the smart
+  type that is no listing, and every other status are failures. Nothing
+  like it was found over ssh, `git://`, `file://` or a path.
+  (`git::network_tests::an_empty_http_200_is_read_by_git_as_a_remote_without_refs`,
+  `..::an_http_200_page_of_one_unended_line_is_read_by_git_as_a_remote_without_refs`.)
+- **What that leads to.** `refresh`, `plan` and `publish` fail at their
+  first fetch and change nothing
+  (`known_hazard_an_empty_http_answer_fails_refresh_plan_and_publish_as_a_missing_branch`
+  in `tests/network_failures.rs`). A cleanup run whose every request is
+  answered that way stops at its fetch of the shared branch. The checks
+  that compare a listing with something known refuse: the confirmation
+  before a deletion, the binding of a retained destination, a reservation,
+  a registry binding, a publication proof, the reviewed head of an archive,
+  the branch cleanup plan. Each is pinned by a test beside its code whose
+  name says so. These do not refuse, and are open:
+  - One empty answer to the fetch of the live branches and tags of a
+    cleanup run, with every other request answered by the remote, empties
+    the mirror the run takes its protected versions from. The run then
+    permanently deletes a version that a live branch other than the shared
+    one still names, and no later check stops it
+    (`s3_purge::tests::empty_answers::known_hazard_a_cleanup_run_deletes_a_version_a_live_branch_names_after_one_empty_tips_answer`).
+    Proposed guard: after that fetch, require the shared branch in the
+    mirror; the run has just fetched that branch from the same remote.
+  - When the claims fetch of a deletion request and every ref listing of
+    that request are answered empty, the two agree on "no claim", and the
+    request permanently deletes the copies that only a registry claim
+    keeps
+    (`native_versions::transport_tests::empty_answers::known_hazard_empty_answers_let_a_deletion_request_delete_the_copies_a_claim_keeps`;
+    shown at the deletion request, not in a whole cleanup run). With only
+    the fetch empty the request refuses. Proposed guard: a ref listing of
+    a cleanup run that does not hold the shared branch is no answer.
+  - Releasing an archive reservation or a registry binding on an empty
+    listing reports success while the claim stays on the remote, and the
+    reservation's private state file is removed. No S3 data is deleted by
+    it; the source stays blocked until the tag is removed by hand
+    (`known_hazard_an_empty_listing_makes_a_release_...` in
+    `archive_registry.rs` and `archive_reservation.rs`). Proposed guard:
+    ask for the shared branch in the same listing.
+  - Read from the code and not run: one empty listing of a task branch
+    lifts the refusal to cancel an archive attempt whose branch is pushed,
+    the refusal to discard a merged task, and a check of a task rename.
+
+  These guards are new refusals in code that decides deletions. They are
+  not part of this change and wait for a release of their own.
+- **Most network calls have no limit.** Of the 17 reads from a remote (12
+  ref listings, 5 fetches), 13 never have one, and the fetches of the
+  shared branch and of the claims have theirs only inside a cleanup run.
+  Against a peer that accepts the connection and says nothing, `refresh`
+  runs until the peer goes away
+  (`git::network_tests::without_a_limit_a_silent_peer_is_waited_for_until_it_goes_away`,
+  `refresh_waits_for_a_silent_remote_and_fails_once_it_goes_away`).
+- **The fetch of the live branches and tags of a cleanup run has neither
+  a limit nor a repeat**, unlike the two fetches beside it (read from the
+  code, `fetch_current_remote_tips`).
+- **A `git` ended by a signal is not repeated** and is not "no answer". A
+  `git://` peer that closes at once ended `git ls-remote` by `SIGPIPE` in 2
+  of 30 runs; otherwise it is a failed command
+  (`git::network_tests::a_git_peer_that_closes_at_once_is_a_failed_command_or_a_broken_pipe`).
+  `git://` is used by the end-to-end tests only.
+- **A stopped fetch can leave a kept pack.** `SIGTERM` during a fetch
+  normally leaves at most a `tmp_pack_*` file, which `git gc` removes
+  (`git::network_tests::a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads`).
+  In 1 of 19 interrupted http fetches of the prototype it left a complete
+  pack with a `.keep` file, which a later fetch did not remove. No test
+  reproduces that.
+
+### What would reopen the question
+
+In the library: an interrupt flag or a deadline in the connection and in
+the ref listing, and a timeout or a flag in every blocking read, with the
+`ssh` process ended and reaped; failure classes that do not come from
+substrings of ssh's output, with the remote's message kept; no round trip
+to the credential helpers after an ssh denial; `remote.<name>.uploadpack`,
+pruning, `transfer.fsckObjects` and `fetch.fsckObjects`, the
+`reference-transaction` hook, no `.keep` file when no ref is updated, and
+temporary files that `git gc` sweeps or none; an HTTP client without C
+code and without a second TLS stack that reads `http.proxy`,
+`http.sslCAInfo`, `http.sslCert` and `http.sslKey`, `http.cookieFile`,
+the `http.<url>.*` keys and the low-speed keys. Or in the requirements:
+giving up http(s) and owning the ssh and `git://` transports.
+
+The measurement is repeated like this. Build a small program on the
+library version in question, with its network features, that makes each
+listing and each fetch the helpers make and prints the outcome with its
+error kind; run it and `git` with the same arguments, an empty home and no
+system or global configuration, against servers on 127.0.0.1 with
+ephemeral ports, and compare outcome, output and the repository
+afterwards. The servers: a bare repository by path and by `file://`; `git
+daemon`; `git http-backend` behind an HTTP server that can ask for a
+password, speak TLS with a certificate made for the run and sit behind a
+proxy; an unprivileged `sshd` with a temporary host key and key pair;
+and a listener that can refuse, close, answer a page or garbage, cut an
+answer after a number of bytes, or stay silent in each phase. The cases:
+every fault once per transport; each configuration key named above set
+and unset; every fetch form on a healthy remote, compared ref by ref,
+with reflogs and the files left in `objects/pack`; an interrupt at a
+dozen points of a slowed transfer; and an interrupt during a stall in
+each phase, with a fixed time after which the program is given up on.
+`cargo tree` and `cargo deny` on each feature set give the cost. The
+listeners and stand-in programs of `src/git/network_faults.rs` cover the
+faults that need no real server.
+
+Not run: Linux; another Git version; a connection attempt that gets no
+answer at all; a name lookup that hangs or fails; a real credential helper
+(the keychain, the credential manager, `store`, `cache`); the ssh agent,
+`~/.ssh/config`, `ProxyJump` and `ControlMaster`; a working proxy; client
+certificates; a certificate that is not trusted, as opposed to a handshake
+that fails. For each of them the decision means that `git` keeps doing
+what it did.
+
+### The migration, closed
+
+The move to the library was made in stages. 0.8.17 answered local
+read-only queries in the process: refs, ancestry, trees, file content at a
+revision, object kinds and repository discovery. 0.8.18 added ref updates
+and creations, loose object writes, object IDs, config reads and remote
+URLs. 0.8.19 added the comparison of two trees and the replay of a
+branch's history. 0.8.20 gave the questions about ignore rules and
+attributes typed functions and one of them a library body that is tested
+and not used by default. This last stage is a decision without a release
+of its own. With `git` for good, as far as this library version goes:
+everything that touches the index or the work tree, the history walks
+other than the one replay, ref listings, attributes, the ignore queries
+about a stand-in directory, ref deletions and commits, pushes, and every
+read from a remote.
 
 ## Update observation boundary
 
