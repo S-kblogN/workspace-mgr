@@ -50,11 +50,17 @@ only differences a user can meet are the error texts named below.
   byte, a possible byte order mark other than UTF-8's, a carriage return
   at the end of the file, a blank pattern, a pattern that starts with
   `\$`, two or more asterisks in a run other than `**` between slashes or
-  the ends of the pattern, a bracket and a colon that do not spell one of
+  the ends of the pattern, 64 asterisks or more in one pattern (where the
+  library stops following them and `git` does not), a bracket and a colon that do not spell one of
   Git's twelve named sets or that follow a hyphen, and, where
-  `core.ignoreCase` is true, a backslash before an upper-case letter or at
-  the end of a pattern, a named set, and a class to which `git` and the
-  library give different bytes. `git` folds the path and holds it against
+  `core.ignoreCase` is true, a byte beyond ASCII in a pattern, a backslash
+  before an upper-case letter or at the end of a pattern, a named set,
+  and a class to which `git` and the library give different bytes. `git`
+  folds a name by the character type of the user (in a UTF-8 locale on
+  macOS the pattern `a\xc9` matches `a\xe9`), and the library folds
+  ASCII; for the same reason every question is `git`'s where
+  `core.ignoreCase` is true and `LC_ALL`, `LC_CTYPE` or `LANG` names a
+  character type that is neither the C locale nor a UTF-8 one. `git` folds the path and holds it against
   the members of a class, and against an escaped byte, as they are
   written; the library folds both sides. So `[D]` and `\D` match nothing
   for `git`, `[A-z]` matches `_` for `git` alone, and these stay with

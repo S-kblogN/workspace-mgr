@@ -85,7 +85,12 @@ one) follows the rules of a read helper, and these:
 - The comparison tests set `core.ignoreCase` and `core.excludesFile` in the
   repository of each case, so that neither the file system nor the user
   of the machine decides, and they run the walk once without the scan to
-  show that the generated patterns still reach every scan rule.
+  show that the generated patterns still reach every scan rule. They
+  expect the route of each case, so they need the C locale or a UTF-8
+  one: with another character type every query under folded case is a
+  doubt. `git` folds by that character type; run the generated
+  comparison under `LC_ALL=en_US.UTF-8` as well as under `C` before a
+  rule about bytes beyond ASCII is loosened.
 - It enters `MOVED` when it is shown equal to `git` over every shape it
   answers; the library is the default wherever it is sure, and a gain in
   time is not a condition. `ignore_rules` is in `MOVED`. The rules

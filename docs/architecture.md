@@ -765,12 +765,27 @@ to a byte order mark other than UTF-8's; a carriage return at the end of
 the file; a pattern that is empty or blank after Git's trim; a pattern
 that starts with `\$`; asterisks in a run other than `**` between slashes
 or the ends of the pattern, which Git reads differently from version 2.52
-on; a bracket and a colon that do not spell one of Git's twelve named
+on; 64 asterisks or more in one pattern (the library's `wildmatch` gives
+up 64 asterisks deep and takes the pattern for one that does not match,
+and Git's has no such limit); a bracket and a colon that do not spell one of Git's twelve named
 sets, or that follow a hyphen (inside a class the library goes on from
 them in a way of its own, whatever the case); and, where
-`core.ignoreCase` is true, a backslash before an upper-case letter or at
-the end of the pattern, a named set, and a class to which `git` and the
-library give different bytes. Git folds the path and the literal text of
+`core.ignoreCase` is true, a byte beyond ASCII in a pattern, a backslash
+before an upper-case letter or at the end of the pattern, a named set,
+and a class to which `git` and the library give different bytes. Where
+Git holds a name, the end of a pattern after one asterisk, or the literal
+start of an anchored pattern against a path, it folds with the C
+library's table for the user's character type (`LC_ALL`, `LC_CTYPE` or
+`LANG`, which this program passes on), and the library folds ASCII. On
+macOS the table of a UTF-8 locale folds the bytes from 0xc0 on as the
+letters of Latin-1: there `git` takes `a\xe9` for the pattern `a\xc9`,
+and the UTF-8 name `㉀` (e3 89 80) for the pattern `/É*` (c3 89 `*`). The
+table of a character set of one byte may bring such a byte to an ASCII
+letter (0xdd is a capital of `i` in `tr_TR.ISO8859-9`), which no scan of
+a pattern file can tell, so with `core.ignoreCase` true every call is
+`git`'s unless the character type is the C locale or a UTF-8 one; in
+those, on macOS, 54,102 pairs of an ASCII pattern and a path byte were
+folded by `git` as ASCII folds them. Git folds the path and the literal text of
 a pattern, holds the folded byte against the members of a class and
 against an escaped byte as they are written, and tries a range once more
 with the upper-case byte; the library folds both sides. An escaped
@@ -814,6 +829,13 @@ config --list` more. A query enters the default when it is shown equal to
 `git` over what it answers, not when it is shown faster: `ignore_rules`
 is among the queries the library answers by default. Linux was not
 measured.
+
+One answer of the library is known to differ from Git's and is kept: Git
+2.54 prints `(null)` for the file of a rule, or dies on a signal, when
+one call asks for a path 30 directories deep below one directory and then
+for one 60 deep below another. Asked for each path alone it names the
+file, and the library names it for both; a test holds the library to
+that. A doubt would hand the question to the call that is wrong.
 
 Known and recorded: the library reads each ignore file once
 per question, where `git` reads the `.gitignore` of a directory again

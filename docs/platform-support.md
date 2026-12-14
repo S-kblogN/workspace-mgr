@@ -104,7 +104,7 @@ check-attr`) are answered by the `git` executable, with one exception: the
 rule that decides a path of the checkout itself is found by the library
 under the default value of the variable, with the source, line and pattern
 `git check-ignore -v` prints, and by `git` wherever the library is not
-sure. One of its doubts depends on the platform:
+sure. Two of its doubts depend on the platform:
 
 - On a file system that folds case, `git init` and `git clone` set
   `core.ignoreCase` to true: macOS by default. There `git` holds the
@@ -117,6 +117,17 @@ sure. One of its doubts depends on the platform:
   manage` writes holds `[Dd]esktop.ini` and `\#*\#` and is answered by
   the library on both kinds of file system. A checkout that does not fold
   case (Linux by default) has none of these doubts; it was not measured.
+- Where `core.ignoreCase` is true, `git` folds a name with the C
+  library's table for the user's character type, and the library folds
+  ASCII. In a UTF-8 locale macOS folds the bytes from 0xc0 on as Latin-1,
+  so a pattern file with a byte beyond ASCII among its patterns (a name
+  in Chinese, an accented letter) is left to `git` there; a comment may
+  hold any byte, and so may a path. With a character type that is
+  neither the C locale nor a UTF-8 one (`LC_ALL`, `LC_CTYPE` or `LANG`
+  names `tr_TR.ISO8859-9`, `zh_CN.GBK` or a locale without a character
+  set) every such question is left to `git`. The C library of Linux was
+  not examined; a checkout there has `core.ignoreCase` false unless
+  someone set it.
 
 The body and what is known to differ from `git` are described under
 [Ignore rules resolved in the process](architecture.md#ignore-rules-resolved-in-the-process).
