@@ -546,15 +546,18 @@ a rule of the task; `tests/git_backends.rs`, run with `--nocapture`):
 
 Without hidden content the same commands start 123, 210, 245, 82, 50, 86
 and 350 processes with `git` and 64, 108, 114, 29, 22, 29 and 146 by
-default, as in 0.8.19; a plan or a publication over hidden content starts
-three `git check-ignore`, two `status` and one `ls-files` more than one
-without. The columns with the library asked first differ from the
-default by the one or two `rev-list --objects`, which the library has a
-body for as well (see above), and by the ignore questions: where case is
-folded none is saved, and a rename or an archive starts one `git config
---list` more; where it is not, a plan and a publication start three
-`check-ignore` fewer, a rename and an archive two fewer and that one
-`config --list` more. The second setting was made with `core.ignoreCase =
+default, as in 0.8.19; a plan or a publication of the task over hidden
+content starts three `git check-ignore`, two `status` and one `ls-files`
+more than one without, and the publication of the archive four, two and
+two. The columns with the library asked first differ from the default by
+the `rev-list --objects` of the listings (one in a plan, two in a first
+publication and in the publication of the archive, four in a second
+publication), which the library has a body for as well (see above), and
+by the ignore questions: where case is folded none is saved, and a rename
+or an archive starts one `git config --list` more; where it is not, a
+plan and a publication of the task start three `check-ignore` fewer, the
+publication of the archive four, a rename and an archive two fewer and
+that one `config --list` more. The second setting was made with `core.ignoreCase =
 false` on macOS; no Linux machine was measured. A refresh asks for no
 ignore rule (the refresh of 1,205 paths starts 32 processes by default
 and 87 with `git`, as before). The discard preview with its purge plan

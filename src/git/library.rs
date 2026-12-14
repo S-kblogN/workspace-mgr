@@ -3664,12 +3664,15 @@ impl Repo {
             None => None,
         };
         // `git` prints this name for the file of a repository whose `.git`
-        // is a directory, and another one otherwise.
+        // is a directory that names no other common directory, and another
+        // one otherwise.
         let mut exclude_named = None;
         let mut named = |rule: &IgnoreRule| -> Answer<()> {
             match rule.0 != EXCLUDE
-                || *exclude_named.get_or_insert_with(|| root.join(".git").is_dir())
-            {
+                || *exclude_named.get_or_insert_with(|| {
+                    root.join(".git").is_dir()
+                        && matches!(root.join(".git/commondir").try_exists(), Ok(false))
+                }) {
                 true => Ok(()),
                 false => doubt(EXCLUDE_NAME),
             }

@@ -1213,6 +1213,22 @@ fn the_settings_of_an_ignore_query_are_read_as_git_reads_them() {
         found("/xdg//git/ignore")
     );
     assert_eq!(global(&[], None, os("../xdg")), found("../xdg/git/ignore"));
+    // One leading `./` and the slashes after it are dropped, as `git`
+    // drops them from a name it builds.
+    for (home, xdg, path) in [
+        (None, os("./xdg"), "xdg/git/ignore"),
+        (None, os(".//xdg"), "xdg/git/ignore"),
+        (None, os("././xdg"), "./xdg/git/ignore"),
+        (None, os("xdg/./"), "xdg/.//git/ignore"),
+        (None, os("./"), "git/ignore"),
+        (None, os("."), "git/ignore"),
+        (os("./h"), None, "h/.config/git/ignore"),
+        (os("."), None, ".config/git/ignore"),
+        (os("./"), None, ".config/git/ignore"),
+        (os(".h"), None, ".h/.config/git/ignore"),
+    ] {
+        assert_eq!(global(&[], home, xdg), found(path), "{home:?} {xdg:?}");
+    }
     assert_eq!(
         global(&[], os("/h"), os("")),
         found("/h/.config/git/ignore")
@@ -1245,6 +1261,8 @@ fn the_settings_of_an_ignore_query_are_read_as_git_reads_them() {
     assert_eq!(global(&tilde, os("/h/"), None), found("/h//gl"));
     assert_eq!(global(&tilde, os("/t//home"), None), found("/t//home/gl"));
     assert_eq!(global(&tilde, os("../home"), None), found("../home/gl"));
+    assert_eq!(global(&tilde, os("./h"), None), found("./h/gl"));
+    assert_eq!(global(&tilde, os("."), None), found("./gl"));
     assert_eq!(global(&[Some(b"~//gl")], os("/h"), None), found("/h//gl"));
     assert_eq!(global(&tilde, None, os("/xdg")), Err(EXCLUDES_FILE));
     assert_eq!(global(&tilde, os(""), os("/xdg")), Err(EXCLUDES_FILE));

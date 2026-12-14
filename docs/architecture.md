@@ -742,6 +742,8 @@ library's pattern lists and its `wildmatch`:
   names, or `$XDG_CONFIG_HOME/git/ignore`, or `$HOME/.config/git/ignore`.
   `core.ignoreCase` and `core.excludesFile` come from Git's configuration
   listing, `HOME` and `XDG_CONFIG_HOME` from the environment at each call.
+  A default built from them loses one leading `./` in its name, as Git
+  prints it; a configured name is printed as it stands.
 - Each leading directory of a path is asked first, as a directory, from
   the outside in. One that a rule excludes decides for everything below
   it, and no file below it is read; one that a negated rule matches does
@@ -777,7 +779,8 @@ not a file (Git dies); when a file is larger than 1 MiB or cannot be
 read; when `core.excludesFile` is empty, has no value, or starts with `:`,
 `%(` or `~` other than `~/`; when `HOME` is needed and unset, empty or not
 text; and when a rule of `info/exclude` decides in a checkout whose `.git`
-is a file, where Git prints that source under a name of its own. On a
+is a file, or a directory with a `commondir` file, where Git prints that
+source under a name of its own. On a
 platform other than Unix every call is `git`'s. The cases of
 [Queries answered in the process](#queries-answered-in-the-process) apply
 as well, among them a `GIT_` variable off the short list, an include in
@@ -793,7 +796,7 @@ and a rename or an archive over ignored directories started one `git
 config --list` it does not start now. Where case is not folded the
 library answers under these rules, in 0.2 to 0.5 ms instead of 6 to 7 ms,
 and a plan or a publication over ignored content starts three processes
-fewer; that was measured with `core.ignoreCase = false` on macOS and not
+fewer (four for the publication of an archive); that was measured with `core.ignoreCase = false` on macOS and not
 on Linux. A gain on one platform and a small loss on the other is not
 what a query moves for, so `ignore_rules` is not among the queries the
 library answers by default. The scan would have to tell `[Dd]` (which

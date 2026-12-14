@@ -114,7 +114,7 @@ case it answers; it is tested and not used, for a reason of the platforms:
   therefore come back to `git`, half a millisecond later than now, and no
   process would be saved; only a checkout that does not fold case (Linux
   by default) would gain three processes in a plan or a publication over
-  ignored content.
+  ignored content, and four in the publication of an archive.
 
 The body and what is known to differ from `git` are described under
 [Ignore rules resolved in the process](architecture.md#ignore-rules-resolved-in-the-process).

@@ -626,6 +626,40 @@ fn the_shape_of_the_repository_decides_who_answers() {
             "a separate directory",
         );
 
+        // A `.git` directory that names another common directory, which
+        // `git` itself writes only for a linked work tree, and a link to
+        // such a directory.
+        let (out, main) = ground.place();
+        fill(&main, &main.root.join(".git"));
+        let other = GitRepo::at(out.join("other"));
+        let own = other.root.join(".git");
+        fs::create_dir_all(own.join("objects")).unwrap();
+        fs::create_dir(own.join("refs")).unwrap();
+        fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let name = text(main.root.file_name().unwrap().as_ref()).to_owned();
+        fs::write(own.join("commondir"), format!("../../{name}/.git\n")).unwrap();
+        fs::write(other.root.join(".gitignore"), "x\n").unwrap();
+        let through = GitRepo::at(out.join("through"));
+        fs::create_dir(&through.root).unwrap();
+        symlink(&own, through.root.join(".git")).unwrap();
+        fs::write(through.root.join(".gitignore"), "x\n").unwrap();
+        let source = format!("{}/.git/info/exclude", text(&main.root));
+        let named: (&[u8], Rule) = (b"inf", Some((&source, 1, b"inf")));
+        for (repo, label) in [
+            (&other, "a common directory elsewhere"),
+            (&through, "a link to a directory with a common directory"),
+        ] {
+            ask(repo, LIBRARY, &[local, none], label);
+            ask(repo, by_git, &[local, named, none], label);
+            ask(repo, by_git, &[(b"d/inf", named.1)], label);
+        }
+        ask(
+            &main,
+            LIBRARY,
+            &[local, none, shared],
+            "its common directory",
+        );
+
         // No work tree at all.
         let bare = GitRepo::at(out.join("bare.git"));
         fs::create_dir(&bare.root).unwrap();
@@ -818,6 +852,16 @@ pub(super) fn furnish(lab: &Lab, base: &Path) {
             }
         }
     }
+
+    // Below the roots, for a home that starts with `./`.
+    for name in [
+        "xdg/git/ignore",
+        "h/.config/git/ignore",
+        ".config/git/ignore",
+    ] {
+        write(&format!("../ignored-plain/{name}"), "xdgrule\n");
+    }
+    write("../ignored-tilde/h/gl", "tild\n");
 }
 
 #[test]
@@ -826,7 +870,7 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
         return;
     }
     let name = "the_home_and_the_variables_are_read_as_git_reads_them";
-    let cases: [(&str, Variables); 27] = [
+    let cases: [(&str, Variables); 35] = [
         // `core.excludesFile = ~/gl`.
         ("tilde", |stage| vec![("HOME", stage.path("ignored/home"))]),
         ("tilde-slash", |stage| {
@@ -838,6 +882,7 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
         ("tilde-link", |stage| {
             vec![("HOME", stage.path("ignored/link"))]
         }),
+        ("tilde-dot", |_| vec![("HOME", "./h".to_owned())]),
         ("tilde-unset", |_| vec![("HOME", UNSET.to_owned())]),
         ("tilde-empty", |_| vec![("HOME", String::new())]),
         // No `core.excludesFile`.
@@ -849,6 +894,16 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
         }),
         ("xdg-relative", |_| {
             vec![("XDG_CONFIG_HOME", "../ignored/xdg".to_owned())]
+        }),
+        ("xdg-dot", |_| vec![("XDG_CONFIG_HOME", "./xdg".to_owned())]),
+        ("xdg-dot-slashes", |_| {
+            vec![("XDG_CONFIG_HOME", ".//xdg".to_owned())]
+        }),
+        ("xdg-dot-twice", |_| {
+            vec![("XDG_CONFIG_HOME", "././xdg".to_owned())]
+        }),
+        ("xdg-dot-inside", |_| {
+            vec![("XDG_CONFIG_HOME", "xdg/./".to_owned())]
         }),
         ("xdg-empty", |stage| {
             vec![
@@ -872,6 +927,24 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
             vec![
                 ("XDG_CONFIG_HOME", UNSET.to_owned()),
                 ("HOME", stage.path("ignored/home") + "/"),
+            ]
+        }),
+        ("home-dot", |_| {
+            vec![
+                ("XDG_CONFIG_HOME", UNSET.to_owned()),
+                ("HOME", "./h".to_owned()),
+            ]
+        }),
+        ("home-point", |_| {
+            vec![
+                ("XDG_CONFIG_HOME", UNSET.to_owned()),
+                ("HOME", ".".to_owned()),
+            ]
+        }),
+        ("home-point-slash", |_| {
+            vec![
+                ("XDG_CONFIG_HOME", UNSET.to_owned()),
+                ("HOME", "./".to_owned()),
             ]
         }),
         ("xdg-missing", |stage| {
@@ -939,57 +1012,72 @@ fn the_home_and_the_variables_are_read_as_git_reads_them() {
     let environment = Expect::Git(ENVIRONMENT);
     // The repository, who answers, the file that holds `tild` and the
     // one that holds `xdgrule`.
-    let (repo, route, tilde, xdg): (&str, Expect, Option<String>, Option<String>) =
-        match case.as_str() {
-            "tilde" => ("tilde", LIBRARY, Some(at("home/gl")), None),
-            "tilde-slash" => ("tilde", LIBRARY, Some(at("home//gl")), None),
-            "tilde-relative" => ("tilde", LIBRARY, Some("../ignored/home/gl".into()), None),
-            "tilde-link" => ("tilde", LIBRARY, Some(at("link/gl")), None),
-            "tilde-unset" => {
-                let repo = stage.repo("ignored-tilde");
-                let route = Expect::Git(EXCLUDES_FILE);
-                fails(&repo, route, &[b"tild"], "failed to expand user dir", &case);
-                return;
-            }
-            "xdg-directory" => {
-                let repo = stage.repo("ignored-plain");
-                let says = format!("cannot use {} as an exclude file", at("odd/git/ignore"));
-                fails(&repo, Expect::Git(ODD_EXCLUDE), &[b"tild"], &says, &case);
-                return;
-            }
-            // `git` then reads `/.config/git/ignore`, which this test
-            // cannot write: the pattern no such file would hold is not
-            // asked for.
-            "home-empty" => {
-                let repo = stage.repo("ignored-plain");
-                let rows: [(&[u8], Rule); 2] = [
-                    (b"local", Some((".gitignore", 1, b"local"))),
-                    (b"none", None),
-                ];
-                ask(&repo, Expect::Git(EMPTY_HOME), &rows, &case);
-                return;
-            }
-            "tilde-empty" => ("tilde", Expect::Git(EXCLUDES_FILE), None, None),
-            "xdg" | "xdg-alone" => ("plain", LIBRARY, None, Some(at("xdg/git/ignore"))),
-            "xdg-slash" => ("plain", LIBRARY, None, Some(at("xdg//git/ignore"))),
-            "xdg-relative" => {
-                let source = "../ignored/xdg/git/ignore".to_owned();
-                ("plain", LIBRARY, None, Some(source))
-            }
-            "xdg-empty" | "home" => {
-                let source = at("home/.config/git/ignore");
-                ("plain", LIBRARY, None, Some(source))
-            }
-            "home-slash" => {
-                let source = at("home//.config/git/ignore");
-                ("plain", LIBRARY, None, Some(source))
-            }
-            "neither" | "xdg-missing" => ("plain", LIBRARY, None, None),
-            "configured" => ("unset", LIBRARY, Some(at("home/gl")), None),
-            "including" => ("unset", Expect::Git(INCLUDES), Some(at("home/gl")), None),
-            "config-count" | "config-global" => ("plain", environment, Some(at("home/gl")), None),
-            _ => ("plain", environment, None, None),
-        };
+    let (repo, route, tilde, xdg): (&str, Expect, Option<String>, Option<String>) = match case
+        .as_str()
+    {
+        "tilde" => ("tilde", LIBRARY, Some(at("home/gl")), None),
+        "tilde-slash" => ("tilde", LIBRARY, Some(at("home//gl")), None),
+        "tilde-relative" => ("tilde", LIBRARY, Some("../ignored/home/gl".into()), None),
+        "tilde-link" => ("tilde", LIBRARY, Some(at("link/gl")), None),
+        "tilde-unset" => {
+            let repo = stage.repo("ignored-tilde");
+            let route = Expect::Git(EXCLUDES_FILE);
+            fails(&repo, route, &[b"tild"], "failed to expand user dir", &case);
+            return;
+        }
+        "xdg-directory" => {
+            let repo = stage.repo("ignored-plain");
+            let says = format!("cannot use {} as an exclude file", at("odd/git/ignore"));
+            fails(&repo, Expect::Git(ODD_EXCLUDE), &[b"tild"], &says, &case);
+            return;
+        }
+        // `git` then reads `/.config/git/ignore`, which this test
+        // cannot write: the pattern no such file would hold is not
+        // asked for.
+        "home-empty" => {
+            let repo = stage.repo("ignored-plain");
+            let rows: [(&[u8], Rule); 2] = [
+                (b"local", Some((".gitignore", 1, b"local"))),
+                (b"none", None),
+            ];
+            ask(&repo, Expect::Git(EMPTY_HOME), &rows, &case);
+            return;
+        }
+        "tilde-empty" => ("tilde", Expect::Git(EXCLUDES_FILE), None, None),
+        "xdg" | "xdg-alone" => ("plain", LIBRARY, None, Some(at("xdg/git/ignore"))),
+        "xdg-slash" => ("plain", LIBRARY, None, Some(at("xdg//git/ignore"))),
+        "xdg-relative" => {
+            let source = "../ignored/xdg/git/ignore".to_owned();
+            ("plain", LIBRARY, None, Some(source))
+        }
+        // `git` drops one leading `./` with the slashes after it
+        // from the default it builds, and nothing from `~/`.
+        "tilde-dot" => ("tilde", LIBRARY, Some("./h/gl".into()), None),
+        "xdg-dot" | "xdg-dot-slashes" => ("plain", LIBRARY, None, Some("xdg/git/ignore".into())),
+        "xdg-dot-twice" => ("plain", LIBRARY, None, Some("./xdg/git/ignore".into())),
+        "xdg-dot-inside" => ("plain", LIBRARY, None, Some("xdg/.//git/ignore".into())),
+        "home-dot" => {
+            let source = "h/.config/git/ignore".to_owned();
+            ("plain", LIBRARY, None, Some(source))
+        }
+        "home-point" | "home-point-slash" => {
+            let source = ".config/git/ignore".to_owned();
+            ("plain", LIBRARY, None, Some(source))
+        }
+        "xdg-empty" | "home" => {
+            let source = at("home/.config/git/ignore");
+            ("plain", LIBRARY, None, Some(source))
+        }
+        "home-slash" => {
+            let source = at("home//.config/git/ignore");
+            ("plain", LIBRARY, None, Some(source))
+        }
+        "neither" | "xdg-missing" => ("plain", LIBRARY, None, None),
+        "configured" => ("unset", LIBRARY, Some(at("home/gl")), None),
+        "including" => ("unset", Expect::Git(INCLUDES), Some(at("home/gl")), None),
+        "config-count" | "config-global" => ("plain", environment, Some(at("home/gl")), None),
+        _ => ("plain", environment, None, None),
+    };
     let repo = stage.repo(&format!("ignored-{repo}"));
     let tilde: Rule = tilde
         .as_deref()

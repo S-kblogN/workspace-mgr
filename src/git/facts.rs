@@ -531,8 +531,16 @@ impl Facts {
                 (None, Some(base)) => Some((base, "/.config/git/ignore")),
                 (None, None) => None,
             }
+            // `git` drops one leading `./` and the slashes after it from
+            // the name it builds, and none from a name that is configured.
             .map(|(base, rest)| match base.to_str() {
-                Some(base) => Ok(format!("{base}{rest}")),
+                Some(base) => {
+                    let joined = format!("{base}{rest}");
+                    Ok(match joined.strip_prefix("./") {
+                        Some(cleaned) => cleaned.trim_start_matches('/').to_owned(),
+                        None => joined,
+                    })
+                }
                 None => doubt(HOME_NOT_TEXT),
             })
             .transpose()?,

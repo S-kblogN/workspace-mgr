@@ -11,8 +11,9 @@ Questions about ignore rules and attributes now go through typed functions,
 and the rule that decides a path has a second body that finds it inside
 the process by Git's own walk over the ignore files. That body is tested
 against `git` and is not used: the `git` executable answers every such
-question as before, and no command behaves differently or starts fewer
-processes than in 0.8.19.
+question as before, and no command starts fewer processes than in
+0.8.19. The only differences a user can meet are the error texts named
+below.
 
 ### Changed
 
@@ -20,7 +21,18 @@ processes than in 0.8.19.
   `GitRepo` with the argument list it had (`ignore_rules`,
   `shadow_ignore_rules`, `shadow_ignored`, `ignores_unindexed`,
   `ignores_untracked`, `filter_attribute`), and the test that scans the
-  other source files for raw query commands covers both commands.
+  other source files for raw query commands covers both commands. Two
+  argument lists changed: the query of `plan` and `publish` for hidden
+  content and the query for ignored directories around nested
+  repositories now also pass `--non-matching`, and the former no longer
+  sets `GIT_INDEX_FILE` to the private index, which `--no-index` never
+  read. The answers are tested to be equal.
+- An answer of Git with a missing or misplaced record is now an error in
+  those two queries as well; they used to stop reading at the first short
+  record. The texts `Git returned an incomplete nested ignore inventory`
+  and `Git returned a mismatched nested ignore path` now read `Git
+  returned an incomplete ignore inventory` and `Git returned a mismatched
+  ignore path`.
 - `ignore_rules` (`git check-ignore -v -z --non-matching --no-index
   --stdin` on the checkout itself: the rule, its file and its line for
   each path, asked by `plan` and `publish` for the content their scopes
@@ -35,13 +47,16 @@ processes than in 0.8.19.
   bytes of each ignore file and leaves the question to `git` on a NUL
   byte, a possible byte order mark other than UTF-8's, a carriage return
   at the end of the file, a blank pattern, a pattern that starts with
-  `\$`, asterisks other than `**` between slashes, and, where
-  `core.ignoreCase` is true, any backslash escape and any class with an
-  upper-case letter, a named class or an unusual range. It also leaves to
+  `\$`, two or more asterisks in a run other than `**` between slashes or
+  the ends of the pattern, and, where `core.ignoreCase` is true, any
+  backslash escape and any class with an upper-case letter, a named class
+  or an unusual range. It also leaves to
   `git`: a path that is empty, has `.` or `..` in it, lies beyond a
   symbolic link or is very long; an ignore file that is a symbolic link,
   not a file, unreadable or larger than 1 MiB; a `core.excludesFile` that
-  is not a plain path; and the cases of 0.8.17 to 0.8.19.
+  is not a plain path; an `info/exclude` that decides in a repository
+  whose `.git` is not a directory or names another common directory; and
+  the cases of 0.8.17 to 0.8.19.
 - `git` still answers this question by default. The root ignore file
   `workspace-mgr manage` writes holds `[Dd]esktop.ini` and `\#*\#`, and on
   a file system that folds case (macOS by default) `git init` sets
@@ -51,8 +66,9 @@ processes than in 0.8.19.
   started one `git config --list` more. With `core.ignoreCase = false` it
   answered in 0.2 to 0.3 ms instead of 7 ms for up to 50 paths and 1.1 ms
   instead of 20 ms for 1,000 paths, and a plan or a publication over
-  ignored content started three Git processes fewer (66 instead of 69
-  with the library asked first for a plan; Apple M4, Git 2.54.0). Linux
+  ignored content started three Git processes fewer, and the publication
+  of an archive four (66 instead of 69 with the library asked first for a
+  plan; Apple M4, Git 2.54.0). Linux
   was not measured. The body becomes the default once the scan tells the
   two shapes of the product's rules apart from the ones that do differ.
 - Still always `git`, with no library body: the ignore questions about a

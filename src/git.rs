@@ -6252,12 +6252,41 @@ mod tests {
             }
         }
 
+        /// Runs a shadow test in a home without an ignore file and in one
+        /// whose file matches the names of the fixture, as the file of
+        /// whoever runs the tests may; true in those two processes.
+        fn in_both_homes(name: &str) -> bool {
+            if std::env::var_os(MARK).is_some() {
+                return true;
+            }
+            let greedy = tempfile::tempdir().unwrap();
+            let file = greedy.path().join(".config/git/ignore");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "*.txt\n*.only-real\n").unwrap();
+            let greedy = [
+                ("HOME", greedy.path().to_str().unwrap()),
+                ("XDG_CONFIG_HOME", UNSET),
+            ];
+            rerun_apart_with(module_path!(), name, &[&[], &greedy])
+        }
+
+        /// Whether no file of a user can decide a path: the excludes file
+        /// is set, or the home is an empty one of [`rerun_apart_with`].
+        fn no_user_file(setting: Option<&str>) -> bool {
+            setting.is_some()
+                || std::env::var_os("HOME")
+                    .is_some_and(|home| Path::new(&home).join(TEST_HOME).exists())
+        }
+
         fn pattern_of(rule: &Option<DecidingRule>) -> Option<&[u8]> {
             rule.as_ref().map(|rule| rule.pattern.as_slice())
         }
 
         #[test]
         fn shadow_ignore_rules_asks_as_the_move_validation_did() {
+            if !in_both_homes("shadow_ignore_rules_asks_as_the_move_validation_did") {
+                return;
+            }
             for format in FORMATS {
                 let stage = Stage::new(format);
                 let shadow = shadow(&stage);
@@ -6303,8 +6332,10 @@ mod tests {
                     // decide, and the real checkout's own ignore file does not.
                     assert_eq!(rules[0], rule(b".gitignore", 1, b"*.tmp"));
                     assert_eq!(rules[1], rule(b".gitignore", 2, b"!keep.tmp"));
-                    assert_eq!(rules[2], None);
-                    assert_eq!(rules[6], None);
+                    if no_user_file(setting.as_deref()) {
+                        assert_eq!(rules[2], None);
+                        assert_eq!(rules[6], None);
+                    }
                     assert_eq!(pattern_of(&rules[7]), Some(&b"excluded.txt"[..]));
                     assert_eq!(rules[8], rule(b".gitignore", 1, b"*.tmp"));
                     match setting.as_deref() {
@@ -6341,6 +6372,9 @@ mod tests {
 
         #[test]
         fn shadow_ignored_asks_as_the_storage_validation_did() {
+            if !in_both_homes("shadow_ignored_asks_as_the_storage_validation_did") {
+                return;
+            }
             for format in FORMATS {
                 let stage = Stage::new(format);
                 let shadow = shadow(&stage);
@@ -6383,7 +6417,10 @@ mod tests {
                         )
                         .unwrap();
                         let whole = asked.len() == paths.len();
-                        assert_eq!(before.code, i32::from(!whole), "{before:?}");
+                        let ours = no_user_file(setting.as_deref());
+                        if ours || whole {
+                            assert_eq!(before.code, i32::from(!whole), "{before:?}");
+                        }
                         assert_eq!(ignored.is_empty(), before.code == 1);
                         // The refusal shows the paths joined like this.
                         assert_eq!(
@@ -6396,8 +6433,10 @@ mod tests {
                         }
                         let named = |path: &str| ignored.iter().any(|ignored| ignored == path);
                         assert!(named("a.tmp") && named("excluded.txt") && named("sub/deep.tmp"));
-                        assert!(!named("keep.tmp") && !named("plain.txt"));
-                        assert!(!named("x.only-real"));
+                        assert!(!named("keep.tmp"));
+                        if ours {
+                            assert!(!named("plain.txt") && !named("x.only-real"));
+                        }
                         match setting.as_deref() {
                             Some("relative-ignore") => {
                                 // Read below the real checkout, unlike the
