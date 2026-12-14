@@ -643,7 +643,7 @@ impl Compared {
                 _ => [
                     moved(DEFAULT_COMPARES_TREES, &first(diff_tree), diff_tree),
                     moved(DEFAULT_NAMES_PATHS, &left.to_vec(), names),
-                    listing.to_vec(),
+                    moved(DEFAULT_LISTS_OBJECTS, &none, listing),
                     moved(DEFAULT_SHOWS_HISTORIES, &none, history),
                 ],
             };
@@ -661,6 +661,7 @@ impl Compared {
 const DEFAULT_COMPARES_TREES: bool = true;
 const DEFAULT_NAMES_PATHS: bool = true;
 const DEFAULT_SHOWS_HISTORIES: bool = true;
+const DEFAULT_LISTS_OBJECTS: bool = true;
 /// Whether the library names the rule that decides a path for such a user.
 /// It does, under the root ignore file of the product as well, whether
 /// case is folded or not.

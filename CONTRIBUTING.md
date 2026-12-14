@@ -64,10 +64,11 @@ A helper that compares trees or walks history follows four rules as well:
   `src/git/backend_tests/generated.rs` (fixed seeds, objects loose, with a
   commit-graph and packed) and on the constructed cases of the neighbouring
   tests, with exact equality, order included. The helper enters `MOVED`
-  last, in a commit of its own, under the conditions of a write helper, and
-  only when `bench_backends` shows it faster than `git` in the cases a
-  command reaches: `new_objects` has a body and stays on `git` for that
-  reason.
+  last, in a commit of its own, under the conditions of a write helper.
+  Equality is the condition and a gain in time is not: `new_objects` is
+  slower than `git` over large trees stored as loose files
+  (`bench_backends`) and is in `MOVED`. What `bench_backends` shows goes
+  into `docs/performance.md` either way.
 
 A helper that reads rule files of the work tree (`ignore_rules` is the
 one) follows the rules of a read helper, and these:

@@ -573,10 +573,12 @@ Four questions about trees and history have a library body:
   rev-list --objects <wanted> --not <known>`). The cloud-usage measurement
   asks it twice.
 
-The first three are answered by the library in a release. `new_objects` is
-answered by `git`: its library body passes the same tests and is not faster
-where it counts (see [Performance](performance.md#measurements)), so it
-runs only in tests and under the test-only backend value `library`.
+All four are answered by the library in a release. `new_objects` is slower
+than `git` where a large tree is stored as loose files (see
+[Performance](performance.md#measurements)); it gives the same list there,
+and a query is the library's when it is shown equal to `git`, not when it
+is shown faster. It was the last query with a library body that only the
+tests ran.
 
 The bodies do not use the library's own tree diff, revision walk, tree
 editor or index code. Each of those differs from `git` in a way that shows

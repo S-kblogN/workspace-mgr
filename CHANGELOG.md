@@ -12,7 +12,8 @@ and the rule that decides a path is found inside the process, by Git's own
 walk over the ignore files, wherever that walk is known to give what `git`
 gives: a plan or a publication over ignored content starts three Git
 processes fewer than in 0.8.19, the publication of an archive four. The
-`git` executable answers every doubt of that walk and every other
+listing of new objects, which had a library body that only the tests ran,
+is answered by the library too. The `git` executable answers every doubt of that walk and every other
 question about ignore rules and attributes as before. Apart from that the
 only differences a user can meet are the error texts named below.
 
@@ -81,7 +82,8 @@ only differences a user can meet are the error texts named below.
   managed repository on macOS, over content that ignore rules hide, a plan
   starts 67 Git processes instead of 70, a first publication 111 instead
   of 114, a second 117 instead of 120 and the publication of an archive
-  150 instead of 154: no `git check-ignore` is left in them. A rename
+  150 instead of 154: no `git check-ignore` is left in them (and one, two,
+  four and two fewer again with the listing of new objects below). A rename
   starts 25 instead of 26 and an archive 32 instead of 33 (two
   `check-ignore` fewer, one `git config --list` more). One question about 50
   paths under those rules took 0.6 ms by the library and 17 to 21 ms by
@@ -94,6 +96,18 @@ only differences a user can meet are the error texts named below.
   patterns of every test run, in SHA-1 and SHA-256, with and without
   folded case, and 4,200 random repositories; no answer of the library
   differed.
+- `new_objects` (`git rev-list --objects <wanted> --not <known>`, asked
+  by the cloud-usage measurement of `plan` and `publish`) is answered by
+  the library by default. Its body dates from 0.8.19, gives the list
+  `git` gives on the random trees and histories of the comparison tests,
+  and was kept out because it is slower than `git` where a large tree is
+  stored as loose files (90 ms against 52 ms for 20,000 files in 2,041
+  trees; faster in the other measured cases). A query is now the
+  library's when it is shown equal to `git`, whether or not that saves
+  time, and every query with a library body is answered by the library.
+  A plan starts one Git process fewer for it, a first publication two, a
+  second four and the publication of an archive two.
+  `WORKSPACE_MGR_GIT_BACKEND=git` sends it back to `git`.
 - Still always `git`, with no library body: the ignore questions about a
   directory that stands in for the work tree (before a rename or an
   archive moves nested repositories, and before files are untracked or

@@ -204,8 +204,8 @@ enum Helper {
     Probe,
 }
 
-/// The queries the library answers by default. One that is not listed has a
-/// library body that only the tests run.
+/// The queries the library answers by default: every one that has a
+/// library body.
 const MOVED: &[Helper] = &[
     Helper::NameValidation,
     Helper::ObjectTypes,
@@ -230,6 +230,7 @@ const MOVED: &[Helper] = &[
     Helper::TreeChanges,
     Helper::ChangedPaths,
     Helper::HistoryChanges,
+    Helper::NewObjects,
     Helper::IgnoreRules,
 ];
 
@@ -892,8 +893,9 @@ impl GitRepo {
     /// or walks history is a port of Git's own rules with a bound on what
     /// it reads, doubts before it answers anything, is compared with `git`
     /// on random trees and histories, and enters `MOVED` when it is shown
-    /// to be equal to `git` (the listing of new objects is equal, slower
-    /// than `git`, and the one body that still waits). One that reads rule
+    /// to be equal to `git`, whether or not that saves time (the listing
+    /// of new objects is slower than `git` over large trees stored as
+    /// loose files, and is the library's all the same). One that reads rule
     /// files of the work tree scans their bytes for the shapes the library
     /// reads differently, doubts on each, never reads an index, and enters
     /// `MOVED` when the generated comparisons hold over every shape it
@@ -3506,11 +3508,11 @@ mod tests {
     }
 
     /// Where the trees are loose files the library lists the objects of
-    /// a large tree slower than `git rev-list` does, and nothing bounds
-    /// that case.
+    /// a large tree slower than `git rev-list` does. It gives the same
+    /// list, and what is equal is the library's.
     #[test]
-    fn the_listing_of_new_objects_stays_with_git_by_default() {
-        assert!(!MOVED.contains(&Helper::NewObjects));
+    fn the_listing_of_new_objects_is_the_library_s_by_default() {
+        assert!(MOVED.contains(&Helper::NewObjects));
     }
 
     #[test]
