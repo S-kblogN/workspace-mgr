@@ -278,10 +278,13 @@ pub fn wrong_password_helper(dir: &Path, log: &Path) -> PathBuf {
 
 /// A stand-in for `git upload-pack` that passes the first `bytes` of the
 /// answer and then keeps the connection open without sending the rest. The
+/// bytes are passed one at a time: a forwarder that waits for a full buffer
+/// (`head -c`) would hold back the short answers of the protocol and stall
+/// the exchange before the pack. The
 /// process that keeps it open writes its id to `pid`, for [`end`].
 pub fn cut_upload_pack(dir: &Path, bytes: usize, pid: &Path) -> PathBuf {
     let body = format!(
-        "git upload-pack \"$@\" | {{ head -c {bytes}; exec sh -c 'echo $$ > \"$0\"; exec sleep 60' {}; }}",
+        "git upload-pack \"$@\" | {{ dd bs=1 count={bytes} 2>/dev/null; exec sh -c 'echo $$ > \"$0\"; exec sleep 60' {}; }}",
         quoted(pid)
     );
     stand_in(dir, "cut-upload-pack", &body)
