@@ -422,7 +422,10 @@ How they work:
   object in a pack is the distance to the next object of the pack; a loose
   object is the size of its file. The empty tree has size 0 on disk, as
   Git has it built in. Replace refs are followed as Git follows them, five
-  in a row at most.
+  in a row at most. An object replaced by the empty tree is sized as the
+  built-in one too, as Git 2.54 and earlier size it; Git 2.56 sizes it as
+  the loose file of the empty tree where one is stored (`git mktree`
+  stores one), while it sizes the empty tree itself as the built-in one.
 - The writes of an index read the index file whole, change its entries
   as the Git command does, and write it whole through `<index>.lock` and
   a rename, in the format it had (2, 3 or 4; a new file in the one
