@@ -25,7 +25,7 @@ pub(super) struct Facts {
 }
 
 /// What `git` makes of a boolean value; `None` for one it refuses.
-fn boolean_of(value: Option<&[u8]>) -> Option<bool> {
+pub(super) fn boolean_of(value: Option<&[u8]>) -> Option<bool> {
     let Some(value) = value else {
         return Some(true);
     };
@@ -228,6 +228,13 @@ impl Facts {
         Some(matching.map(|entry| entry.value.as_deref()).next_back())
     }
 
+    /// The value of `key`, which is spelt as a user spells it, as it is
+    /// stored: `None` for a key that is not set or a name that is no key,
+    /// `Some(None)` for a key without a value.
+    pub(super) fn bytes(&self, key: &str) -> Option<Option<&[u8]>> {
+        self.found(key).flatten()
+    }
+
     /// The value of `key` as text; `Err` for a name that is no key.
     pub(super) fn text(&self, key: &str) -> std::result::Result<Option<String>, String> {
         let found = self.found(key).ok_or_else(|| invalid_key(key))?;
@@ -301,8 +308,19 @@ impl Facts {
     /// The local zone at this moment as `git` writes it, `+hhmm` or
     /// `-hhmm`; UTC where the zone of the machine cannot be told.
     pub(super) fn zone() -> String {
+        Self::zone_of(jiff::Timestamp::now())
+    }
+
+    /// The local zone at `seconds` after the epoch, as [`Self::zone`].
+    pub(super) fn zone_at(seconds: i64) -> String {
+        Self::zone_of(
+            jiff::Timestamp::from_second(seconds).unwrap_or_else(|_| jiff::Timestamp::now()),
+        )
+    }
+
+    fn zone_of(moment: jiff::Timestamp) -> String {
         let seconds = jiff::tz::TimeZone::try_system()
-            .map(|zone| zone.to_offset(jiff::Timestamp::now()).seconds())
+            .map(|zone| zone.to_offset(moment).seconds())
             .unwrap_or(0);
         let (sign, minutes) = (if seconds < 0 { '-' } else { '+' }, seconds.abs() / 60);
         format!("{sign}{:02}{:02}", minutes / 60, minutes % 60)
@@ -379,6 +397,26 @@ impl Facts {
             }
         }
         names
+    }
+
+    /// The names of the remotes as `git remote` lists them: every
+    /// `remote.<name>.<variable>` makes one, whatever the variable, but for
+    /// a name that begins with `/`; in byte order, each once.
+    pub(super) fn remote_names(&self) -> Vec<Vec<u8>> {
+        let mut names = std::collections::BTreeSet::new();
+        for entry in &self.entries {
+            let Some(rest) = entry.key.strip_prefix(b"remote.") else {
+                continue;
+            };
+            let Some(dot) = rest.iter().rposition(|byte| *byte == b'.') else {
+                continue;
+            };
+            let name = &rest[..dot];
+            if name.first() != Some(&b'/') {
+                names.insert(name.to_vec());
+            }
+        }
+        names.into_iter().collect()
     }
 
     /// Whether a remote of the configuration is a promisor, so that the

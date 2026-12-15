@@ -364,13 +364,7 @@ fn apply(repo: &GitRepo, config: &Config, report: &mut BranchCleanupReport) {
             let result = (|| -> Result<()> {
                 verify_live_refs(repo, config, &target, false)?;
                 repo.ensure_branch_not_checked_out(&target.branch)?;
-                repo.run([
-                    "update-ref",
-                    "--no-deref",
-                    "-d",
-                    &format!("refs/heads/{}", target.branch),
-                    &target.head_oid,
-                ])?;
+                repo.delete_ref(&format!("refs/heads/{}", target.branch), &target.head_oid)?;
                 Ok(())
             })();
             match result {
@@ -419,14 +413,7 @@ fn remove_tracking_ref(
     if repo.symbolic_target(&reference)?.is_some() {
         return Ok(());
     }
-    repo.run([
-        "update-ref",
-        "--no-deref",
-        "-d",
-        &reference,
-        &target.head_oid,
-    ])?;
-    Ok(())
+    repo.delete_ref(&reference, &target.head_oid)
 }
 
 fn local_heads(repo: &GitRepo) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {

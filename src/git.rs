@@ -337,6 +337,13 @@ pub(crate) enum ConfigForm {
     Path,
 }
 
+/// Whose identity a commit names: its author's or its committer's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Author,
+    Committer,
+}
+
 /// What a ref has to hold for an update to take place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Expected<'a> {
@@ -1107,62 +1114,20 @@ impl GitRepo {
     }
 
     /// Size and packed size of each object, one answer per requested ID in
-    /// order. A missing object is an error.
+    /// order, as `git cat-file --batch-check` gives them. A missing object
+    /// is an error.
     pub(crate) fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>> {
         if oids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut input = String::new();
         for oid in oids {
             if !is_oid(oid) {
                 return Err(Error::message(format!("invalid Git object ID {oid:?}")));
             }
-            input.push_str(oid);
-            input.push('\n');
         }
-        // This stays on the Git executable for good: the on-disk size is
-        // defined by how Git packed the object.
-        let output = self.run_bytes(
-            [
-                "cat-file",
-                "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)",
-            ],
-            Some(input.as_bytes()),
-        )?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let records = text.lines().collect::<Vec<_>>();
-        if records.len() != oids.len() {
-            return Err(Error::message(
-                "Git object size batch omitted requested objects",
-            ));
-        }
-        oids.iter()
-            .zip(records)
-            .map(|(expected, line)| {
-                let fields = line.split_whitespace().collect::<Vec<_>>();
-                match fields.as_slice() {
-                    [oid, kind, size, disk_size] if expected.eq_ignore_ascii_case(oid) => {
-                        let parse = |value: &str| {
-                            value.parse::<u64>().map_err(|_| {
-                                Error::message(format!("unexpected Git object size in {line:?}"))
-                            })
-                        };
-                        Ok(ObjectSize {
-                            oid: (*oid).to_owned(),
-                            kind: (*kind).to_owned(),
-                            size: parse(size)?,
-                            disk_size: parse(disk_size)?,
-                        })
-                    }
-                    [oid, "missing"] => Err(Error::message(format!(
-                        "Git object {oid} is missing locally"
-                    ))),
-                    _ => Err(Error::message(format!(
-                        "unexpected Git object size entry {line:?}"
-                    ))),
-                }
-            })
-            .collect()
+        // Replace refs are followed here as `git` follows them.
+        self.library(library::Purpose::Unreplaced)?
+            .object_sizes(oids)
     }
 
     /// The kind and raw body of the object stored under this ID itself,
@@ -1576,52 +1541,19 @@ impl GitRepo {
     /// The refs below `prefix`, which matches whole path components, in
     /// Git's order. A ref that Git skips because it cannot read it fails the
     /// listing: callers treat a ref that is not listed as one that does not
-    /// exist.
-    // This runs `git`: the library takes its view of the packed refs before
-    // it walks the loose ones, so a ref packed in between would be left out.
+    /// exist. Every loose ref is read before `packed-refs`, as `git` reads
+    /// them, so that a ref packed meanwhile is not left out.
     pub(crate) fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
-        let mut format = "--format=%(refname)%00%(objectname)%00%(symref)".to_owned();
-        if peel_tags {
-            format.push_str("%00%(*objectname)");
-        }
-        let output = self.run_unchecked(["for-each-ref", &format, prefix])?;
-        if !output.success() {
-            return Err(Error::message(command_detail(
-                &output.stderr,
-                &format!("failed to list refs under {prefix}"),
-            )));
-        }
-        if let Some(skipped) = skipped_ref_warning(&output.stderr) {
-            return Err(Error::message(format!(
-                "failed to list refs under {prefix}: {skipped}"
-            )));
-        }
-        let expected = if peel_tags { 4 } else { 3 };
-        let optional = |field: &str| (!field.is_empty()).then(|| field.to_owned());
-        output
-            .stdout
-            .lines()
-            .map(|line| {
-                let fields = line.split('\0').collect::<Vec<_>>();
-                if fields.len() != expected || !is_oid(fields[1]) {
-                    return Err(Error::message(format!(
-                        "invalid ref listing under {prefix}"
-                    )));
-                }
-                let peeled = fields.get(3).copied().and_then(optional);
-                if peeled.as_deref().is_some_and(|oid| !is_oid(oid)) {
-                    return Err(Error::message(format!(
-                        "invalid ref listing under {prefix}"
-                    )));
-                }
-                Ok(RefEntry {
-                    name: fields[0].to_owned(),
-                    oid: fields[1].to_owned(),
-                    symbolic_target: optional(fields[2]),
-                    peeled,
-                })
-            })
-            .collect()
+        self.library(library::Purpose::Replaced)?
+            .refs_under(prefix, peel_tags)
+    }
+
+    /// Deletes the ref `name` where it holds `expected`, as `git update-ref
+    /// --no-deref -d <name> <expected>` does. A symbolic ref and the branch
+    /// `HEAD` names are refused.
+    pub(crate) fn delete_ref(&self, name: &str, expected: &str) -> Result<()> {
+        self.library(library::Purpose::Replaced)?
+            .delete_ref(name, expected)
     }
 
     /// Whether commit `ancestor` is reachable from commit `descendant`; a
@@ -1762,10 +1694,46 @@ impl GitRepo {
         Ok(!recorded.stdout.trim().is_empty())
     }
 
-    /// The message of a commit. Stays on `git`: `%B` follows Git's rules
-    /// for the output encoding.
+    /// The message of a commit as `git show -s --format=%B` prints it.
     pub(crate) fn commit_message(&self, oid: &str) -> Result<String> {
-        Ok(self.run(["show", "-s", "--format=%B", oid])?.stdout)
+        let message = self
+            .library(library::Purpose::Replaced)?
+            .commit_message(oid)?;
+        Ok(String::from_utf8_lossy(&message).into_owned())
+    }
+
+    /// The identity `git var GIT_AUTHOR_IDENT` or `GIT_COMMITTER_IDENT`
+    /// prints, dated now, or `git`'s reason to give none.
+    pub(crate) fn identity(&self, role: Role) -> Result<std::result::Result<String, String>> {
+        // No object is read.
+        let repo = self.library(library::Purpose::Unreplaced)?;
+        Ok(repo
+            .identity_now(role)?
+            .map(|identity| String::from_utf8_lossy(&identity).into_owned()))
+    }
+
+    /// Writes the commit `git commit-tree <tree> -p <parent>...` writes for
+    /// `message` and gives its id.
+    pub(crate) fn commit_tree(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+    ) -> Result<String> {
+        self.library(library::Purpose::Replaced)?
+            .commit_tree(tree, parents, message.as_bytes())
+    }
+
+    /// The names of the remotes, as `git remote` lists them.
+    pub(crate) fn remote_names(&self) -> Result<Vec<String>> {
+        // No object is read.
+        let repo = self.library(library::Purpose::Unreplaced)?;
+        Ok(repo
+            .facts()
+            .remote_names()
+            .into_iter()
+            .map(|name| String::from_utf8_lossy(&name).into_owned())
+            .collect())
     }
 
     /// For each path, in order, the rule that decides it in this checkout,
@@ -2482,24 +2450,6 @@ fn present_paths(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
 
 pub(crate) fn is_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn command_detail(stderr: &str, fallback: &str) -> String {
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        fallback.to_owned()
-    } else {
-        detail.to_owned()
-    }
-}
-
-/// The line in which Git says that it left out a ref it could not use
-/// (`ignoring broken ref`, `ignoring dangling symref`, `ignoring ref with
-/// broken name`). The wording is stable because Git runs with `LC_MESSAGES=C`.
-fn skipped_ref_warning(stderr: &str) -> Option<&str> {
-    stderr
-        .lines()
-        .find(|line| line.starts_with("warning: ignoring "))
 }
 
 #[cfg(test)]
@@ -3266,9 +3216,17 @@ mod tests {
                         "refs/",
                         "refs/hea",
                     ] {
+                        // Before Git 2.44, `%(*objectname)` peels a tag of a
+                        // tag one level only.
+                        let compared = |mut listed: Vec<RefEntry>| {
+                            if peel_tags && !super::super::backend_tests::git_at_least(2, 44) {
+                                listed.retain(|entry| entry.name != "refs/tags/v2");
+                            }
+                            listed
+                        };
                         assert_eq!(
-                            repo.refs_under(prefix, peel_tags).unwrap(),
-                            listed(repo, prefix, peel_tags),
+                            compared(repo.refs_under(prefix, peel_tags).unwrap()),
+                            compared(listed(repo, prefix, peel_tags)),
                             "{prefix}"
                         );
                     }
@@ -3299,13 +3257,9 @@ mod tests {
                     ("refs/tags/v2", &fixture.v2)
                 );
                 assert_eq!(tags[0].peeled.as_ref(), Some(&fixture.second));
-                // Git peels a tag of a tag to the commit; releases before
-                // that change stop at the inner tag.
-                let nested = tags[1].peeled.as_ref().unwrap();
-                assert!(
-                    nested == &fixture.second || nested == &fixture.v1,
-                    "{nested}"
-                );
+                // A tag of a tag is peeled to the commit, as Git 2.44 and
+                // later peel it.
+                assert_eq!(tags[1].peeled.as_ref(), Some(&fixture.second));
                 assert!(
                     repo.refs_under("refs/tags", false)
                         .unwrap()
@@ -6103,6 +6057,9 @@ mod tests {
             "\"log\"",
             "\"check-ignore\"",
             "\"check-attr\"",
+            "\"commit-tree\"",
+            "\"update-ref\"",
+            "\"var\"",
         ];
 
         /// The commands that read from a remote. They all stay on `git`;
@@ -6117,12 +6074,6 @@ mod tests {
                 "native_engine.rs",
                 "\"fetch\"",
                 "Self::Fetch { pointers } => (\"fetch\", pointers.clone())",
-            ),
-            // Reads a private index, not the object store.
-            (
-                "storage.rs",
-                "\"rev-parse\"",
-                "[\"rev-parse\", &format!(\":{}\", entry.path)]",
             ),
         ];
 
@@ -6326,12 +6277,14 @@ mod tests {
                 files.len()
             );
             let library = directory.join("git/library.rs");
+            let parts = directory.join("git/library");
             let facts = directory.join("git/facts.rs");
             assert!(files.contains(&library) && files.contains(&facts));
             let named = concat!("gix", "::");
             let found: Vec<_> = files
                 .iter()
                 .filter(|path| **path != library && **path != facts)
+                .filter(|path| !path.starts_with(&parts))
                 .filter(|path| fs::read_to_string(path).unwrap().contains(named))
                 .collect();
             assert!(found.is_empty(), "{named} outside {library:?}: {found:?}");
@@ -6343,14 +6296,19 @@ mod tests {
         /// wrote.
         #[test]
         fn the_git_library_keeps_no_repository() {
-            let library = concat!(env!("CARGO_MANIFEST_DIR"), "/src/git/library.rs");
-            let source = fs::read_to_string(library).unwrap();
-            for kept in [
-                concat!("ThreadSafe", "Repository"),
-                concat!("into", "_sync"),
-                concat!("thread", "_local!"),
-            ] {
-                assert!(!source.contains(kept), "{kept} in {library}");
+            let directory = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/git"));
+            let mut files = vec![directory.join("library.rs")];
+            sources(&directory.join("library"), &mut files);
+            assert!(files.len() > 3, "{files:?}");
+            for library in files {
+                let source = fs::read_to_string(&library).unwrap();
+                for kept in [
+                    concat!("ThreadSafe", "Repository"),
+                    concat!("into", "_sync"),
+                    concat!("thread", "_local!"),
+                ] {
+                    assert!(!source.contains(kept), "{kept} in {library:?}");
+                }
             }
         }
 
@@ -6425,6 +6383,7 @@ mod tests {
                 [
                     "src/storage.rs:2: \"cat-file\"",
                     "src/storage.rs:4: \"worktree\" \"list\"",
+                    "src/storage.rs:8: \"rev-parse\"",
                     "src/storage.rs:12: \"merge-base\"",
                     "src/storage.rs:27: \"show\"",
                     "src/storage.rs:39: \"for-each-ref\"",

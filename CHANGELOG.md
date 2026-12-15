@@ -3,6 +3,51 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.25] - 2026-12-15
+
+Commits, identities, ref listings and deletions, and the sizes of objects
+on disk are done inside the process with the `gix` library, and no longer
+start `git`.
+
+### Changed
+
+- `publish` writes its commit in the process (`git commit-tree`), with the
+  author and committer Git would write, the `encoding` header of
+  `i18n.commitEncoding` and Git's conversion of bytes that are not UTF-8.
+  The check that a publication has an identity reads it the same way
+  (`git var`), and so does `doctor`. An identity that Git would make up
+  from the account and the host, where no name or email is configured, is
+  refused as an unsupported setup: configure `user.name` and `user.email`.
+- Ref listings (`git for-each-ref`) read every loose ref before
+  `packed-refs`, as Git does, so a ref packed meanwhile is not missed.
+  Deletions of refs (`git update-ref -d`) of the archive cancellation, the
+  branch cleanup, `discard` and a failed `task new` are made under Git's
+  locks with their reflogs. Deleting the branch `HEAD` names, or a symbolic
+  ref, is refused.
+- The sizes of objects on disk (`git cat-file --batch-check`) follow the
+  order in which Git 2.54 finds a copy: each object store in turn, the
+  multi-pack index, the packs newest first and the last used first, then
+  the loose file.
+- The message of a commit (`git show -s --format=%B`), the remotes
+  (`git remote`) and the staged entries that `legacy_dvc` and the storage
+  of archives read (`git ls-files --stage`, `git rev-parse :<path>`) are
+  read in the process. A message stored or printed in another encoding
+  than UTF-8 is refused.
+- Writing an object that is stored already freshens it as Git does: the
+  pack it is found in is given the time of now, unless it is a cruft pack,
+  else its loose file, and where neither can be freshened the object is
+  written anew, so that a collection that runs meanwhile does not prune an
+  object a new commit names.
+
+### Fixed
+
+- The sizes of objects on disk pass over a pack that a repack removed
+  since the packs were listed, and list the packs anew before an object is
+  called missing, as Git does.
+- A ref deletion that failed reads `packed-refs` anew before it takes the
+  ref for gone, which a `git pack-refs` within the same second of a coarse
+  clock could otherwise make it believe.
+
 ## [0.8.24] - 2026-12-14
 
 `plan` and `publish` start fewer `git` processes. A publication lists the

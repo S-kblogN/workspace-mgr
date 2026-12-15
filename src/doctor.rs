@@ -161,14 +161,22 @@ pub fn inspect(path: &Path, selector: Option<&str>) -> Result<DoctorReport> {
             status: if branch_ok { "ok" } else { "error" }.to_owned(),
             detail: format!("current {head}, configured shared branch {expected}"),
         });
-        let identity = repo.run_unchecked(["var", "GIT_AUTHOR_IDENT"])?;
+        let identity = repo.identity(crate::git::Role::Author);
         checks.push(DoctorCheck {
             name: "publication-identity".to_owned(),
-            status: if identity.success() { "ok" } else { "error" }.to_owned(),
-            detail: if identity.success() {
-                "publication author name and email are configured".to_owned()
+            status: if matches!(identity, Ok(Ok(_))) {
+                "ok"
             } else {
-                "publication author name or email is not configured".to_owned()
+                "error"
+            }
+            .to_owned(),
+            detail: match identity {
+                Ok(Ok(_)) => "publication author name and email are configured".to_owned(),
+                Ok(Err(_)) => "publication author name or email is not configured".to_owned(),
+                // A setup that is not read, named.
+                Err(error) => {
+                    format!("publication author name or email is not configured: {error}")
+                }
             },
         });
         let remote = match repo.validate_remote_name(&config.git.remote) {
