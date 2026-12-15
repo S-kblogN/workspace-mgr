@@ -49,8 +49,9 @@ start `git`.
 - The temporary checkout of a stored revision is registered, removed and
   pruned in the process, as `git worktree` does it.
 - Refused as unsupported setups: a path of the work tree that is longer
-  from the root of the file system than the system takes, which Git reads
-  from the root of the work tree; a sparse checkout where the work tree is
+  from the root of the file system than the system takes, which Git
+  reaches from the root of the work tree, where the file may be there; a
+  sparse checkout where the work tree is
   walked, staged or given a new checkout; a repository of its own at a
   path of the index or one `git add` would record as a submodule; names
   of the index that differ only in case under `core.ignoreCase`, or a

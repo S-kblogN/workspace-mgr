@@ -22,7 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use super::adding::kept;
 use super::index_writes::Entry;
 use super::status::{DATA_CHANGED, Examination, MODE_CHANGED, TYPE_CHANGED, stat_of};
-use super::{Repo, failed, in_tree};
+use super::{Repo, failed, written_in_tree};
 use crate::error::Result;
 
 const S_IFMT: u32 = 0o170000;
@@ -44,7 +44,7 @@ struct Target {
 
 impl Target {
     fn file(&self, name: &[u8]) -> Result<PathBuf> {
-        in_tree(&self.base, name)
+        written_in_tree(&self.base, name)
     }
 
     /// `has_dirs_only_path` for the leading directories of `name`: those
