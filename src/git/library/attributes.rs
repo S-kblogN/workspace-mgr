@@ -6,7 +6,7 @@
 //! patterns of ignore files; a pattern it would match otherwise than `git`
 //! is refused, as it is in an ignore file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -287,13 +287,31 @@ pub(in crate::git) struct Attributes<'r> {
     bottom: Vec<Rc<Frame>>,
     /// `info/attributes`, above all others.
     info: Rc<Frame>,
+    /// Whether the file of the root was read into `bottom`, which `git`
+    /// does when it first looks up a path.
+    rooted: bool,
     directories: HashMap<Vec<u8>, Rc<Frame>>,
+    /// Whether the files of directories are kept as `git` keeps its stack
+    /// of them: those of the directories that do not lead to the path
+    /// looked up go, and are read again when a path below them is looked
+    /// up, for a command that changes the index it reads them from.
+    stacked: bool,
+    /// The attribute files the command took out of the index, which the
+    /// index no longer gives where the work tree has none.
+    forgotten: HashSet<Vec<u8>>,
 }
 
 impl Repo {
     /// The attributes of the paths of the checkout as `git` reads them
     /// along with the index file at `index`.
     pub(in crate::git) fn attributes(&self, index: &Path) -> Result<Attributes<'_>> {
+        self.attributes_from(Some(index))
+    }
+
+    /// [`Self::attributes`] along with the index file at `index`, or
+    /// along with none, as a `git` command that does not read the index
+    /// reads them: from the files of the work tree alone.
+    pub(super) fn attributes_from(&self, index: Option<&Path>) -> Result<Attributes<'_>> {
         let facts = self.facts();
         if facts.bytes("attr.tree").is_some() || std::env::var_os("GIT_ATTR_SOURCE").is_some() {
             return unsupported(
@@ -311,7 +329,10 @@ impl Repo {
             .as_deref()
             .map(std::ffi::OsStr::as_encoded_bytes);
         super::character_type_refusal(fold, character_type)?;
-        let index = self.read_index(index)?;
+        let index = match index {
+            Some(index) => self.read_index(index)?,
+            None => None,
+        };
         if index
             .as_ref()
             .is_some_and(|index| index.entries().iter().any(|entry| entry.mode.is_sparse()))
@@ -337,21 +358,21 @@ impl Repo {
         if let Some(file) = facts.attributes_file(home.as_deref(), xdg.as_deref())? {
             bottom.push(Rc::new(shared_file(&self.root.join(file), fold)?));
         }
-        let mut found = Attributes {
+        let info = Rc::new(shared_file(
+            &self.common_dir().join("info/attributes"),
+            fold,
+        )?);
+        Ok(Attributes {
             repo: self,
             index,
             fold,
             bottom,
-            info: Rc::new(Frame::default()),
+            info,
+            rooted: false,
             directories: HashMap::new(),
-        };
-        let root = found.own_file(b"", true)?;
-        found.bottom.push(Rc::new(root));
-        found.info = Rc::new(shared_file(
-            &self.common_dir().join("info/attributes"),
-            fold,
-        )?);
-        Ok(found)
+            stacked: false,
+            forgotten: HashSet::new(),
+        })
     }
 }
 
@@ -380,6 +401,22 @@ fn shared_file(file: &Path, fold: bool) -> Result<Frame> {
 }
 
 impl Attributes<'_> {
+    /// The index the attributes are read along with.
+    pub(super) fn index(&self) -> Option<&Arc<gix::index::File>> {
+        self.index.as_ref()
+    }
+
+    /// Keeps the files of directories as `git` keeps its stack of them.
+    pub(super) fn stack(&mut self) {
+        self.stacked = true;
+    }
+
+    /// Takes the attribute file `name` out of the index the files are read
+    /// from where the work tree has none.
+    pub(super) fn forget(&mut self, name: &[u8]) {
+        self.forgotten.insert(name.to_vec());
+    }
+
     /// The rules of the `.gitattributes` of `directory` (empty for the
     /// root): the file of the work tree, which `git` does not reach
     /// through a symbolic link, and the index's where the work tree has
@@ -427,6 +464,9 @@ impl Attributes<'_> {
         let Some(index) = &self.index else {
             return Ok(Frame::default());
         };
+        if self.forgotten.contains(name) {
+            return Ok(Frame::default());
+        }
         let entries = index.entries();
         let found = entries
             .iter()
@@ -468,6 +508,18 @@ impl Attributes<'_> {
     /// The values of the attributes `names` for `path`, a path of a file
     /// below the root.
     pub(in crate::git) fn of(&mut self, path: &[u8], names: &[&[u8]]) -> Result<Vec<Value>> {
+        if !self.rooted {
+            let root = self.own_file(b"", true)?;
+            self.bottom.push(Rc::new(root));
+            self.rooted = true;
+        }
+        if self.stacked {
+            self.directories.retain(|directory, _| {
+                path.len() > directory.len()
+                    && path.starts_with(directory)
+                    && path[directory.len()] == b'/'
+            });
+        }
         // The files from the top of `git`'s stack down.
         let mut stack = vec![self.info.clone()];
         let mut directories = Vec::new();

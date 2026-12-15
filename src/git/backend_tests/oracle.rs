@@ -7,11 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::super::library::{IgnoredFiles, StatusRequest, Untracked, UntrackedFiles};
 use super::super::{
     Changed, ConfigForm, DecidingRule, Expected, GitRepo, ListedObject, ObjectSize, RefEntry, Role,
     StagedEntry, Start, TreeChange, TreeEntry, TreeRecord, Worktree, deciding_rules, ignore_query,
     invalid_remote_name, is_oid, pathspec_batches, refuse_unsafe_remote_name,
 };
+use super::index_writes::{Decoded, decoded};
+use super::worktrees::Step;
 use crate::error::{Error, Result};
 use crate::process::{ByteOutput, CommandOutput, run_bytes, run_unchecked};
 
@@ -136,6 +139,52 @@ pub(crate) trait Queries {
         paths: &[Vec<u8>],
         names: &[&str],
     ) -> Result<Vec<Vec<Vec<u8>>>>;
+    /// Whether `git check-ignore --quiet -- <path>` hides `path`, a
+    /// failure read as no.
+    fn ignores_untracked(&self, path: &str) -> Result<bool>;
+    /// `git hash-object --filters -- <paths>`: the ids of the files of the
+    /// work tree, of their content as the repository would store it.
+    fn worktree_hashes(&self, paths: &[String]) -> Result<Vec<String>>;
+    /// `git check-attr -z filter -- <path>`: the value of `filter`.
+    fn filter_attribute(&self, path: &str) -> Result<String>;
+    /// `git ls-files [--cached] [--others [--ignored] [--directory]]
+    /// --exclude-standard -z -- <pathspecs>` with the index file `index`,
+    /// the checkout's own for none.
+    fn ls_files(
+        &self,
+        index: Option<&Path>,
+        listing: Untracked,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>>;
+    /// What `git status --short [-z] [--untracked-files=<mode>]
+    /// [--ignored[=matching]] [--no-renames] -- <pathspecs>` prints with
+    /// the index file `index`, the checkout's own for none.
+    fn status(
+        &self,
+        index: Option<&Path>,
+        request: StatusRequest,
+        pathspecs: &[String],
+    ) -> Result<Vec<u8>>;
+
+    /// `git add -A --pathspec-from-file=- --pathspec-file-nul` on a copy
+    /// of the index file `index` that keeps its time, one for each side:
+    /// the copy as it is then read back, none where there is no file, and
+    /// whether the command failed. A refusal of the program is its error.
+    fn add_all(&self, index: &Path, pathspecs: &[String]) -> Result<(Option<Decoded>, bool)>;
+
+    /// `git checkout-index --force --stdin -z` of `paths`, run on a copy
+    /// of the repository: what the work tree then holds, and whether the
+    /// command failed.
+    fn checkout_index(
+        &self,
+        index: Option<&Path>,
+        paths: &[Vec<u8>],
+        prefix: Option<&Path>,
+        ignore_skip_worktree: bool,
+    ) -> Result<(Vec<String>, bool)>;
+
+    /// `git worktree add`, `remove` or `prune` as `step` names it.
+    fn worktree(&self, step: Step<'_>) -> Result<()>;
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
         Ok(self
@@ -557,6 +606,82 @@ impl Queries for GitRepo {
             );
         }
         Ok(found)
+    }
+
+    fn ignores_untracked(&self, path: &str) -> Result<bool> {
+        GitRepo::ignores_untracked(self, path)
+    }
+
+    fn worktree_hashes(&self, paths: &[String]) -> Result<Vec<String>> {
+        // In the order asked, a path asked twice too, which the map of
+        // `filtered_worktree_hashes` would fold into one.
+        let names = paths.iter().map(String::as_bytes).collect::<Vec<_>>();
+        self.library(super::super::library::Purpose::Unreplaced)?
+            .worktree_hashes(&names)
+    }
+
+    fn filter_attribute(&self, path: &str) -> Result<String> {
+        GitRepo::filter_attribute(self, path)
+    }
+
+    fn ls_files(
+        &self,
+        index: Option<&Path>,
+        listing: Untracked,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        let index = index.map(|index| self.root.join(index));
+        self.library(super::super::library::Purpose::Unreplaced)?
+            .ls_files(index.as_deref(), listing, pathspecs)
+    }
+
+    fn status(
+        &self,
+        index: Option<&Path>,
+        request: StatusRequest,
+        pathspecs: &[String],
+    ) -> Result<Vec<u8>> {
+        GitRepo::status(self, index, request, pathspecs)
+    }
+
+    fn add_all(&self, index: &Path, pathspecs: &[String]) -> Result<(Option<Decoded>, bool)> {
+        let copy = index_copy(self, index, "program")?;
+        let failed = match GitRepo::add_all(self, &copy, pathspecs) {
+            Ok(()) => false,
+            Err(error) if error.to_string().contains(super::UNSUPPORTED) => return Err(error),
+            Err(_) => true,
+        };
+        Ok((read_back(self, &copy)?, failed))
+    }
+
+    fn checkout_index(
+        &self,
+        index: Option<&Path>,
+        paths: &[Vec<u8>],
+        prefix: Option<&Path>,
+        ignore_skip_worktree: bool,
+    ) -> Result<(Vec<String>, bool)> {
+        let twin = twin(self, "program")?;
+        let failed =
+            match GitRepo::checkout_index(&twin, index, paths, prefix, ignore_skip_worktree) {
+                Ok(()) => false,
+                Err(error) if error.to_string().contains(super::UNSUPPORTED) => {
+                    let _ = std::fs::remove_dir_all(&twin.root);
+                    return Err(error);
+                }
+                Err(_) => true,
+            };
+        Ok((described(self, &twin, index)?, failed))
+    }
+
+    fn worktree(&self, step: Step<'_>) -> Result<()> {
+        match step {
+            Step::Add(path, commit) => {
+                GitRepo::add_worktree(self, &Step::placed(path, self), commit)
+            }
+            Step::Remove(path) => GitRepo::remove_worktree(self, &Step::placed(path, self)),
+            Step::Prune => GitRepo::prune_worktrees(self),
+        }
     }
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
@@ -1072,6 +1197,149 @@ impl Queries for Oracle<'_> {
             .collect())
     }
 
+    fn ignores_untracked(&self, path: &str) -> Result<bool> {
+        let output = self.indexed(None, &["check-ignore", "--quiet", "--", path], false)?;
+        Ok(output.code == 0)
+    }
+
+    fn worktree_hashes(&self, paths: &[String]) -> Result<Vec<String>> {
+        let mut args = vec!["hash-object", "--filters", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let output = self.indexed(None, &args, true)?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn filter_attribute(&self, path: &str) -> Result<String> {
+        let output = self.indexed(None, &["check-attr", "-z", "filter", "--", path], true)?;
+        Ok(output.stdout.split(|byte| *byte == 0).nth(2).map_or_else(
+            || "unspecified".to_owned(),
+            |value| String::from_utf8_lossy(value).into_owned(),
+        ))
+    }
+
+    fn ls_files(
+        &self,
+        index: Option<&Path>,
+        listing: Untracked,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut args = vec!["ls-files"];
+        for (asked, flag) in [
+            (listing.cached, "--cached"),
+            (listing.others, "--others"),
+            (listing.ignored, "--ignored"),
+            (listing.directory, "--directory"),
+        ] {
+            if asked {
+                args.push(flag);
+            }
+        }
+        args.extend(["--exclude-standard", "-z", "--"]);
+        args.extend(pathspecs.iter().map(String::as_str));
+        let output = self.indexed(index, &args, true)?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    fn add_all(&self, index: &Path, pathspecs: &[String]) -> Result<(Option<Decoded>, bool)> {
+        let copy = index_copy(self.0, index, "git")?;
+        let mut input = Vec::new();
+        for pathspec in pathspecs {
+            input.extend_from_slice(pathspec.as_bytes());
+            input.push(0);
+        }
+        let args = ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"];
+        let output = self.indexed_fed(Some(&copy), &args, Some(&input), false)?;
+        Ok((read_back(self.0, &copy)?, output.code != 0))
+    }
+
+    fn checkout_index(
+        &self,
+        index: Option<&Path>,
+        paths: &[Vec<u8>],
+        prefix: Option<&Path>,
+        ignore_skip_worktree: bool,
+    ) -> Result<(Vec<String>, bool)> {
+        let twin = twin(self.0, "git")?;
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path);
+            input.push(0);
+        }
+        let prefix = prefix.map(|prefix| format!("--prefix={}/", prefix.display()));
+        let mut args = vec!["checkout-index", "--force", "--stdin", "-z"];
+        args.extend(prefix.as_deref());
+        if ignore_skip_worktree {
+            args.push("--ignore-skip-worktree-bits");
+        }
+        let output = Oracle(&twin).indexed_fed(index, &args, Some(&input), false)?;
+        Ok((described(self.0, &twin, index)?, output.code != 0))
+    }
+
+    fn worktree(&self, step: Step<'_>) -> Result<()> {
+        let placed = |path: &str| Step::placed(path, self.0).to_string_lossy().into_owned();
+        let args = match step {
+            Step::Add(path, commit) => vec![
+                "add".to_owned(),
+                "--quiet".to_owned(),
+                "--detach".to_owned(),
+                "--no-checkout".to_owned(),
+                placed(path),
+                commit.to_owned(),
+            ],
+            Step::Remove(path) => vec![
+                "remove".to_owned(),
+                "--force".to_owned(),
+                "--force".to_owned(),
+                placed(path),
+            ],
+            Step::Prune => vec!["prune".to_owned()],
+        };
+        let output = self
+            .0
+            .run_unchecked(std::iter::once("worktree".to_owned()).chain(args))?;
+        match output.success() {
+            true => Ok(()),
+            false => Err(Error::message(output.stderr)),
+        }
+    }
+
+    fn status(
+        &self,
+        index: Option<&Path>,
+        request: StatusRequest,
+        pathspecs: &[String],
+    ) -> Result<Vec<u8>> {
+        let mut args = vec!["status", "--short"];
+        if request.nul {
+            args.push("-z");
+        }
+        args.push(match request.untracked {
+            None => "--short",
+            Some(UntrackedFiles::No) => "--untracked-files=no",
+            Some(UntrackedFiles::Normal) => "--untracked-files=normal",
+            Some(UntrackedFiles::All) => "--untracked-files=all",
+        });
+        match request.ignored {
+            IgnoredFiles::No => {}
+            IgnoredFiles::Traditional => args.push("--ignored"),
+            IgnoredFiles::Matching => args.push("--ignored=matching"),
+        }
+        if !request.renames {
+            args.push("--no-renames");
+        }
+        args.push("--");
+        args.extend(pathspecs.iter().map(String::as_str));
+        Ok(self.indexed(index, &args, true)?.stdout)
+    }
+
     fn attributes(
         &self,
         index: &Path,
@@ -1245,7 +1513,6 @@ impl Oracle<'_> {
         match form {
             ConfigForm::Text => self.0.run_unchecked(["config", "--get", key]),
             ConfigForm::Bool => self.0.run_unchecked(["config", "--bool", key]),
-            ConfigForm::Path => self.0.run_unchecked(["config", "--path", "--get", key]),
         }
     }
 
@@ -2137,4 +2404,162 @@ fn parse_tree_record(raw: &[u8], with_sizes: bool) -> Result<TreeRecord> {
         oid: (*oid).to_owned(),
         size,
     })
+}
+
+/// A copy of the index file `index` of `repo` beside it for `side`, with
+/// the time of the original, which tells `git` what may have changed in
+/// the second it was written; none where there is no original.
+fn index_copy(repo: &GitRepo, index: &Path, side: &str) -> Result<PathBuf> {
+    let original = repo.root.join(index);
+    let mut name = original.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{side}"));
+    let copy = original.with_file_name(name);
+    let _ = std::fs::remove_file(&copy);
+    if let Ok(found) = std::fs::metadata(&original) {
+        std::fs::copy(&original, &copy).map_err(|source| Error::Io {
+            path: copy.clone(),
+            source,
+        })?;
+        let modified = found.modified().map_err(|source| Error::Io {
+            path: original.clone(),
+            source,
+        })?;
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&copy)
+            .map_err(|source| Error::Io {
+                path: copy.clone(),
+                source,
+            })?;
+        file.set_modified(modified).map_err(|source| Error::Io {
+            path: copy.clone(),
+            source,
+        })?;
+    }
+    Ok(copy)
+}
+
+/// The index file at `path` read back field by field, without the
+/// untracked cache, which `git` may write and the program does not.
+fn read_back(repo: &GitRepo, path: &Path) -> Result<Option<Decoded>> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(None);
+    };
+    let config = std::fs::read_to_string(repo.common_dir()?.join("config")).unwrap_or_default();
+    let hash = if config.contains("sha256") { 32 } else { 20 };
+    let mut found = decoded(&bytes, hash);
+    found
+        .extensions
+        .retain(|extension| !extension.starts_with("UNTR "));
+    Ok(Some(found))
+}
+
+/// A copy of the repository and its work tree beside it, named for `side`,
+/// with the times of modification of the files kept, so that the copy
+/// compares with its index as the original does where the comparison
+/// leaves out what a copy changes: inodes, and times of change.
+fn twin(repo: &GitRepo, side: &str) -> Result<GitRepo> {
+    let mut name = repo.root.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{side}"));
+    let copy = repo.root.with_file_name(name);
+    let _ = std::fs::remove_dir_all(&copy);
+    copied(&repo.root, &copy)?;
+    Ok(GitRepo::at(copy))
+}
+
+fn copied(from: &Path, to: &Path) -> Result<()> {
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| Error::Io { path, source }
+    };
+    let found = std::fs::symlink_metadata(from).map_err(io(from))?;
+    if found.file_type().is_symlink() {
+        let target = std::fs::read_link(from).map_err(io(from))?;
+        std::os::unix::fs::symlink(target, to).map_err(io(to))?;
+    } else if found.is_dir() {
+        std::fs::create_dir(to).map_err(io(to))?;
+        for entry in std::fs::read_dir(from).map_err(io(from))? {
+            let entry = entry.map_err(io(from))?;
+            copied(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        std::fs::set_permissions(to, found.permissions()).map_err(io(to))?;
+    } else if found.is_file() {
+        std::fs::copy(from, to).map_err(io(to))?;
+        let file = std::fs::File::options()
+            .write(true)
+            .open(to)
+            .or_else(|_| std::fs::File::open(to))
+            .map_err(io(to))?;
+        file.set_modified(found.modified().map_err(io(from))?)
+            .map_err(io(to))?;
+    }
+    Ok(())
+}
+
+/// What the work tree of `twin` holds, beside `.git`, and the index it was
+/// written from, which no side may change; `twin` goes afterwards. A file
+/// whose time of modification is still that of the same file of `repo`
+/// was kept, any other written.
+fn described(repo: &GitRepo, twin: &GitRepo, index: Option<&Path>) -> Result<Vec<String>> {
+    fn walk(repo: &Path, twin: &Path, relative: &Path, lines: &mut Vec<String>) -> Result<()> {
+        let directory = twin.join(relative);
+        let mut entries = std::fs::read_dir(&directory)
+            .map_err(|source| Error::Io {
+                path: directory.clone(),
+                source,
+            })?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|source| Error::Io {
+                path: directory.clone(),
+                source,
+            })?;
+        entries.sort();
+        for name in entries {
+            if relative.as_os_str().is_empty() && name == ".git" {
+                continue;
+            }
+            let path = relative.join(&name);
+            let file = twin.join(&path);
+            let found = std::fs::symlink_metadata(&file).map_err(|source| Error::Io {
+                path: file.clone(),
+                source,
+            })?;
+            let shown = path.display();
+            if found.file_type().is_symlink() {
+                let target = std::fs::read_link(&file).unwrap_or_default();
+                lines.push(format!("l {shown} -> {}", target.display()));
+            } else if found.is_dir() {
+                lines.push(format!("d {shown}"));
+                walk(repo, twin, &path, lines)?;
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                let executable = found.permissions().mode() & 0o100 != 0;
+                let kept = std::fs::symlink_metadata(repo.join(&path)).is_ok_and(|before| {
+                    before.is_file() && before.modified().ok() == found.modified().ok()
+                });
+                let content = std::fs::read(&file).unwrap_or_default();
+                lines.push(format!(
+                    "f {shown} {} {} {}",
+                    if executable { "x" } else { "-" },
+                    if kept { "kept" } else { "written" },
+                    content.escape_ascii()
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut lines = Vec::new();
+    walk(&repo.root, &twin.root, Path::new(""), &mut lines)?;
+    for index in [Some(Path::new(".git/index")), index].into_iter().flatten() {
+        let bytes = std::fs::read(twin.root.join(index)).unwrap_or_default();
+        let before = std::fs::read(repo.root.join(index)).unwrap_or_default();
+        lines.push(format!(
+            "index {} {}",
+            index.display(),
+            if bytes == before { "kept" } else { "changed" }
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&twin.root);
+    Ok(lines)
 }

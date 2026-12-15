@@ -15,13 +15,16 @@ use super::{ConfigForm, GitRepo};
 use crate::error::Result;
 pub(crate) use oracle::{Oracle, Queries};
 
+mod adds;
 mod ancestry;
 #[cfg(unix)]
 mod attributes_generated;
+mod checkouts;
 mod commits;
 mod diffs;
 mod environment;
 mod facts;
+mod filters_generated;
 mod generated;
 mod histories;
 #[cfg(unix)]
@@ -42,9 +45,12 @@ mod ref_listing;
 mod ref_updates;
 mod refs;
 mod sizes;
+mod status_generated;
 mod trees;
 mod unsupported;
 mod urls;
+mod walks_generated;
+mod worktrees;
 mod written;
 
 pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];

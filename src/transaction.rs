@@ -18,7 +18,7 @@ use crate::config::{
     installed_cli_version, require_supported_cli_at,
 };
 use crate::error::{Error, IoContext, Result};
-use crate::git::{Expected, GitRepo};
+use crate::git::{Expected, GitRepo, IgnoredFiles, StatusRequest, UntrackedFiles};
 use crate::hex::encode_lower;
 use crate::lock::RepositoryLock;
 use crate::manifest::{
@@ -1172,14 +1172,7 @@ fn stage_scopes(
     // An upgraded repository may still have its older root ignore file.
     // Scope-wide staging must exclude product state independently of it.
     present.extend(crate::local_state::LOCAL_STATE_EXCLUDE_PATHSPECS.map(str::to_owned));
-    let mut input = present.join("\0");
-    input.push('\0');
-    repo.run_with_index(
-        index,
-        ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        Some(&input),
-        true,
-    )?;
+    repo.add_all(index, &present)?;
     storage::reconcile_archived_lfs_index(repo, index, &archived_lfs)?;
     Ok(())
 }
@@ -1344,32 +1337,6 @@ fn changed_paths(repo: &GitRepo, index: &Path, base: &str) -> Result<Vec<String>
         .collect();
     paths.sort();
     Ok(paths)
-}
-
-/// The largest pathspec argument payload handed to one `git` invocation. Modes
-/// are read for every changed path at once rather than one process per path,
-/// because on a large publication the per-path process cost dominates the
-/// transaction; the budget keeps the argument list well inside every platform's
-/// limit without reintroducing that cost.
-const PATHSPEC_ARGUMENT_BYTES: usize = 96 * 1024;
-
-fn pathspec_batches(paths: &[String]) -> Vec<&[String]> {
-    let mut batches = Vec::new();
-    let mut start = 0;
-    let mut budget = 0;
-    for (position, path) in paths.iter().enumerate() {
-        let cost = path.len() + 1;
-        if position > start && budget + cost > PATHSPEC_ARGUMENT_BYTES {
-            batches.push(&paths[start..position]);
-            start = position;
-            budget = 0;
-        }
-        budget += cost;
-    }
-    if start < paths.len() {
-        batches.push(&paths[start..]);
-    }
-    batches
 }
 
 /// Refuses the two staged entry modes that point at content no other checkout
@@ -2120,22 +2087,18 @@ const REPORTED_IGNORED_PATHS: usize = 50;
 /// collapsed to one entry, which is what keeps this from descending into a tree
 /// the checkout may not even be able to read.
 fn ignored_paths(repo: &GitRepo, index: &Path, scopes: &[String]) -> Result<Vec<String>> {
-    let mut args = vec![
-        "status".to_owned(),
-        "--ignored".to_owned(),
-        "--short".to_owned(),
-        "-z".to_owned(),
-        "--untracked-files=normal".to_owned(),
-        "--".to_owned(),
-    ];
-    args.extend(scopes.iter().cloned());
-    let mut paths: Vec<String> = repo
-        .run_with_index(index, args, None, true)?
-        .stdout
-        .split('\0')
-        .filter_map(|entry| entry.strip_prefix("!! "))
-        .map(ToOwned::to_owned)
-        .collect();
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::Normal),
+        ignored: IgnoredFiles::Traditional,
+        renames: true,
+        nul: true,
+    };
+    let mut paths: Vec<String> =
+        String::from_utf8_lossy(&repo.status(Some(index), request, scopes)?)
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix("!! "))
+            .map(ToOwned::to_owned)
+            .collect();
     paths.sort();
     Ok(paths)
 }
@@ -2354,25 +2317,21 @@ fn matching_ignored_paths(
         .iter()
         .map(|path| format!(":(literal){}", path.trim_end_matches('/')))
         .collect();
-    let mut paths = BTreeSet::new();
-    for batch in pathspec_batches(&literal) {
-        let mut args = vec![
-            "status".to_owned(),
-            "--ignored=matching".to_owned(),
-            "--short".to_owned(),
-            "-z".to_owned(),
-            "--untracked-files=all".to_owned(),
-            "--".to_owned(),
-        ];
-        args.extend(batch.iter().cloned());
-        paths.extend(
-            repo.run_with_index(index, args, None, true)?
-                .stdout
-                .split('\0')
-                .filter_map(|entry| entry.strip_prefix("!! "))
-                .map(ToOwned::to_owned),
-        );
+    if literal.is_empty() {
+        return Ok(Vec::new());
     }
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::All),
+        ignored: IgnoredFiles::Matching,
+        renames: true,
+        nul: true,
+    };
+    let paths: BTreeSet<String> =
+        String::from_utf8_lossy(&repo.status(Some(index), request, &literal)?)
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix("!! "))
+            .map(ToOwned::to_owned)
+            .collect();
     Ok(paths.into_iter().collect())
 }
 
@@ -2410,30 +2369,23 @@ fn carried_ignore_sources(
         .iter()
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect::<BTreeSet<_>>();
-    for batch in pathspec_batches(&candidates) {
-        // `status` refreshes the index against the work tree, so the
-        // work-tree column is a content comparison rather than a stat one.
-        let mut compare = vec![
-            "status".to_owned(),
-            "--porcelain".to_owned(),
-            "-z".to_owned(),
-            "--untracked-files=no".to_owned(),
-            "--no-renames".to_owned(),
-            "--".to_owned(),
-        ];
-        compare.extend(batch.iter().cloned());
-        for entry in repo
-            .run_with_index(index, compare, None, true)?
-            .stdout
-            .split('\0')
-        {
-            // `XY <path>`: X is this publication against the base tree, which
-            // is the whole point of the publication; Y is the work tree against
-            // this publication, which is what must be empty.
-            let Some(path) = entry.get(3..) else { continue };
-            if entry.as_bytes().get(1).is_some_and(|state| *state != b' ') {
-                carried.remove(path);
-            }
+    // `status` refreshes the index against the work tree, so the work-tree
+    // column is a content comparison rather than a stat one.
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::No),
+        ignored: IgnoredFiles::No,
+        renames: false,
+        nul: true,
+    };
+    for entry in
+        String::from_utf8_lossy(&repo.status(Some(index), request, &candidates)?).split('\0')
+    {
+        // `XY <path>`: X is this publication against the base tree, which
+        // is the whole point of the publication; Y is the work tree against
+        // this publication, which is what must be empty.
+        let Some(path) = entry.get(3..) else { continue };
+        if entry.as_bytes().get(1).is_some_and(|state| *state != b' ') {
+            carried.remove(path);
         }
     }
     Ok(carried)
@@ -3319,11 +3271,13 @@ pub fn task_status(start: &Path, manifest: Option<&Path>) -> Result<TaskStatus> 
     };
     let task = ResolvedTask::load(&repo, &config, &path)?;
     let scopes = task.scopes();
-    let mut args = vec!["status".to_owned(), "--short".to_owned(), "--".to_owned()];
-    args.extend(scopes.iter().cloned());
-    let working_changes = repo
-        .run(args)?
-        .stdout
+    let request = StatusRequest {
+        untracked: None,
+        ignored: IgnoredFiles::No,
+        renames: true,
+        nul: false,
+    };
+    let working_changes = String::from_utf8_lossy(&repo.status(None, request, &scopes)?)
         .lines()
         .map(ToOwned::to_owned)
         .collect();
@@ -5103,26 +5057,6 @@ mod curation_tests {
             "{}",
             deferred.message
         );
-    }
-
-    #[test]
-    fn batches_pathspec_arguments_without_dropping_any_path() {
-        let paths: Vec<String> = (0..5_000)
-            .map(|index| format!("20260829-170100-task/data/f{index:05}.txt"))
-            .collect();
-        let batches = pathspec_batches(&paths);
-        assert!(batches.len() > 1);
-        for batch in &batches {
-            assert!(!batch.is_empty());
-            let bytes: usize = batch.iter().map(|path| path.len() + 1).sum();
-            assert!(bytes <= PATHSPEC_ARGUMENT_BYTES || batch.len() == 1);
-        }
-        let flattened: Vec<&String> = batches.iter().flat_map(|batch| batch.iter()).collect();
-        assert_eq!(flattened.len(), paths.len());
-        assert!(flattened.iter().zip(paths.iter()).all(|(a, b)| *a == b));
-        assert!(pathspec_batches(&[]).is_empty());
-        let single = owned(&["a"]);
-        assert_eq!(pathspec_batches(&single).len(), 1);
     }
 
     fn rule(source: &str, pattern: &str, path: &str) -> IgnoreRule {

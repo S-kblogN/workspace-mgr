@@ -176,21 +176,9 @@ fn opaque_ignored_directories(repo: &GitRepo, source: &str) -> Result<BTreeSet<V
         .staged_paths(None, std::slice::from_ref(&literal))?
         .into_iter()
         .collect::<BTreeSet<_>>();
-    let ignored = repo.run_bytes(
-        [
-            "ls-files",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "-z",
-            "--",
-            &literal,
-        ],
-        None,
-    )?;
+    let ignored = repo.ignored_untracked_paths(std::slice::from_ref(&literal))?;
     let mut candidates = BTreeSet::new();
-    for path in ignored.stdout.split(|byte| *byte == b'\0') {
+    for path in &ignored {
         let Some(directory) = path.strip_suffix(b"/") else {
             continue;
         };

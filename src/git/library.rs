@@ -20,15 +20,24 @@ use super::facts::{Facts, IgnoreSettings};
 use crate::error::{Error, Result};
 
 mod attributes;
+mod checkout;
 #[cfg(test)]
 pub(in crate::git) use attributes::Value;
+pub(crate) use status::{IgnoredFiles, StatusRequest, UntrackedFiles};
+pub(in crate::git) use walk::Untracked;
+mod adding;
 mod commits;
+mod filters;
 mod index_writes;
+mod pathspec;
 mod ref_listing;
 mod renames;
 mod sizes;
 mod staged;
+mod status;
+mod walk;
 mod whitespace;
+mod worktrees;
 mod xdiff;
 
 /// How the error for a setup the library does not handle starts.
@@ -535,6 +544,34 @@ impl Repo {
         Ok(None)
     }
 
+    /// Who a line of a reflog names and when: the committer, or the
+    /// account at `localhost` where none is configured, dated now unless
+    /// `GIT_COMMITTER_DATE` dates it.
+    fn reflog_signer(&self) -> (Vec<u8>, Vec<u8>, String) {
+        let committer = self.inner.committer().and_then(std::result::Result::ok);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let time = format!("{now} {}", Facts::zone());
+        let dated = std::env::var_os("GIT_COMMITTER_DATE").is_some();
+        match committer {
+            Some(committer) => (
+                committer.name.to_vec(),
+                committer.email.to_vec(),
+                if dated {
+                    committer.time.to_owned()
+                } else {
+                    time
+                },
+            ),
+            None => {
+                let account = std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
+                let address = format!("{account}@localhost");
+                (account.into_bytes(), address.into_bytes(), time)
+            }
+        }
+    }
+
     /// Sets the ref `name` to `new` when it holds what is `expected`, as
     /// `git update-ref` does: under the locks of the ref store, with a
     /// line in the reflog where the repository keeps one, and in the one
@@ -756,25 +793,11 @@ impl Repo {
             }
         };
 
-        let committer = self.inner.committer().and_then(std::result::Result::ok);
-        let account = std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
-        let address = format!("{account}@localhost");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        let time = format!("{now} {}", Facts::zone());
-        let dated = std::env::var_os("GIT_COMMITTER_DATE").is_some();
-        let signature = match &committer {
-            Some(committer) => gix::actor::SignatureRef {
-                name: committer.name,
-                email: committer.email,
-                time: if dated { committer.time } else { &time },
-            },
-            None => gix::actor::SignatureRef {
-                name: account.as_str().into(),
-                email: address.as_str().into(),
-                time: &time,
-            },
+        let (signer, address, time) = self.reflog_signer();
+        let signature = gix::actor::SignatureRef {
+            name: signer.as_slice().into(),
+            email: address.as_slice().into(),
+            time: &time,
         };
         match transaction.commit(signature) {
             Ok(_) => Ok(()),
@@ -3189,40 +3212,13 @@ fn plain_query(root: &Path, path: &[u8], directories: &mut HashMap<Vec<u8>, bool
 }
 
 impl Repo {
-    /// For each path the rule that decides it, as `git check-ignore -v
-    /// --non-matching --no-index` names it: source, line and pattern. This
-    /// is `git`'s own walk: the files are read in its order, a leading
-    /// directory that a rule excludes decides for everything below it, and
-    /// no file below such a directory is opened. Every file is read anew
-    /// in each call, so nothing is stale. The patterns are parsed and
-    /// matched by the library.
-    pub(super) fn ignore_rules(
+    /// `info/exclude` and the user's ignore file, as `git` reads and names
+    /// them for this checkout.
+    fn shared_ignore_files(
         &self,
         settings: &IgnoreSettings,
-        paths: &[&[u8]],
-    ) -> Result<Vec<Option<IgnoreRule>>> {
-        let Some(work_tree) = self.inner.workdir() else {
-            return failed("this operation must be run in a work tree");
-        };
+    ) -> Result<[Option<Rc<IgnoreFile>>; 2]> {
         let root = self.root.as_path();
-        // `core.worktree` may send `git` to another work tree than the
-        // root, with other files.
-        let real = |path: &Path| path.canonicalize().ok();
-        if real(work_tree) != real(root) {
-            return unsupported(format!(
-                "core.worktree names {}, another work tree than {}",
-                work_tree.display(),
-                root.display()
-            ));
-        }
-        let mut directories = HashMap::new();
-        for path in paths {
-            plain_query(root, path, &mut directories)?;
-        }
-        let case = match settings.fold {
-            true => gix::glob::pattern::Case::Fold,
-            false => gix::glob::pattern::Case::Sensitive,
-        };
         // `git` names the file of a repository whose `.git` is a directory
         // of its own relative to the root, and by its path otherwise.
         // `git` names the file by the real path of the common directory,
@@ -3265,53 +3261,158 @@ impl Repo {
             }
             None => None,
         };
-
-        let mut loaded: HashMap<Vec<u8>, Option<Rc<IgnoreFile>>> = HashMap::new();
-        let mut rules = Vec::with_capacity(paths.len());
-        for path in paths {
-            // The file of the root first and the deepest one last.
-            let mut own: Vec<Rc<IgnoreFile>> = Vec::new();
-            let mut decided = None;
-            let mut reached = 0;
-            for name in path.split(|byte| *byte == b'/') {
-                let directory = &path[..reached.max(1) - 1];
-                if reached > 0
-                    && let Some((rule, negated)) =
-                        deciding_rule(&in_order(&own, [&exclude, &global]), directory, true, case)?
-                    && !negated
-                {
-                    decided = Some(rule);
-                    break;
-                }
-                let file = match loaded.get(directory) {
-                    Some(file) => file.clone(),
-                    None => {
-                        let mut source = directory.to_vec();
-                        if !source.is_empty() {
-                            source.push(b'/');
-                        }
-                        source.extend_from_slice(b".gitignore");
-                        let file = root.join(byte_path(&source)?);
-                        let file = IgnoreFile::load(&file, &source, false, fold)?;
-                        loaded.insert(directory.to_vec(), file.clone());
-                        file
-                    }
-                };
-                own.extend(file);
-                reached += name.len() + 1;
-            }
-            if decided.is_none() {
-                let is_dir = root
-                    .join(byte_path(path)?)
-                    .symlink_metadata()
-                    .is_ok_and(|found| found.is_dir());
-                let files = in_order(&own, [&exclude, &global]);
-                decided = deciding_rule(&files, path, is_dir, case)?.map(|(rule, _)| rule);
-            }
-            rules.push(decided);
-        }
-        Ok(rules)
+        Ok([exclude, global])
     }
+
+    /// For each path the rule that decides it, as `git check-ignore -v
+    /// --non-matching --no-index` names it: source, line and pattern. This
+    /// is `git`'s own walk: the files are read in its order, a leading
+    /// directory that a rule excludes decides for everything below it, and
+    /// no file below such a directory is opened. Every file is read anew
+    /// in each call, so nothing is stale. The patterns are parsed and
+    /// matched by the library.
+    pub(super) fn ignore_rules(
+        &self,
+        settings: &IgnoreSettings,
+        paths: &[&[u8]],
+    ) -> Result<Vec<Option<IgnoreRule>>> {
+        let root = self.own_work_tree()?;
+        let shared = self.shared_ignore_files(settings)?;
+        rules_below(root, &shared, settings.fold, paths)
+    }
+
+    /// The work tree, which is the root: `core.worktree` may send `git` to
+    /// another work tree than the root, with other files.
+    pub(super) fn own_work_tree(&self) -> Result<&Path> {
+        let Some(work_tree) = self.inner.workdir() else {
+            return failed("this operation must be run in a work tree");
+        };
+        let root = self.root.as_path();
+        let real = |path: &Path| path.canonicalize().ok();
+        if real(work_tree) != real(root) {
+            return unsupported(format!(
+                "core.worktree names {}, another work tree than {}",
+                work_tree.display(),
+                root.display()
+            ));
+        }
+        Ok(root)
+    }
+
+    /// [`Self::ignore_rules`] in `stand_in`, a directory that stands in for
+    /// the work tree, as `git --git-dir <real Git directory> --work-tree
+    /// <stand_in> check-ignore` run there reads them: the stand-in's own
+    /// ignore files, `info/exclude` of this repository under the real path
+    /// of its common directory, and the user's file, read from `global_from`
+    /// where its name is relative.
+    pub(super) fn stand_in_ignore_rules(
+        &self,
+        settings: &IgnoreSettings,
+        stand_in: &Path,
+        global_from: &Path,
+        paths: &[&[u8]],
+    ) -> Result<Vec<Option<IgnoreRule>>> {
+        let fold = settings.fold;
+        let exclude = match std::env::var_os("GIT_COMMON_DIR").filter(|value| !value.is_empty()) {
+            Some(spelled) if !Path::new(&spelled).is_absolute() => {
+                return unsupported(format!(
+                    "GIT_COMMON_DIR={}, a relative path, which `git` would read below a \
+                     directory standing in for the work tree",
+                    spelled.to_string_lossy()
+                ));
+            }
+            Some(spelled) => {
+                let mut name = spelled.into_encoded_bytes();
+                if !name.ends_with(b"/") {
+                    name.push(b'/');
+                }
+                name.extend_from_slice(b"info/exclude");
+                IgnoreFile::load(byte_path(&name)?, &name, true, fold)?
+            }
+            None => {
+                let common = self.common_dir();
+                let common = common.canonicalize().map_err(|source| Error::Io {
+                    path: common.to_path_buf(),
+                    source,
+                })?;
+                let file = common.join("info/exclude");
+                let name = file.as_os_str().as_encoded_bytes().to_vec();
+                IgnoreFile::load(&file, &name, true, fold)?
+            }
+        };
+        let global = match &settings.global {
+            Some(global) => {
+                let name = global.as_encoded_bytes();
+                IgnoreFile::load(&global_from.join(global), name, true, fold)?
+            }
+            None => None,
+        };
+        rules_below(stand_in, &[exclude, global], fold, paths)
+    }
+}
+
+/// For each path below `root` the rule that decides it, with the shared
+/// files `info/exclude` and the user's file after the work tree's own.
+fn rules_below(
+    root: &Path,
+    shared: &[Option<Rc<IgnoreFile>>; 2],
+    fold: bool,
+    paths: &[&[u8]],
+) -> Result<Vec<Option<IgnoreRule>>> {
+    let [exclude, global] = shared;
+    let mut directories = HashMap::new();
+    for path in paths {
+        plain_query(root, path, &mut directories)?;
+    }
+    let case = match fold {
+        true => gix::glob::pattern::Case::Fold,
+        false => gix::glob::pattern::Case::Sensitive,
+    };
+    let mut loaded: HashMap<Vec<u8>, Option<Rc<IgnoreFile>>> = HashMap::new();
+    let mut rules = Vec::with_capacity(paths.len());
+    for path in paths {
+        // The file of the root first and the deepest one last.
+        let mut own: Vec<Rc<IgnoreFile>> = Vec::new();
+        let mut decided = None;
+        let mut reached = 0;
+        for name in path.split(|byte| *byte == b'/') {
+            let directory = &path[..reached.max(1) - 1];
+            if reached > 0
+                && let Some((rule, negated)) =
+                    deciding_rule(&in_order(&own, [exclude, global]), directory, true, case)?
+                && !negated
+            {
+                decided = Some(rule);
+                break;
+            }
+            let file = match loaded.get(directory) {
+                Some(file) => file.clone(),
+                None => {
+                    let mut source = directory.to_vec();
+                    if !source.is_empty() {
+                        source.push(b'/');
+                    }
+                    source.extend_from_slice(b".gitignore");
+                    let file = root.join(byte_path(&source)?);
+                    let file = IgnoreFile::load(&file, &source, false, fold)?;
+                    loaded.insert(directory.to_vec(), file.clone());
+                    file
+                }
+            };
+            own.extend(file);
+            reached += name.len() + 1;
+        }
+        if decided.is_none() {
+            let is_dir = root
+                .join(byte_path(path)?)
+                .symlink_metadata()
+                .is_ok_and(|found| found.is_dir());
+            let files = in_order(&own, [exclude, global]);
+            decided = deciding_rule(&files, path, is_dir, case)?.map(|(rule, _)| rule);
+        }
+        rules.push(decided);
+    }
+    Ok(rules)
 }
 
 /// An error with the errors that caused it, outermost first.

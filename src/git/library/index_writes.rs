@@ -136,7 +136,7 @@ impl CacheTree {
     /// What `cache_tree_invalidate_path` does for a path that changed: the
     /// nodes on its way stop being valid, and a node of the path's own name
     /// goes, as a directory that became a file does.
-    fn invalidate(&mut self, path: &[u8]) {
+    pub(super) fn invalidate(&mut self, path: &[u8]) {
         self.count = None;
         match path.iter().position(|byte| *byte == b'/') {
             None => {
@@ -235,7 +235,7 @@ impl Index {
 
     /// Takes out the entries of `name`, every stage, as `remove_file_from_index`
     /// does.
-    fn remove_path(&mut self, name: &[u8]) {
+    pub(super) fn remove_path(&mut self, name: &[u8]) {
         let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
             .into_iter()
             .partition(|entry| entry.path == name);
@@ -650,7 +650,7 @@ impl Repo {
     }
 
     /// Fails as `verify_path` refuses a path Git does not put in an index.
-    fn checked_path(&self, path: &[u8], mode: u32) -> Result<()> {
+    pub(super) fn checked_path(&self, path: &[u8], mode: u32) -> Result<()> {
         let facts = self.facts();
         let options = gix::validate::path::component::Options {
             protect_windows: false,
@@ -755,7 +755,7 @@ impl Repo {
     }
 
     /// Refuses a checkout whose index Git reads through sparse patterns.
-    fn refuse_sparse_checkout(&self) -> Result<()> {
+    pub(super) fn refuse_sparse_checkout(&self) -> Result<()> {
         let sparse = self
             .facts()
             .boolean("core.sparseCheckout")

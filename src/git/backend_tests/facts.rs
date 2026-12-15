@@ -67,7 +67,7 @@ fn home(stage: &Stage, name: &str, file: &str, content: &str) -> String {
 
 #[test]
 fn config_reads_are_what_git_prints() {
-    use ConfigForm::{Bool, Path, Text};
+    use ConfigForm::{Bool, Text};
     if !alone!() {
         return;
     }
@@ -122,7 +122,6 @@ fn config_reads_are_what_git_prints() {
         ] {
             assert_eq!(reads(Text, key), unset(), "{format} {key}");
             assert_eq!(reads(Bool, key), unset(), "{format} {key}");
-            assert_eq!(reads(Path, key), unset(), "{format} {key}");
         }
 
         for key in ["a.yes", "a.on", "a.true", "a.one", "a.nov", "A.YES"] {
@@ -145,36 +144,13 @@ fn config_reads_are_what_git_prints() {
             );
         }
 
-        assert_eq!(reads(Path, "a.absolute"), found("/some/where"));
-        assert_eq!(reads(Path, "a.relative"), found("some/where"));
-        assert_eq!(reads(Path, "A.Relative"), found("some/where"));
-        let odd = Expect::Own;
-        let (code, expanded, _) = read(&repo, odd, Path, "a.home");
-        assert!(
-            code == 0 && expanded.ends_with("/x\n") && !expanded.starts_with('~'),
-            "{expanded:?}"
-        );
-        // The directory `git` is installed below, which only `git` knows:
-        // the read fails, and is not taken for a key that is not set.
-        let prefix = agree(&repo, Expect::Unsupported, |repo| {
-            repo.config_read(Path, "a.prefix").map(|output| output.code)
-        });
-        assert!(prefix.is_err(), "{format}");
-        assert_eq!(read(&repo, odd, Path, "a.other"), found("%(other)/x"));
-        assert_eq!(reads(Path, "a.percent"), found("%x/y"));
-        assert_eq!(read(&repo, odd, Path, "a.empty"), found(""));
-        // A key without a value is refused; of several values the last
-        // is read.
-        let (code, stdout, _) = read(&repo, odd, Path, "a.nov");
-        assert!(code != 0 && stdout.is_empty(), "{format}");
-
         let (code, lossy, _) = read(&repo, Expect::Own, Text, "a.raw");
         assert_eq!((code, lossy.as_str()), (0, "\u{fffd}\n"));
         let odd = Expect::Own;
         assert_eq!(read(&repo, odd, Text, "a.\u{e9}.twice"), unset());
         assert_eq!(read(&repo, odd, Text, "a.b\tc.twice"), unset());
         for key in ["nodot", "a.", ".a", "a.1x", "a_b.c", "a.k x", "", "a.-x"] {
-            for form in [Text, Bool, Path] {
+            for form in [Text, Bool] {
                 let (code, stdout, stderr) = read(&repo, odd, form, key);
                 assert!(
                     code != 0 && stdout.is_empty() && !stderr.is_empty(),

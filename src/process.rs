@@ -165,16 +165,23 @@ fn require_minimum_git(found: (u32, u32, u32), path: Option<&Path>) -> Result<()
 fn command(program: &str) -> Command {
     let mut command = Command::new(program);
     if program == "git" {
-        pin_git_locale(&mut command, std::env::var_os("LC_ALL"));
-        // Every pathspec this program passes says how it is to be read; a
-        // mode inherited from the caller (Git exports these to the hooks and
-        // aliases of `git --literal-pathspecs`) would make `:(literal)path`
-        // match nothing or be refused.
-        for mode in GIT_PATHSPEC_MODES {
-            command.env_remove(mode);
-        }
+        with_git_environment(&mut command);
     }
     command
+}
+
+/// Gives `command` the environment this program gives the `git` it runs,
+/// which is the one a program that `git` starts, a filter of the
+/// configuration, inherits from it.
+pub fn with_git_environment(command: &mut Command) {
+    pin_git_locale(command, std::env::var_os("LC_ALL"));
+    // Every pathspec this program passes says how it is to be read; a
+    // mode inherited from the caller (Git exports these to the hooks and
+    // aliases of `git --literal-pathspecs`) would make `:(literal)path`
+    // match nothing or be refused.
+    for mode in GIT_PATHSPEC_MODES {
+        command.env_remove(mode);
+    }
 }
 
 const GIT_PATHSPEC_MODES: [&str; 4] = [

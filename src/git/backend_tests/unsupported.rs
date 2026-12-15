@@ -268,10 +268,6 @@ fn ignore_settings_git_reads_otherwise_are_refused() {
         git(&repo, ["config", "core.excludesFile", value]);
         let error = refusal(repo.ignore_rules(&[b"a"], "cannot ask"));
         assert!(error.contains(says), "{value}: {error}");
-        // Read as a path, the setting fails as well; it is not taken for
-        // one that is not set.
-        let read = refusal(repo.config_read(ConfigForm::Path, "core.excludesFile"));
-        assert!(read.contains(says), "{value}: {read}");
     }
 
     let repo = lab.copy("worktree-elsewhere");

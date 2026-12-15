@@ -24,6 +24,27 @@ pub(super) struct Facts {
     entries: Vec<Entry>,
 }
 
+/// `value` of `key` as a number as `git_config_int` reads it, with a unit
+/// of `k`, `m` or `g`; `Err` for a value that is none.
+pub(super) fn integer_of(key: &str, value: Option<&[u8]>) -> std::result::Result<i64, String> {
+    let text = String::from_utf8_lossy(value.unwrap_or_default()).into_owned();
+    let bad = || format!("fatal: bad numeric config value '{text}' for '{key}'");
+    let trimmed = text.trim_start();
+    let digits = trimmed
+        .char_indices()
+        .find(|(at, c)| !(c.is_ascii_digit() || (*at == 0 && (*c == '-' || *c == '+'))))
+        .map_or(trimmed.len(), |(at, _)| at);
+    let number = trimmed[..digits].parse::<i64>().map_err(|_| bad())?;
+    let factor = match trimmed[digits..].to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => return Err(bad()),
+    };
+    number.checked_mul(factor).ok_or_else(bad)
+}
+
 /// What `git` makes of a boolean value; `None` for one it refuses.
 pub(super) fn boolean_of(value: Option<&[u8]>) -> Option<bool> {
     let Some(value) = value else {
@@ -290,28 +311,21 @@ impl Facts {
         let Some(value) = self.found(key).ok_or_else(|| invalid_key(key))? else {
             return Ok(None);
         };
-        let text = String::from_utf8_lossy(value.unwrap_or_default()).into_owned();
-        let bad = || format!("fatal: bad numeric config value '{text}' for '{key}'");
-        let trimmed = text.trim_start();
-        let digits = trimmed
-            .char_indices()
-            .find(|(at, c)| !(c.is_ascii_digit() || (*at == 0 && (*c == '-' || *c == '+'))))
-            .map_or(trimmed.len(), |(at, _)| at);
-        let number = trimmed[..digits].parse::<i64>().map_err(|_| bad())?;
-        let factor = match trimmed[digits..].to_ascii_lowercase().as_str() {
-            "" => 1,
-            "k" => 1 << 10,
-            "m" => 1 << 20,
-            "g" => 1 << 30,
-            _ => return Err(bad()),
-        };
-        number.checked_mul(factor).map(Some).ok_or_else(bad)
+        integer_of(key, value).map(Some)
     }
 
-    /// The value of `key` as a path, a leading `~` expanded.
-    pub(super) fn path(&self, key: &str) -> std::result::Result<Option<String>, String> {
-        let found = self.found(key).ok_or_else(|| invalid_key(key))?;
-        Self::as_path(key, found)
+    /// The values of the keys `keys`, spelt as the entries spell them, in
+    /// the order they were read, each with the place of its key in `keys`:
+    /// for settings of which `git` takes one before another as it reads
+    /// them.
+    pub(super) fn interleaved(&self, keys: &[&str]) -> Vec<(usize, Option<&[u8]>)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let at = keys.iter().position(|key| key.as_bytes() == entry.key)?;
+                Some((at, entry.value.as_deref()))
+            })
+            .collect()
     }
 
     /// The value of `key` in the configuration file of the repository
@@ -327,28 +341,6 @@ impl Facts {
             Some(None) => Err(format!("fatal: missing value for '{key}'")),
             Some(Some(value)) => value_path(value).map(Some),
         }
-    }
-
-    fn as_path(
-        key: &str,
-        found: Option<Option<&[u8]>>,
-    ) -> std::result::Result<Option<String>, String> {
-        let Some(value) = found else {
-            return Ok(None);
-        };
-        let Some(value) = value else {
-            return Err(format!("fatal: missing value for '{key}'"));
-        };
-        let home = std::env::var_os("HOME");
-        let path = expanded(value, home.as_deref()).map_err(|error| {
-            match error.starts_with(super::library::UNSUPPORTED) {
-                true => error,
-                false => format!("fatal: {error}"),
-            }
-        })?;
-        let text = path.into_os_string().into_string();
-        text.map(Some)
-            .map_err(|_| refusal(format!("the configured path of {key} that is not UTF-8")))
     }
 }
 
@@ -450,6 +442,22 @@ impl Facts {
             }
         }
         names
+    }
+
+    /// Every entry of a subsection of `section`, as `<subsection>.<variable>`
+    /// with its value, in the order they were read; the inner `None` is a
+    /// key without a value.
+    pub(super) fn subsection_entries(&self, section: &str) -> Vec<(&[u8], Option<&[u8]>)> {
+        let mut prefix = section.to_ascii_lowercase().into_bytes();
+        prefix.push(b'.');
+        self.entries
+            .iter()
+            .filter_map(|entry| {
+                let rest = entry.key.strip_prefix(prefix.as_slice())?;
+                rest.contains(&b'.')
+                    .then_some((rest, entry.value.as_deref()))
+            })
+            .collect()
     }
 
     /// Whether any `submodule.<name>.ignore` is set.
