@@ -486,10 +486,15 @@ fn doctor_refuses_orphan_storage_metadata_without_s3_and_preserves_task_isolatio
 }
 
 #[cfg(unix)]
+/// A Git older than the minimum is found by `doctor` and `setup` without
+/// being run, and refused with one clear error before a command uses it to
+/// reach the remote. Nothing else asks it to work: the repository is read in
+/// the process.
 #[test]
-fn a_git_older_than_the_minimum_is_one_reported_check_and_one_clear_error() {
+fn a_git_older_than_the_minimum_is_refused_before_it_reaches_a_remote() {
     use std::os::unix::fs::PermissionsExt;
 
+    let fixture = managed_fixture();
     let temp = tempfile::tempdir().unwrap();
     let tools = temp.path().join("tools");
     std::fs::create_dir(&tools).unwrap();
@@ -507,21 +512,26 @@ fn a_git_older_than_the_minimum_is_one_reported_check_and_one_clear_error() {
     let path = tools.to_str().unwrap();
     let refusal = "workspace-mgr requires Git 2.36.0 or newer; found Git 2.35.9 at ";
 
-    let doctor = workspace_env_unchecked(temp.path(), ["doctor"], &[("PATH", path)]);
-    assert!(!doctor.status.success());
+    // The diagnosis names the Git it found without running it.
+    let doctor = workspace_env_unchecked(&fixture.seed, ["doctor"], &[("PATH", path)]);
     let report = json(&doctor);
-    assert_eq!(report["status"], "error");
     let checks = report["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 1, "{report}");
-    assert_eq!(checks[0]["name"], "repository-runtime");
-    assert_eq!(checks[0]["status"], "error");
+    assert_eq!(checks[0]["name"], "repository-runtime", "{report}");
+    assert_eq!(checks[0]["status"], "ok", "{report}");
     let detail = checks[0]["detail"].as_str().unwrap();
     assert!(
-        detail.ends_with("/git: Git 2.35.9 is older than the required 2.36.0"),
+        detail.ends_with("/tools/git (pushes, fetches and remote reads need Git 2.36.0 or newer)"),
         "{detail}"
     );
-
     let output = workspace_env_unchecked(temp.path(), ["setup"], &[("PATH", path)]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // A command that reaches the remote checks the version first.
+    let output = workspace_env_unchecked(&fixture.seed, ["refresh"], &[("PATH", path)]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(refusal), "{stderr}");
@@ -529,9 +539,11 @@ fn a_git_older_than_the_minimum_is_one_reported_check_and_one_clear_error() {
 
     // Finding the repository is done in the process, so a command outside
     // one fails on that before it would start Git at all.
-    let output = workspace_env_unchecked(temp.path(), ["task", "list"], &[("PATH", path)]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("not inside a Git repository"), "{stderr}");
+    for args in [&["task", "list"][..], &["doctor"]] {
+        let output = workspace_env_unchecked(temp.path(), args, &[("PATH", path)]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("not inside a Git repository"), "{stderr}");
+    }
     assert!(!marker.exists(), "an unsupported Git was asked to work");
 }
