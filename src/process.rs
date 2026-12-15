@@ -505,7 +505,7 @@ impl Collected {
 /// and killed only when it is still there after [`STOP_GRACE`]. Only the
 /// child itself is signalled, never its process group: that is the group of
 /// this process when it runs in a terminal.
-fn stop(child: &mut Child) {
+pub(crate) fn stop(child: &mut Child) {
     #[cfg(unix)]
     {
         // The child is not reaped yet, so its id still names it.

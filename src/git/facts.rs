@@ -24,25 +24,100 @@ pub(super) struct Facts {
     entries: Vec<Entry>,
 }
 
-/// `value` of `key` as a number as `git_config_int` reads it, with a unit
-/// of `k`, `m` or `g`; `Err` for a value that is none.
-pub(super) fn integer_of(key: &str, value: Option<&[u8]>) -> std::result::Result<i64, String> {
-    let text = String::from_utf8_lossy(value.unwrap_or_default()).into_owned();
-    let bad = || format!("fatal: bad numeric config value '{text}' for '{key}'");
-    let trimmed = text.trim_start();
-    let digits = trimmed
-        .char_indices()
-        .find(|(at, c)| !(c.is_ascii_digit() || (*at == 0 && (*c == '-' || *c == '+'))))
-        .map_or(trimmed.len(), |(at, _)| at);
-    let number = trimmed[..digits].parse::<i64>().map_err(|_| bad())?;
-    let factor = match trimmed[digits..].to_ascii_lowercase().as_str() {
-        "" => 1,
-        "k" => 1 << 10,
-        "m" => 1 << 20,
-        "g" => 1 << 30,
-        _ => return Err(bad()),
+/// `strtoimax` or `strtoumax` of `text` in base 0, as `git` reads a
+/// number: the value and the bytes after its digits, `Err(true)` for a
+/// value out of the range of 64 bits (`ERANGE`), `Err(false)` for no
+/// digits at all.
+fn number_of(text: &[u8], signed: bool) -> std::result::Result<(i128, &[u8]), bool> {
+    let mut at = 0;
+    while at < text.len() && matches!(text[at], b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+        at += 1;
+    }
+    let negative = text.get(at) == Some(&b'-');
+    if matches!(text.get(at), Some(b'-' | b'+')) {
+        at += 1;
+    }
+    let hex_digit = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_hexdigit);
+    let (base, start) = match (text.get(at), text.get(at + 1)) {
+        (Some(b'0'), Some(b'x' | b'X')) if hex_digit(text.get(at + 2)) => (16, at + 2),
+        (Some(b'0'), _) => (8, at),
+        _ => (10, at),
     };
-    number.checked_mul(factor).ok_or_else(bad)
+    let mut value: i128 = 0;
+    let mut end = start;
+    while let Some(digit) = text
+        .get(end)
+        .and_then(|byte| (*byte as char).to_digit(base))
+    {
+        value = (value * i128::from(base) + i128::from(digit)).min(i128::from(u64::MAX) + 1);
+        end += 1;
+    }
+    if end == start {
+        return Err(false);
+    }
+    let value = if negative { -value } else { value };
+    let fits = match signed {
+        true => i64::try_from(value).is_ok(),
+        // `strtoumax` takes a minus as the negation of what it read.
+        false => value.unsigned_abs() <= u128::from(u64::MAX),
+    };
+    if !fits {
+        return Err(true);
+    }
+    Ok((value, &text[end..]))
+}
+
+/// `get_unit_factor`: 1, or the factor of the unit `k`, `m` or `g`.
+fn unit_factor(rest: &[u8]) -> Option<i128> {
+    match rest.to_ascii_lowercase().as_slice() {
+        b"" => Some(1),
+        b"k" => Some(1 << 10),
+        b"m" => Some(1 << 20),
+        b"g" => Some(1 << 30),
+        _ => None,
+    }
+}
+
+/// What `git` makes of the value of an integer setting (`git_config_int`):
+/// a number of the range of an `int`, in any base `strtoimax` reads (`0x`
+/// hexadecimal, a leading `0` octal), with a unit `k`, `m` or `g`.
+pub(super) fn integer_of(key: &str, value: Option<&[u8]>) -> std::result::Result<i64, String> {
+    let bytes = value.unwrap_or_default();
+    let text = String::from_utf8_lossy(bytes);
+    let bad =
+        |reason: &str| format!("fatal: bad numeric config value '{text}' for '{key}': {reason}");
+    let (number, rest) = match number_of(bytes, true) {
+        Ok(read) => read,
+        Err(true) => return Err(bad("out of range")),
+        Err(false) => return Err(bad("invalid unit")),
+    };
+    let factor = unit_factor(rest).ok_or_else(|| bad("invalid unit"))?;
+    // `git_parse_signed`, with the bounds of an `int`.
+    let max = i128::from(i32::MAX);
+    if (number < 0 && (-max - 1) / factor > number) || (number > 0 && max / factor < number) {
+        return Err(bad("out of range"));
+    }
+    Ok((number * factor) as i64)
+}
+
+/// What `git` makes of the value of an unsigned setting
+/// (`git_config_ulong`): as [`integer_of`], without a minus anywhere, up
+/// to the largest `unsigned long`.
+pub(super) fn unsigned_of(key: &str, value: Option<&[u8]>) -> std::result::Result<u64, String> {
+    let bytes = value.unwrap_or_default();
+    let text = String::from_utf8_lossy(bytes);
+    let bad =
+        |reason: &str| format!("fatal: bad numeric config value '{text}' for '{key}': {reason}");
+    if bytes.contains(&b'-') {
+        return Err(bad("invalid unit"));
+    }
+    let (number, rest) = match number_of(bytes, false) {
+        Ok(read) => read,
+        Err(true) => return Err(bad("out of range")),
+        Err(false) => return Err(bad("invalid unit")),
+    };
+    let factor = unit_factor(rest).ok_or_else(|| bad("invalid unit"))?;
+    u64::try_from(number * factor).map_err(|_| bad("out of range"))
 }
 
 /// What `git` makes of a boolean value; `None` for one it refuses.
@@ -410,23 +485,28 @@ impl Facts {
 
     /// How long to wait for a lock, from a setting in milliseconds: a
     /// negative one waits without end, zero does not wait.
-    pub(super) fn lock_timeout(&self, key: &str, default: u64) -> gix::lock::acquire::Fail {
+    /// A value `git` cannot read stops it, as it stops `git`.
+    pub(super) fn lock_timeout(
+        &self,
+        key: &str,
+        default: u64,
+    ) -> std::result::Result<gix::lock::acquire::Fail, String> {
         use gix::lock::acquire::Fail;
-        let configured = self
-            .last(key)
-            .flatten()
-            .and_then(|value| std::str::from_utf8(value).ok()?.trim().parse::<i64>().ok());
+        let configured = match self.last(key) {
+            None => None,
+            Some(value) => Some(integer_of(key, value)?),
+        };
         let after = |milliseconds| {
             Fail::AfterDurationWithBackoff(std::time::Duration::from_millis(milliseconds))
         };
-        match configured {
+        Ok(match configured {
             None => after(default),
             Some(0) => Fail::Immediately,
             // Long enough to be without end for a command that a person
             // waits for.
             Some(milliseconds) if milliseconds < 0 => after(24 * 60 * 60 * 1000),
             Some(milliseconds) => after(milliseconds.unsigned_abs()),
-        }
+        })
     }
 
     /// The variables set in `section`, which has no subsection, in lower
@@ -751,6 +831,58 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As `git_parse_signed` and `git_parse_unsigned` read numbers, with
+    /// `strtoimax` and `strtoumax` in base 0.
+    #[test]
+    fn numbers_are_read_as_git_reads_them() {
+        let int = |value: &str| integer_of("a.b", Some(value.as_bytes()));
+        for (value, expected) in [
+            ("12", 12),
+            (" 12", 12),
+            ("+5", 5),
+            ("-7", -7),
+            ("0x10", 16),
+            ("0X1f", 31),
+            ("010", 8),
+            ("0", 0),
+            ("1k", 1024),
+            ("1K", 1024),
+            ("3m", 3 << 20),
+            ("1g", 1 << 30),
+            ("2147483647", 2_147_483_647),
+            ("-2147483647", -2_147_483_647),
+            ("-2147483648", -2_147_483_648),
+            ("-2m", -(2 << 20)),
+            ("0x7fffffff", 2_147_483_647),
+        ] {
+            assert_eq!(int(value), Ok(expected), "{value}");
+        }
+        for (value, reason) in [
+            ("", "invalid unit"),
+            ("x", "invalid unit"),
+            ("12 ", "invalid unit"),
+            ("08", "invalid unit"),
+            ("0x", "invalid unit"),
+            ("1kb", "invalid unit"),
+            ("2147483648", "out of range"),
+            ("-2147483649", "out of range"),
+            ("2g", "out of range"),
+            ("99999999999999999999", "out of range"),
+        ] {
+            let error = int(value).unwrap_err();
+            assert!(error.ends_with(reason), "{value}: {error}");
+        }
+        assert!(integer_of("a.b", None).is_err());
+        let ulong = |value: &str| unsigned_of("a.b", Some(value.as_bytes()));
+        assert_eq!(ulong("512m"), Ok(512 << 20));
+        assert_eq!(ulong("0x10"), Ok(16));
+        assert_eq!(ulong("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(ulong("16g"), Ok(16 << 30));
+        for value in ["-1", "1-", "18446744073709551616", "17179869184g", "", "1q"] {
+            assert!(ulong(value).is_err(), "{value}");
+        }
+    }
 
     #[test]
     fn booleans_are_read_as_git_reads_them() {

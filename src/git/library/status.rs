@@ -19,8 +19,8 @@ use super::filters::Converter;
 use super::pathspec::Pathspec;
 use super::renames::{self, Pair, Spec};
 use super::staged::{Blobs, basename_factor};
-use super::walk::{Flags, Tracked, Walk};
-use super::{Lib, Repo, byte_path, failed, unsupported};
+use super::walk::{Flags, Tracked, Walk, tracked_of};
+use super::{Lib, Repo, failed, in_tree, unsupported};
 use crate::error::{Error, Result};
 
 const S_IFMT: u32 = 0o170000;
@@ -85,7 +85,18 @@ pub(super) struct Stat {
     uid: u32,
     gid: u32,
     size: u32,
+    /// The size whole, as the file is read.
+    pub(super) length: u64,
     pub(super) mode: u32,
+}
+
+/// `munge_st_size`: a size cut to 32 bits, where a file of a multiple of
+/// 4 GiB does not look smudged.
+pub(super) fn munged_size(size: u64) -> u32 {
+    match (size as u32, size) {
+        (0, 1..) => 0x8000_0000,
+        (cut, _) => cut,
+    }
 }
 
 #[cfg(unix)]
@@ -97,7 +108,9 @@ pub(super) fn stat_of(found: &std::fs::Metadata) -> Stat {
         ino: found.ino() as u32,
         uid: found.uid(),
         gid: found.gid(),
-        size: found.size() as u32,
+        // Compared as Git compares it, with the size it keeps.
+        size: munged_size(found.size()),
+        length: found.size(),
         mode: found.mode(),
     }
 }
@@ -123,7 +136,8 @@ pub(super) fn stat_of(found: &std::fs::Metadata) -> Stat {
         ino: 0,
         uid: 0,
         gid: 0,
-        size: found.len() as u32,
+        size: munged_size(found.len()),
+        length: found.len(),
         mode,
     }
 }
@@ -259,6 +273,8 @@ pub(super) struct Examination<'r> {
     /// The second the index file was written in; 0 where there is none.
     written: u32,
     index: PathBuf,
+    /// The index file as the command read it, where it read it whole.
+    read: Option<std::sync::Arc<gix::index::File>>,
     exported: Option<&'r Path>,
     /// Made where the content of a file is first looked at.
     pub(super) converter: Option<Converter<'r>>,
@@ -269,6 +285,30 @@ pub(super) struct Examination<'r> {
     links: HashMap<Vec<u8>, bool>,
     /// Whether the settings of submodules were found to be none.
     submodules_read: bool,
+    /// What `lstat` found at paths looked at ahead, each taken once.
+    looked: HashMap<Vec<u8>, Looked>,
+}
+
+/// What `lstat` finds at the path of an entry.
+enum Looked {
+    Found(std::fs::Metadata),
+    Missing,
+    Unreadable,
+}
+
+fn look(file: &Path) -> Looked {
+    match file.symlink_metadata() {
+        Ok(found) => Looked::Found(found),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Looked::Missing
+        }
+        Err(_) => Looked::Unreadable,
+    }
 }
 
 impl<'r> Examination<'r> {
@@ -285,12 +325,63 @@ impl<'r> Examination<'r> {
             comparison: Comparison::read(repo)?,
             written,
             index,
+            read: None,
             exported,
             converter: None,
             stacked: false,
             links: HashMap::new(),
             submodules_read: false,
+            looked: HashMap::new(),
         })
+    }
+
+    /// `preload_index`: looks at the files of `paths`, of an index of
+    /// `total` entries, in threads before they are compared, as `git`
+    /// does under `core.preloadIndex`: a thread for each 500 entries, 20
+    /// at most, none below two. [`Self::found`] takes what they found.
+    pub(super) fn look_ahead(&mut self, total: usize, paths: &[&[u8]]) -> Result<()> {
+        const THREAD_COST: usize = 500;
+        const MAX_PARALLEL: usize = 20;
+        let threads = (total / THREAD_COST).min(MAX_PARALLEL);
+        if threads < 2 || paths.is_empty() || !last_boolean(self.repo, "core.preloadIndex", true)? {
+            return Ok(());
+        }
+        let root = self.repo.root.as_path();
+        let part = paths.len().div_ceil(threads);
+        let looked = std::thread::scope(|scope| {
+            let looking: Vec<_> = paths
+                .chunks(part)
+                .map(|chunk| {
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        // A path the system cannot take is refused when
+                        // it is asked about.
+                        chunk
+                            .iter()
+                            .filter_map(|path| {
+                                let file = in_tree(root, path).ok()?;
+                                Some((path.to_vec(), look(&file)))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            // The paths of a thread that did not start or ended early
+            // are looked at when they are asked about.
+            looking
+                .into_iter()
+                .filter_map(|thread| thread.ok()?.join().ok())
+                .flatten()
+                .collect::<Vec<_>>()
+        });
+        self.looked.extend(looked);
+        Ok(())
+    }
+
+    /// Has the converter read the attributes of the index file `file`,
+    /// which the command read, rather than read the file again.
+    pub(super) fn reading(mut self, file: &std::sync::Arc<gix::index::File>) -> Self {
+        self.read = Some(file.clone());
+        self
     }
 
     /// Has the converter read the attribute files of directories as `git`
@@ -305,7 +396,12 @@ impl<'r> Examination<'r> {
     /// The converter, made when the content of a file is first looked at.
     pub(super) fn converter(&mut self) -> Result<&mut Converter<'r>> {
         if self.converter.is_none() {
-            let mut converter = self.repo.converter(Some(&self.index), self.exported)?;
+            let mut converter = match &self.read {
+                Some(file) => self
+                    .repo
+                    .converter_along(Some(file.clone()), self.exported)?,
+                None => self.repo.converter(Some(&self.index), self.exported)?,
+            };
             if self.stacked {
                 converter.stack_attributes();
             }
@@ -315,7 +411,7 @@ impl<'r> Examination<'r> {
     }
 
     fn file(&self, path: &[u8]) -> Result<PathBuf> {
-        Ok(self.repo.root.join(byte_path(path)?))
+        in_tree(&self.repo.root, path)
     }
 
     /// `has_symlink_leading_path`.
@@ -357,19 +453,14 @@ impl<'r> Examination<'r> {
 
     /// `check_removed` for an entry of mode `mode` at `path`.
     pub(super) fn found(&mut self, path: &[u8], mode: u32) -> Result<Found> {
-        let found = match self.file(path)?.symlink_metadata() {
-            Ok(found) => found,
-            Err(error) => {
-                let missing = matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                );
-                return Ok(if missing {
-                    Found::Removed
-                } else {
-                    Found::Unreadable
-                });
-            }
+        let looked = match self.looked.remove(path) {
+            Some(looked) => looked,
+            None => look(&self.file(path)?),
+        };
+        let found = match looked {
+            Looked::Found(found) => found,
+            Looked::Missing => return Ok(Found::Removed),
+            Looked::Unreadable => return Ok(Found::Unreadable),
         };
         if self.leads_through_link(path)? {
             return Ok(Found::Removed);
@@ -395,16 +486,19 @@ impl<'r> Examination<'r> {
         Ok(false)
     }
 
-    /// `ce_compare_data`: whether the content of the file, as the
-    /// repository would store it, is another blob.
-    fn data_differs(&mut self, kept: &Kept<'_>) -> Result<bool> {
-        let Ok(content) = std::fs::read(self.file(kept.path)?) else {
-            return Ok(true);
-        };
-        let hash = self.repo.inner.object_hash();
-        let converted = self.converter()?.cleaned(kept.path, content, false)?;
-        let id = gix::objs::compute_hash(hash, gix::objs::Kind::Blob, &converted).lib()?;
-        Ok(id != kept.id)
+    /// `ce_compare_data`: whether the content of the file of `length`
+    /// bytes, as the repository would store it, is another blob; a file
+    /// that cannot be read counts as another.
+    fn data_differs(&mut self, kept: &Kept<'_>, length: u64) -> Result<bool> {
+        Ok(
+            match self
+                .converter()?
+                .indexed(kept.path, Some(length), false, false)?
+            {
+                Ok(id) => id != kept.id,
+                Err(_) => true,
+            },
+        )
     }
 
     /// `ce_compare_link`.
@@ -422,7 +516,7 @@ impl<'r> Examination<'r> {
     /// `ce_modified_check_fs`.
     pub(super) fn content_changes(&mut self, kept: &Kept<'_>, found: &Stat) -> Result<u32> {
         match found.mode & S_IFMT {
-            S_IFREG => Ok(if self.data_differs(kept)? {
+            S_IFREG => Ok(if self.data_differs(kept, found.length)? {
                 DATA_CHANGED
             } else {
                 0
@@ -745,7 +839,8 @@ impl Repo {
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         if let Some(file) = &file {
             let written = file.timestamp().unix_seconds() as u32;
-            let mut examination = Examination::new(self, index_path.clone(), index, written)?;
+            let mut examination =
+                Examination::new(self, index_path.clone(), index, written)?.reading(file);
             self.worktree_changes(
                 file,
                 &pathspec,
@@ -771,7 +866,12 @@ impl Repo {
                 ..Flags::default()
             };
             let mut excludes = self.excludes()?;
-            let tracked = Tracked::new(self.tracked_entries(&index_path)?, excludes.fold);
+            // The entries of the index as read above, as `git` reads it once.
+            let entries = match &file {
+                Some(file) => tracked_of(file, &index_path)?,
+                None => Vec::new(),
+            };
+            let tracked = Tracked::new(entries, excludes.fold);
             let mut walk = Walk::new(self, &tracked, &mut excludes, &pathspec, flags)?;
             walk.fill()?;
             others = std::mem::take(&mut walk.entries);
@@ -797,6 +897,22 @@ impl Repo {
     ) -> Result<()> {
         use gix::index::entry::Flags as EntryFlags;
         let entries = file.entries();
+        // The paths compared below, looked at ahead.
+        let mut asked: Vec<&[u8]> = entries
+            .iter()
+            .filter(|entry| {
+                entry.stage_raw() != 0
+                    || !(entry.flags.contains(EntryFlags::SKIP_WORKTREE)
+                        || entry.flags.contains(EntryFlags::ASSUME_VALID))
+            })
+            .filter(|entry| {
+                let gitlink = entry.mode.bits() == MODE_GITLINK;
+                pathspec.matches(entry.path(file), gitlink) != 0
+            })
+            .map(|entry| -> &[u8] { entry.path(file) })
+            .collect();
+        asked.dedup();
+        examination.look_ahead(entries.len(), &asked)?;
         let mut pairs = Vec::new();
         let mut at = 0;
         while at < entries.len() {

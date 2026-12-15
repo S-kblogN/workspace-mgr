@@ -31,9 +31,26 @@ start `git`.
   files the same way. Files are written out (`refresh`, `discard`, the
   preparation of a stored revision) as `git checkout-index` writes them,
   through the smudge filters, with their modes and links.
+- Files are hashed as Git's `index_fd` hashes them: a file that a filter
+  cleans is fed to it from the file, a file above `core.bigFileThreshold`
+  that nothing converts is hashed, and staged, as it is read rather than
+  held in memory, and a file that shrank after it was found is a short
+  read, as in Git. The size the index keeps is cut to 32 bits as Git cuts
+  it.
+- A status reads the index file once. Before a status or `git add -A`
+  compares the files of an index of 1,000 entries or more, they are looked
+  at in threads, as Git preloads the index under `core.preloadIndex`.
+- `git add -A` in the process reads the index again, and stages anew, where
+  another process wrote it meanwhile, as the other index writes do.
+- A long-running filter that breaks the protocol is asked to end with
+  `SIGTERM`, as Git asks it, and killed 2 seconds later if it is still
+  there. An entry whose object is no blob is not written out, as Git
+  writes none.
 - The temporary checkout of a stored revision is registered, removed and
   pruned in the process, as `git worktree` does it.
-- Refused as unsupported setups: a sparse checkout where the work tree is
+- Refused as unsupported setups: a path of the work tree that is longer
+  from the root of the file system than the system takes, which Git reads
+  from the root of the work tree; a sparse checkout where the work tree is
   walked, staged or given a new checkout; a repository of its own at a
   path of the index or one `git add` would record as a submodule; names
   of the index that differ only in case under `core.ignoreCase`, or a
@@ -44,6 +61,16 @@ start `git`.
   links between checkouts (`worktree.useRelativePaths`), a
   `config.worktree` that may set `core.bare` or `core.worktree`, a
   `reference-transaction` hook and a checkout named `@`.
+
+### Fixed
+
+- Integer settings (`core.filesRefLockTimeout`, `core.packedRefsTimeout`,
+  `core.bigFileThreshold`) are read as Git reads them: in hexadecimal and
+  octal too, with the units `k`, `m` and `g`, within Git's range, and a
+  bad value stops the command with Git's error.
+- A `.gitattributes` of the work tree that cannot be read, or that is a
+  symbolic link, is warned of and the index's is read in its place, as
+  Git does, where the command used to fail.
 
 ## [0.8.26] - 2026-12-15
 

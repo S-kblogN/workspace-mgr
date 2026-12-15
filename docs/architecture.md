@@ -519,7 +519,15 @@ How they work:
   refreshes the index: by the stat data the index keeps, to the second,
   and by content, through the filters, where the stat data cannot decide
   or the entry may have changed in the second the index was written. The
-  index is not written.
+  index file is read once for all of it and is not written. As `git`
+  preloads the index, the files of an index of 1,000 entries or more are
+  looked at in threads first, one for each 500 entries and 20 at most,
+  unless `core.preloadIndex` is false; `add_all` looks at them so too.
+  A file is hashed as `index_fd` hashes it: one that a filter cleans is
+  fed to it from the file, one above `core.bigFileThreshold` that nothing
+  converts is hashed as it is read, and the rest is read whole, its size
+  as it was found, so that a file that shrank meanwhile is a short read:
+  changed for a status, a failure for `add_all`.
 - `add_all` stages what the pathspecs select as `git add -A` does: an
   entry whose file changed is hashed again through the filters, or goes
   where its file went; an unresolved path becomes the file of the work
@@ -543,7 +551,7 @@ How they work:
   --force` writes them: a file the stat data shows unchanged is left,
   anything else in the way goes, a directory with all it holds, the
   directories that lead to the entry are made, and the content passes the
-  smudge filters, streamed or converted whole as Git decides, with the
+  smudge filters, converted whole in memory, with the
   attribute files of the work tree and of the index read as Git reads
   them while it writes, so that an attribute file the command replaced is
   read from the index. A file gets the mode 0777 or 0666 before the umask,
@@ -798,6 +806,10 @@ and left:
   loose object being written leaves its temporary `.tmp*` file in
   `objects`, which `git prune` does not remove. Each window is the few
   milliseconds of one write; the program installs no handler of signals.
+  An interrupt while `add_worktree` makes a checkout leaves the new
+  registration with its `locked` file, which keeps `git worktree prune`
+  away, and the checkout's directory, where Git removes both on such a
+  signal; `git worktree remove --force --force` clears them.
 - `remote_urls` prints bytes of a URL that are not UTF-8 as the Unicode
   replacement character. `config_read` gives the last value of a key with
   several values where `git config --bool` would fail, and refuses a path
@@ -870,11 +882,17 @@ and left:
   and its files are looked at each time, with the answer Git gives with
   them. `checkout.workers` is not read either; the files written are those
   Git writes in one worker.
-- `add_all` writes every new object loose, where `git add` streams a file
-  above `core.bigFileThreshold` into a pack of its own.
-- A long-running filter process is stopped with `SIGKILL` once the command
-  is done with it, where Git closes its input and waits; the filters
-  are not given `GIT_EXEC_PATH`.
+- `add_all` writes every new object loose: a file above
+  `core.bigFileThreshold` that nothing converts is streamed into a loose
+  object, where `git add` streams it into a pack of its own.
+  `checkout_index` converts every blob whole in memory, where Git streams
+  one that only line ends or `ident` change; the files written are the
+  same.
+- A long-running filter process is closed and waited for once the command
+  is done with it, as Git does. One that breaks the protocol is asked to
+  end with `SIGTERM`, as Git asks it, and killed if it is still there 2
+  seconds later, where Git waits for it; the filters are not given
+  `GIT_EXEC_PATH`.
 - `add_worktree` always makes the empty `refs` directory in a new
   registration, as newer releases of Git do; Git 2.39 makes none. A linked
   checkout whose `gitdir` record is relative is listed by `worktrees` as

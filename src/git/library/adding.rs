@@ -39,12 +39,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::super::facts::boolean_of;
-use super::filters::Converter;
+use super::filters::{Converter, Unindexed};
 use super::index_writes::{Entry, Index};
 use super::pathspec::{Asked, Pathspec};
-use super::status::{DATA_CHANGED, Examination, Found, Kept, created_mode, last_boolean, stat_of};
+use super::status::{
+    DATA_CHANGED, Examination, Found, Kept, created_mode, last_boolean, munged_size, stat_of,
+};
 use super::walk::{Flags, Tracked, Walk};
-use super::{Repo, byte_path, failed, unsupported};
+use super::{Repo, failed, in_tree, unsupported};
 use crate::error::{Error, Result};
 
 const S_IFMT: u32 = 0o170000;
@@ -64,22 +66,13 @@ fn beyond_link(root: &Path, path: &[u8]) -> Result<bool> {
         if *byte != b'/' || at == 0 {
             continue;
         }
-        match root.join(byte_path(&path[..at])?).symlink_metadata() {
+        match in_tree(root, &path[..at])?.symlink_metadata() {
             Ok(found) if found.file_type().is_symlink() => return Ok(true),
             Ok(found) if found.is_dir() => {}
             _ => return Ok(false),
         }
     }
     Ok(false)
-}
-
-/// `munge_st_size`: a size cut to 32 bits, where a file of a multiple of
-/// 4 GiB does not look smudged.
-fn munged_size(size: u64) -> u32 {
-    match (size as u32, size) {
-        (0, 1..) => 0x8000_0000,
-        (cut, _) => cut,
-    }
 }
 
 /// What the index keeps of a file: the seconds and nanoseconds of the
@@ -425,6 +418,23 @@ impl<'r> Adding<'r> {
         // other stages resolve the path. Git 2.39 matches every entry
         // afresh and keeps the path as it is.
         let mut recorded = vec![0; pathspec.len()];
+        // The paths compared below, looked at ahead.
+        let asked: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|key| &self.held[key].entry)
+            .filter(|entry| entry.stage != 0 || !(entry.skip_worktree || entry.assume_valid))
+            .filter(|entry| {
+                let asked = Asked {
+                    directory: entry.mode == MODE_GITLINK,
+                    leading: false,
+                };
+                pathspec.matches_with(&entry.path, asked, None) != 0
+            })
+            .map(|entry| entry.path.clone())
+            .collect();
+        let mut asked: Vec<&[u8]> = asked.iter().map(Vec::as_slice).collect();
+        asked.dedup();
+        self.examination.look_ahead(keys.len(), &asked)?;
         let mut at = 0;
         while at < keys.len() {
             let entry = &self.held[&keys[at]].entry;
@@ -567,7 +577,7 @@ impl<'r> Adding<'r> {
     /// `git` reports as an error and, under `add.ignoreErrors`, goes on
     /// after.
     fn add(&mut self, path: &[u8]) -> Result<std::result::Result<(), String>> {
-        let file = self.repo.root.join(byte_path(path)?);
+        let file = in_tree(&self.repo.root, path)?;
         let metadata = match file.symlink_metadata() {
             Ok(metadata) => metadata,
             Err(error) => return failed(format!("unable to stat '{}': {error}", shown(path))),
@@ -616,9 +626,13 @@ impl<'r> Adding<'r> {
                 return Ok(Ok(()));
             }
         }
-        let stored = match kind {
+        let id = match kind {
             S_IFLNK => match std::fs::read_link(&file) {
-                Ok(target) => target.as_os_str().as_encoded_bytes().to_vec(),
+                Ok(target) => {
+                    let target = target.as_os_str().as_encoded_bytes();
+                    let id = self.repo.write_object("blob", target)?;
+                    self.repo.id(&id).expect("an ID the library wrote")
+                }
                 Err(error) => {
                     return Ok(Err(format!(
                         "readlink(\"{0}\"): {error}\nunable to index file '{0}'",
@@ -626,18 +640,34 @@ impl<'r> Adding<'r> {
                     )));
                 }
             },
-            _ => match std::fs::read(&file) {
-                Ok(content) => self.converter()?.cleaned(path, content, true)?,
-                Err(error) => {
+            // `index_path`, with the size the file was found with.
+            _ => match self
+                .converter()?
+                .indexed(path, Some(metadata.len()), true, true)?
+            {
+                Ok(id) => id,
+                Err(Unindexed::Open(error)) => {
                     return Ok(Err(format!(
                         "open(\"{0}\"): {error}\nunable to index file '{0}'",
                         shown(path)
                     )));
                 }
+                Err(Unindexed::Read(error)) => {
+                    return Ok(Err(format!(
+                        "read error while indexing {0}: {error}\n{0}: failed to insert into \
+                         database\nunable to index file '{0}'",
+                        shown(path)
+                    )));
+                }
+                Err(Unindexed::Short) => {
+                    return Ok(Err(format!(
+                        "short read while indexing {0}\n{0}: failed to insert into \
+                         database\nunable to index file '{0}'",
+                        shown(path)
+                    )));
+                }
             },
         };
-        let id = self.repo.write_object("blob", &stored)?;
-        let id = self.repo.id(&id).expect("an ID the library wrote");
         // A file that is the entry of another case takes its name.
         if let Some(alias) = alias
             && alias != name
@@ -688,7 +718,7 @@ impl<'r> Adding<'r> {
             .map(|(at, _)| at.clone())
             .collect();
         for at in racy {
-            let Ok(metadata) = self.repo.root.join(byte_path(&at.0)?).symlink_metadata() else {
+            let Ok(metadata) = in_tree(&self.repo.root, &at.0)?.symlink_metadata() else {
                 continue;
             };
             let found = stat_of(&metadata);
@@ -860,7 +890,7 @@ impl Repo {
                 if path.is_empty() {
                     continue;
                 }
-                let exists = self.root.join(byte_path(path)?).symlink_metadata().is_ok();
+                let exists = in_tree(&self.root, path)?.symlink_metadata().is_ok();
                 if pathspec.is_pattern(at) || !exists {
                     return failed(format!(
                         "pathspec '{}' did not match any files",

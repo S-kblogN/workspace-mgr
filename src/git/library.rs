@@ -422,6 +422,45 @@ impl Repo {
     }
 }
 
+impl Repo {
+    /// Stores the blob of the `size` bytes of the file at `file`, whose ID
+    /// read before is `id`, as a loose object read as it is written; an
+    /// object stored already is freshened as [`Self::write_object`]
+    /// freshens it. The ID of what was written, which is another where the
+    /// file changed meanwhile.
+    fn write_streamed(
+        &self,
+        file: &Path,
+        size: u64,
+        id: gix::ObjectId,
+    ) -> Result<std::result::Result<gix::ObjectId, filters::Unindexed>> {
+        if self.header(id)?.is_some() && self.freshened(&id) {
+            return Ok(Ok(id));
+        }
+        let mut tries = 0;
+        let written = loop {
+            let opened = match std::fs::File::open(file) {
+                Ok(opened) => opened,
+                Err(error) => return Ok(Err(filters::Unindexed::Open(error))),
+            };
+            let mut exact = filters::Exact::new(opened, size);
+            let kind = gix::objs::Kind::Blob;
+            match gix::objs::Write::write_stream(&self.inner.objects, kind, size, &mut exact) {
+                Ok(written) => break written,
+                Err(_) if exact.short => return Ok(Err(filters::Unindexed::Short)),
+                Err(_) if tries < 3 => tries += 1,
+                Err(error) => return failed(format!("cannot write Git object {id}: {error}")),
+            }
+        };
+        if self.header(written)?.is_none() {
+            return failed(format!(
+                "Git object {written} written by the Git library cannot be read back"
+            ));
+        }
+        Ok(Ok(written))
+    }
+}
+
 /// `git` reads at most this many refs to resolve one name.
 const CHAIN: usize = 5;
 
@@ -739,8 +778,12 @@ impl Repo {
             };
             let prepared = self.inner.refs.transaction().prepare(
                 [edit],
-                facts.lock_timeout("core.filesreflocktimeout", 100),
-                facts.lock_timeout("core.packedrefstimeout", 1000),
+                facts
+                    .lock_timeout("core.filesreflocktimeout", 100)
+                    .map_err(Error::message)?,
+                facts
+                    .lock_timeout("core.packedrefstimeout", 1000)
+                    .map_err(Error::message)?,
             );
             match prepared {
                 Ok(transaction) => {
@@ -2667,6 +2710,31 @@ pub(super) fn valid_ref_name(name: &str) -> bool {
     gix::validate::reference::name(name.into()).is_ok()
 }
 
+/// The longest path the system takes in one piece, with its closing NUL
+/// (`PATH_MAX`, `MAXPATHLEN`).
+#[cfg(target_os = "macos")]
+const PATH_MAX: usize = 1024;
+#[cfg(not(target_os = "macos"))]
+const PATH_MAX: usize = 4096;
+
+/// `relative`, a path of the work tree, below `root`. Refused where the
+/// whole path is longer than the system takes (`ENAMETOOLONG`) while
+/// `relative` is not: `git` names the path from the root of the work tree
+/// and reads what the program could not, which would take it for absent.
+fn in_tree(root: &Path, relative: &[u8]) -> Result<PathBuf> {
+    let path = root.join(byte_path(relative)?);
+    if path.as_os_str().len() >= PATH_MAX && relative.len() < PATH_MAX {
+        return unsupported(format!(
+            "a path of the work tree longer from the root of the file system than the system \
+             takes ({} bytes, {PATH_MAX} at most), which `git` reads from the root of the work \
+             tree: {}",
+            path.as_os_str().len(),
+            String::from_utf8_lossy(relative)
+        ));
+    }
+    Ok(path)
+}
+
 #[cfg(unix)]
 fn byte_path(bytes: &[u8]) -> Result<&Path> {
     use std::os::unix::ffi::OsStrExt;
@@ -3182,7 +3250,7 @@ fn plain_query(root: &Path, path: &[u8], directories: &mut HashMap<Vec<u8>, bool
         let is_directory = match directories.get(leading) {
             Some(known) => *known,
             None => {
-                let found = match root.join(byte_path(leading)?).symlink_metadata() {
+                let found = match in_tree(root, leading)?.symlink_metadata() {
                     Ok(found) if found.file_type().is_symlink() => {
                         return failed(format!("{shown:?} is beyond a symbolic link"));
                     }
@@ -3383,7 +3451,7 @@ fn rules_below(
                         source.push(b'/');
                     }
                     source.extend_from_slice(b".gitignore");
-                    let file = root.join(byte_path(&source)?);
+                    let file = in_tree(root, &source)?;
                     let file = IgnoreFile::load(&file, &source, false, fold)?;
                     loaded.insert(directory.to_vec(), file.clone());
                     file
@@ -3393,8 +3461,7 @@ fn rules_below(
             reached += name.len() + 1;
         }
         if decided.is_none() {
-            let is_dir = root
-                .join(byte_path(path)?)
+            let is_dir = in_tree(root, path)?
                 .symlink_metadata()
                 .is_ok_and(|found| found.is_dir());
             let files = in_order(&own, [exclude, global]);

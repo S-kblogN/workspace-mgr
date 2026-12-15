@@ -488,8 +488,12 @@ impl Repo {
             };
             let prepared = self.inner.refs.transaction().prepare(
                 [edit],
-                facts.lock_timeout("core.filesreflocktimeout", 100),
-                facts.lock_timeout("core.packedrefstimeout", 1000),
+                facts
+                    .lock_timeout("core.filesreflocktimeout", 100)
+                    .map_err(Error::message)?,
+                facts
+                    .lock_timeout("core.packedrefstimeout", 1000)
+                    .map_err(Error::message)?,
             );
             let error = match prepared {
                 Ok(transaction) => match transaction.commit(None::<gix::actor::SignatureRef<'_>>) {

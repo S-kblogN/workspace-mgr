@@ -403,3 +403,131 @@ fn exclusions_name_what_they_are_written_for() {
         "{git:?}"
     );
 }
+
+/// Files larger than `core.bigFileThreshold` that nothing converts are
+/// hashed, and written, as they are read, as `git` streams them: changed
+/// with the same size, unchanged, new and stored already, in a status, in
+/// `git hash-object` and in `git add`.
+#[test]
+fn files_over_the_big_file_threshold_are_read_as_git_reads_them() {
+    use crate::git::library::{IgnoredFiles, StatusRequest, UntrackedFiles};
+    if !alone!() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let big = |byte: u8| vec![byte; 200_000];
+        let repo = based(
+            &root.join("big"),
+            format,
+            &[
+                ("t/same.bin", &big(b's')),
+                ("t/changed.bin", &big(b'c')),
+                ("t/small.txt", b"small\n"),
+            ],
+        );
+        git(&repo, ["config", "core.bigFileThreshold", "1k"]);
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        // Long ago, so that the size and time of its entry no longer tell
+        // the change; the index is refreshed before it.
+        file(&repo, "t/changed.bin", &big(b'd'));
+        file(&repo, "t/new.bin", &big(b'n'));
+        file(&repo, "t/again.bin", &big(b's'));
+        let request = StatusRequest {
+            untracked: Some(UntrackedFiles::All),
+            ignored: IgnoredFiles::No,
+            renames: false,
+            nul: false,
+        };
+        let status = agree(&repo, Expect::Same, |side| side.status(None, request, &[])).unwrap();
+        let status = String::from_utf8(status).unwrap();
+        assert!(status.contains(" M t/changed.bin"), "{status}");
+        assert!(!status.contains("same.bin"), "{status}");
+        timed(&repo.root.join("t/changed.bin"), long_ago);
+        let paths = ["t/new.bin", "t/same.bin", "t/changed.bin", "t/small.txt"];
+        let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+        let hashes = agree(&repo, Expect::Same, |side| side.worktree_hashes(&paths)).unwrap();
+        assert_eq!(hashes[0], git(&repo, ["hash-object", "t/new.bin"]));
+        let (entries, failed) = added(&repo, &[":(literal)t"]);
+        assert!(!failed);
+        assert!(
+            holds(&entries, "t/new.bin") && holds(&entries, "t/again.bin"),
+            "{entries:?}"
+        );
+        // What the program wrote is there whole.
+        for id in [&hashes[0], &hashes[2]] {
+            assert_eq!(git(&repo, ["cat-file", "-s", id]), "200000");
+        }
+    }
+}
+
+/// An index large enough for `git` to look at its files in threads
+/// (`preload_index`), with files changed, removed, unchanged and made
+/// racy across it: a status and `git add` agree with and without
+/// `core.preloadIndex`.
+#[test]
+fn a_large_index_is_compared_as_git_compares_it() {
+    use crate::git::library::{IgnoredFiles, StatusRequest, UntrackedFiles};
+    if !alone!() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let names: Vec<String> = (0..1600)
+            .map(|at| format!("d{}/f{at}.txt", at % 37))
+            .collect();
+        let contents: Vec<Vec<u8>> = names
+            .iter()
+            .map(|name| format!("{name}\n").into_bytes())
+            .collect();
+        let files: Vec<(&str, &[u8])> = names
+            .iter()
+            .zip(&contents)
+            .map(|(name, content)| (name.as_str(), content.as_slice()))
+            .collect();
+        let repo = based(&root.join("large"), format, &files);
+        // Stat data written a while ago, then files changed with the same
+        // size and time, removed, and replaced by directories.
+        let past = SystemTime::now() - Duration::from_secs(1000);
+        for name in &names {
+            timed(&repo.root.join(name), past);
+        }
+        git(&repo, ["update-index", "--refresh"]);
+        private(&repo, &["update-index", "--refresh"], None);
+        for (at, name) in names.iter().enumerate() {
+            let place = repo.root.join(name);
+            match at % 97 {
+                1 => {
+                    fs::write(&place, name.to_uppercase()).unwrap();
+                    timed(&place, past);
+                }
+                2 => fs::remove_file(&place).unwrap(),
+                3 => {
+                    fs::remove_file(&place).unwrap();
+                    fs::create_dir(&place).unwrap();
+                }
+                4 => fs::write(&place, "longer than it was\n").unwrap(),
+                _ => {}
+            }
+        }
+        let request = StatusRequest {
+            untracked: Some(UntrackedFiles::All),
+            ignored: IgnoredFiles::No,
+            renames: false,
+            nul: false,
+        };
+        for preload in ["true", "false"] {
+            git(&repo, ["config", "core.preloadIndex", preload]);
+            let status =
+                agree(&repo, Expect::Same, |side| side.status(None, request, &[])).unwrap();
+            let status = String::from_utf8(status).unwrap();
+            assert!(status.lines().count() > 40, "{status}");
+            let pathspecs = [":(literal)d1", ":(glob)d2*/**"];
+            let (entries, failed) = added(&repo, &pathspecs);
+            assert!(!failed);
+            assert!(entries.len() > 1000, "{}", entries.len());
+        }
+    }
+}

@@ -17,9 +17,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use super::super::facts::boolean_of;
+use super::super::facts::{boolean_of, unsigned_of};
 use super::attributes::{Attributes, Value};
-use super::{Lib, Repo, byte_path, failed, unsupported};
+use super::{Lib, Repo, failed, in_tree, unsupported};
 use crate::error::{Error, Result};
 
 /// `filter.<name>.*`.
@@ -60,6 +60,108 @@ enum AutoCrlf {
     False,
     True,
     Input,
+}
+
+/// What a filter reads: bytes in memory, or a file of the work tree,
+/// read to its end as `git` reads one it hands to a filter as a file
+/// descriptor (`copy_fd`, `write_packetized_from_fd_no_flush`).
+#[derive(Clone, Copy)]
+enum Source<'s> {
+    Bytes(&'s [u8]),
+    File(&'s std::fs::File),
+}
+
+/// Why a file of the work tree was not indexed, as `index_fd` and the
+/// command that called it tell it.
+#[derive(Debug)]
+pub(super) enum Unindexed {
+    /// It could not be opened.
+    Open(std::io::Error),
+    /// It could not be read.
+    Read(std::io::Error),
+    /// It held fewer bytes than its size said.
+    Short,
+}
+
+/// Bytes of a file to read for indexing it, and no more; fewer is an
+/// error, so that no object is written of them.
+pub(super) struct Exact<R> {
+    inner: R,
+    left: u64,
+    /// Whether it ended before its size.
+    pub(super) short: bool,
+}
+
+impl<R: Read> Exact<R> {
+    pub(super) fn new(inner: R, size: u64) -> Self {
+        Exact {
+            inner,
+            left: size,
+            short: false,
+        }
+    }
+}
+
+impl<R: Read> Read for Exact<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        let wanted = buffer
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buffer[..wanted])?;
+        if read == 0 {
+            self.short = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read while indexing",
+            ));
+        }
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+/// `read_in_full` of `size` bytes, as `index_core` reads a file whole.
+fn read_exactly(file: &std::fs::File, size: u64) -> std::result::Result<Vec<u8>, Unindexed> {
+    let mut exact = Exact::new(file, size);
+    // Not more than this ahead of what is there.
+    let mut content = Vec::with_capacity(usize::try_from(size.min(1 << 26)).unwrap_or(0));
+    match exact.read_to_end(&mut content) {
+        Ok(_) => Ok(content),
+        Err(_) if exact.short => Err(Unindexed::Short),
+        Err(error) => Err(Unindexed::Read(error)),
+    }
+}
+
+/// The ID of the blob of the `size` bytes of `file`, hashed as they are
+/// read (`index_blob_bulk_checkin` without a write).
+fn hashed_as_read(
+    file: &std::fs::File,
+    size: u64,
+    kind: gix::hash::Kind,
+) -> Result<std::result::Result<gix::ObjectId, Unindexed>> {
+    let mut hasher = gix::hash::hasher(kind);
+    hasher.update(&gix::objs::encode::loose_header(
+        gix::objs::Kind::Blob,
+        size,
+    ));
+    let mut exact = Exact::new(file, size);
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        match exact.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) if exact.short => return Ok(Err(Unindexed::Short)),
+            Err(error) => return Ok(Err(Unindexed::Read(error))),
+        }
+    }
+    let id = hasher
+        .try_finalize()
+        .map_err(|error| Error::message(format!("cannot hash a file of the work tree: {error}")))?;
+    Ok(Ok(id))
 }
 
 /// How one path is converted.
@@ -476,11 +578,11 @@ impl Running {
         }
     }
 
-    /// `subprocess_stop`: the process ended at once. `git` sends it
-    /// `SIGTERM`; the standard library sends `SIGKILL`, which ends it as
-    /// well.
+    /// `subprocess_stop`: the process asked to end with `SIGTERM`, as
+    /// `git` asks it, and waited for; one still there after a grace is
+    /// killed, where `git` would wait on.
     fn stop(mut self) {
-        let _ = self.child.kill();
+        crate::process::stop(&mut self.child);
         self.finish();
     }
 }
@@ -640,7 +742,7 @@ const DELAY: u8 = 4;
 fn exchange(
     running: &mut Running,
     path: &[u8],
-    src: &[u8],
+    src: Source<'_>,
     wanted: Capability,
     blob: Option<&str>,
     status: &mut Vec<u8>,
@@ -662,8 +764,23 @@ fn exchange(
             .and_then(|()| packet_text(&mut out, &[b"blob=".as_slice(), blob.as_bytes()].concat()));
     }
     written = written.and_then(|()| flush_packet(&mut out));
-    for chunk in src.chunks(LARGE_PACKET_DATA_MAX) {
-        written = written.and_then(|()| packet(&mut out, chunk));
+    match src {
+        Source::Bytes(bytes) => {
+            for chunk in bytes.chunks(LARGE_PACKET_DATA_MAX) {
+                written = written.and_then(|()| packet(&mut out, chunk));
+            }
+        }
+        Source::File(mut file) => {
+            let mut chunk = vec![0; LARGE_PACKET_DATA_MAX];
+            while written.is_ok() {
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => written = packet(&mut out, &chunk[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => written = Err(error),
+                }
+            }
+        }
     }
     let written = written
         .and_then(|()| flush_packet(&mut out))
@@ -706,6 +823,9 @@ pub(in crate::git) struct Converter<'r> {
     environment: Vec<(OsString, OsString)>,
     processes: HashMap<Vec<u8>, Running>,
     errors: Errors,
+    /// `core.bigFileThreshold`: a larger file that nothing converts is not
+    /// read whole.
+    big_file_threshold: u64,
 }
 
 impl Drop for Converter<'_> {
@@ -732,6 +852,20 @@ impl Repo {
     pub(in crate::git) fn converter(
         &self,
         index: Option<&Path>,
+        exported: Option<&Path>,
+    ) -> Result<Converter<'_>> {
+        let index = match index {
+            Some(index) => self.read_index(index)?,
+            None => None,
+        };
+        self.converter_along(index, exported)
+    }
+
+    /// [`Self::converter`] along with the index file `index` as it was
+    /// read, none for no index.
+    pub(super) fn converter_along(
+        &self,
+        index: Option<std::sync::Arc<gix::index::File>>,
         exported: Option<&Path>,
     ) -> Result<Converter<'_>> {
         self.own_work_tree()?;
@@ -764,7 +898,7 @@ impl Repo {
             Some(Some(value)) if value.eq_ignore_ascii_case(b"crlf") => true,
             _ => cfg!(windows),
         };
-        let attributes = self.attributes_from(index)?;
+        let attributes = self.attributes_along(index)?;
         let drivers = self.filter_drivers()?;
         let mut environment = vec![(OsString::from("GIT_PREFIX"), OsString::new())];
         // `git` names the Git directory to the programs it starts where it
@@ -787,6 +921,10 @@ impl Repo {
                 exported.as_os_str().to_os_string(),
             ));
         }
+        let big_file_threshold = match facts.bytes("core.bigFileThreshold") {
+            Some(value) => unsigned_of("core.bigfilethreshold", value).map_err(Error::message)?,
+            None => 512 << 20,
+        };
         Ok(Converter {
             repo: self,
             attributes,
@@ -797,6 +935,7 @@ impl Repo {
             environment,
             processes: HashMap::new(),
             errors: Errors::default(),
+            big_file_threshold,
         })
     }
 
@@ -846,20 +985,23 @@ impl Repo {
         let mut converter = self.converter(None, None)?;
         let mut ids = Vec::with_capacity(paths.len());
         for path in paths {
-            let file = self.root.join(byte_path(path)?);
-            let content = std::fs::read(&file).map_err(|error| {
-                Error::message(format!(
-                    "could not open '{}' for reading: {error}",
-                    String::from_utf8_lossy(path)
-                ))
-            })?;
-            let converted = converter.cleaned(path, content, false)?;
-            let id = gix::objs::compute_hash(
-                self.inner.object_hash(),
-                gix::objs::Kind::Blob,
-                &converted,
-            )
-            .lib()?;
+            let shown = String::from_utf8_lossy(path);
+            let id = match converter.indexed(path, None, false, false)? {
+                Ok(id) => id,
+                Err(Unindexed::Open(error)) => {
+                    return failed(format!("could not open '{shown}' for reading: {error}"));
+                }
+                Err(Unindexed::Read(error)) => {
+                    return failed(format!(
+                        "read error while indexing {shown}: {error}\nUnable to hash {shown}"
+                    ));
+                }
+                Err(Unindexed::Short) => {
+                    return failed(format!(
+                        "short read while indexing {shown}\nUnable to hash {shown}"
+                    ));
+                }
+            };
             ids.push(id.to_hex().to_string());
         }
         Ok(ids)
@@ -1142,9 +1284,19 @@ impl Converter<'_> {
         checked: bool,
     ) -> Result<Vec<u8>> {
         let conversion = self.conversion(path)?;
+        self.cleaned_as(path, content, checked, &conversion)
+    }
+
+    fn cleaned_as(
+        &mut self,
+        path: &[u8],
+        content: Vec<u8>,
+        checked: bool,
+        conversion: &Conversion,
+    ) -> Result<Vec<u8>> {
         let mut data = content;
         if let Some(driver) = &conversion.driver {
-            match self.apply_filter(path, &data, driver, Capability::Clean, None)? {
+            match self.apply_filter(path, Source::Bytes(&data), driver, Capability::Clean, None)? {
                 Some(filtered) => data = filtered,
                 None if driver.required => {
                     return failed(self.errors.with(format!(
@@ -1159,6 +1311,90 @@ impl Converter<'_> {
         let dies = checked && self.safecrlf_dies;
         let converted = self.crlf_to_git(path, data, conversion.crlf, dies)?;
         Ok(ident_to_git(converted, conversion.ident))
+    }
+
+    /// `index_fd` of the regular file of the work tree at `path`: the ID
+    /// of its content as the repository stores it, written as an object
+    /// where `write`, with the check of `core.safecrlf` where `checked`.
+    /// `size` is the size the file was found with, or `None` for the size
+    /// of the file opened. Its content goes to a required clean filter as
+    /// it is read; a file larger than `core.bigFileThreshold` that nothing
+    /// converts is hashed, and written, as it is read; any other is read
+    /// whole, `size` bytes of it, as `git` reads them.
+    pub(super) fn indexed(
+        &mut self,
+        path: &[u8],
+        size: Option<u64>,
+        checked: bool,
+        write: bool,
+    ) -> Result<std::result::Result<gix::ObjectId, Unindexed>> {
+        let file = in_tree(&self.repo.root, path)?;
+        let opened = match std::fs::File::open(&file) {
+            Ok(opened) => opened,
+            Err(error) => return Ok(Err(Unindexed::Open(error))),
+        };
+        let size = match size {
+            Some(size) => size,
+            None => match opened.metadata() {
+                Ok(metadata) => metadata.len(),
+                Err(error) => return Ok(Err(Unindexed::Read(error))),
+            },
+        };
+        let conversion = self.conversion(path)?;
+        // `would_convert_to_git_filter_fd`, `convert_to_git_filter_fd`.
+        if let Some(driver) = conversion.driver.clone().filter(|driver| driver.required) {
+            let filtered = self.apply_filter(
+                path,
+                Source::File(&opened),
+                &driver,
+                Capability::Clean,
+                None,
+            )?;
+            let Some(filtered) = filtered else {
+                return failed(self.errors.with(format!(
+                    "{}: clean filter '{}' failed",
+                    String::from_utf8_lossy(path),
+                    String::from_utf8_lossy(&driver.name)
+                )));
+            };
+            let dies = checked && self.safecrlf_dies;
+            let converted = self.crlf_to_git(path, filtered, conversion.crlf, dies)?;
+            let stored = ident_to_git(converted, conversion.ident);
+            return self.stored(&stored, write).map(Ok);
+        }
+        let converts = conversion.driver.is_some()
+            || conversion.crlf != CrlfAction::Binary
+            || conversion.ident;
+        if size <= self.big_file_threshold || converts {
+            let content = match read_exactly(&opened, size) {
+                Ok(content) => content,
+                Err(unindexed) => return Ok(Err(unindexed)),
+            };
+            let stored = self.cleaned_as(path, content, checked, &conversion)?;
+            return self.stored(&stored, write).map(Ok);
+        }
+        let hash = self.repo.inner.object_hash();
+        let id = match hashed_as_read(&opened, size, hash)? {
+            Ok(id) => id,
+            Err(unindexed) => return Ok(Err(unindexed)),
+        };
+        drop(opened);
+        match write {
+            true => self.repo.write_streamed(&file, size, id),
+            false => Ok(Ok(id)),
+        }
+    }
+
+    /// The ID of the blob `stored`, written where `write`.
+    fn stored(&self, stored: &[u8], write: bool) -> Result<gix::ObjectId> {
+        let hash = self.repo.inner.object_hash();
+        match write {
+            true => {
+                let id = self.repo.write_object("blob", stored)?;
+                Ok(self.repo.id(&id).expect("an ID the library wrote"))
+            }
+            false => gix::objs::compute_hash(hash, gix::objs::Kind::Blob, stored).lib(),
+        }
     }
 
     /// The content `blob` of the entry `id` for the work tree's file
@@ -1190,7 +1426,13 @@ impl Converter<'_> {
         data = self.crlf_to_worktree(data, conversion.crlf);
         let hex = id.to_hex().to_string();
         if let Some(driver) = &conversion.driver {
-            match self.apply_filter(path, &data, driver, Capability::Smudge, Some(&hex))? {
+            match self.apply_filter(
+                path,
+                Source::Bytes(&data),
+                driver,
+                Capability::Smudge,
+                Some(&hex),
+            )? {
                 Some(filtered) => data = filtered,
                 None if driver.required => {
                     return failed(self.errors.with(format!(
@@ -1210,7 +1452,7 @@ impl Converter<'_> {
     fn apply_filter(
         &mut self,
         path: &[u8],
-        src: &[u8],
+        src: Source<'_>,
         driver: &Driver,
         wanted: Capability,
         blob: Option<&str>,
@@ -1261,15 +1503,21 @@ impl Converter<'_> {
     /// `apply_single_file_filter`: the output of a filter that exited
     /// with success; a filter that stops reading its input early is no
     /// failure.
-    fn single_file(&mut self, path: &[u8], src: &[u8], command: &[u8]) -> Option<Vec<u8>> {
+    fn single_file(&mut self, path: &[u8], src: Source<'_>, command: &[u8]) -> Option<Vec<u8>> {
         let mut child = self.command(&expanded(command, path)).spawn().ok()?;
         let errors = self.errors.drain(child.stderr.take());
         let mut stdin = child.stdin.take().expect("piped");
         let mut stdout = child.stdout.take().expect("piped");
         let (fed, output) = std::thread::scope(|scope| {
-            let feeder = scope.spawn(move || match stdin.write_all(src) {
-                Ok(()) => true,
-                Err(error) => error.kind() == std::io::ErrorKind::BrokenPipe,
+            let feeder = scope.spawn(move || {
+                let fed = match src {
+                    Source::Bytes(bytes) => stdin.write_all(bytes),
+                    Source::File(mut file) => std::io::copy(&mut file, &mut stdin).map(|_| ()),
+                };
+                match fed {
+                    Ok(()) => true,
+                    Err(error) => error.kind() == std::io::ErrorKind::BrokenPipe,
+                }
             });
             let mut output = Vec::new();
             let read = stdout.read_to_end(&mut output).map(|_| output);
@@ -1287,7 +1535,7 @@ impl Converter<'_> {
     fn multi_file(
         &mut self,
         path: &[u8],
-        src: &[u8],
+        src: Source<'_>,
         command: &[u8],
         wanted: Capability,
         blob: Option<&str>,
@@ -1357,6 +1605,56 @@ impl Converter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file holds fewer bytes than its size said where it shrank since it
+    /// was found: `git` reports a short read rather than index what is
+    /// there, and the program writes no object of it.
+    #[test]
+    fn a_file_shorter_than_its_size_is_a_short_read() {
+        use crate::git::GitRepo;
+        use crate::git::library::Purpose;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        GitRepo::init_with_ref_files(root);
+        let path = root.join("file.txt");
+        std::fs::write(&path, b"content\n").unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        assert!(matches!(read_exactly(&open(), 20), Err(Unindexed::Short)));
+        assert_eq!(read_exactly(&open(), 4).unwrap(), b"cont");
+        let sha1 = gix::hash::Kind::Sha1;
+        let short = hashed_as_read(&open(), 20, sha1).unwrap();
+        assert!(matches!(short, Err(Unindexed::Short)));
+        let id = hashed_as_read(&open(), 8, sha1).unwrap().unwrap();
+        let blob = gix::objs::Kind::Blob;
+        assert_eq!(
+            id,
+            gix::objs::compute_hash(sha1, blob, b"content\n").unwrap()
+        );
+
+        let repo = Repo::open(root, Purpose::Unreplaced).unwrap();
+        let objects = root.join(".git/objects");
+        let count = || walkdir_count(&objects);
+        let before = count();
+        let other = gix::objs::compute_hash(sha1, blob, b"other").unwrap();
+        let written = repo.write_streamed(&path, 20, other).unwrap();
+        assert!(matches!(written, Err(Unindexed::Short)));
+        assert_eq!(count(), before);
+        let written = repo.write_streamed(&path, 8, id).unwrap().unwrap();
+        assert_eq!(written, id);
+        assert_eq!(count(), before + 1);
+    }
+
+    /// The files below `directory`, in any depth.
+    fn walkdir_count(directory: &Path) -> usize {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .flatten()
+            .map(|entry| match entry.file_type().unwrap().is_dir() {
+                true => walkdir_count(&entry.path()),
+                false => 1,
+            })
+            .sum()
+    }
 
     #[test]
     fn idents_are_collapsed_and_expanded_as_git_does() {
