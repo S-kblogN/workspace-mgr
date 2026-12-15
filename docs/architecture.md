@@ -428,7 +428,11 @@ How they work:
   path, conflict markers of the size the attribute
   `conflict-marker-size` gives, blank lines added at the end, files Git
   takes for binary (the attribute `diff`, `diff.<driver>.binary`, a NUL
-  byte) left out; its error holds Git's report.
+  byte) left out; its error holds Git's report. A conflict marker is a run
+  of `<`, `=`, `>` or `|` that any whitespace follows, a line feed among
+  them, as Git 2.55 and earlier find it; Git 2.56 takes a run of `<` or
+  `>` for one only where a space follows it, as Git writes its conflicts,
+  and passes over a line such as `<<<<<<<` alone.
 - Attributes are read as `git check-attr` reads them for a change that
   is checked in: the `.gitattributes` of each directory from the work
   tree, or from the index where the work tree has none, `info/attributes`,
