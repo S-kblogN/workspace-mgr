@@ -529,5 +529,11 @@ fn a_large_index_is_compared_as_git_compares_it() {
             assert!(!failed);
             assert!(entries.len() > 1000, "{}", entries.len());
         }
+
+        // A bad value stops `git` whatever the size of the index.
+        let small = based(&root.join("small"), format, &[("a.txt", b"a\n")]);
+        git(&small, ["config", "core.preloadIndex", "maybe"]);
+        let status = agree(&small, Expect::Same, |side| side.status(None, request, &[]));
+        assert!(status.is_err(), "{status:?}");
     }
 }

@@ -342,8 +342,11 @@ impl<'r> Examination<'r> {
     pub(super) fn look_ahead(&mut self, total: usize, paths: &[&[u8]]) -> Result<()> {
         const THREAD_COST: usize = 500;
         const MAX_PARALLEL: usize = 20;
+        // `git` reads the setting with the others, and dies of a bad value
+        // whatever the size of the index.
+        let preload = last_boolean(self.repo, "core.preloadIndex", true)?;
         let threads = (total / THREAD_COST).min(MAX_PARALLEL);
-        if threads < 2 || paths.is_empty() || !last_boolean(self.repo, "core.preloadIndex", true)? {
+        if !preload || threads < 2 || paths.is_empty() {
             return Ok(());
         }
         let root = self.repo.root.as_path();
