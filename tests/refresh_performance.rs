@@ -123,19 +123,15 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
             .stdout
             .is_empty()
     );
-    assert!(
-        (2..=3).contains(&count(&commands, "hash-object")),
-        "hashes must use bounded batches: {commands:?}"
-    );
-    assert_eq!(
-        count(&commands, "checkout-index"),
-        1,
-        "materialization must use NUL stdin"
-    );
-    // What is read from trees, objects, refs and the configuration, the
-    // move of the branch and the names of the changed paths start no
-    // `git` process: they are answered in-process.
+    // The files are hashed and written, what is read from trees, objects,
+    // refs and the configuration, the move of the branch and the names of
+    // the changed paths start no `git` process: they are answered
+    // in-process.
     for name in [
+        "hash-object",
+        "checkout-index",
+        "ls-files",
+        "status",
         "ls-tree",
         "cat-file",
         "rev-parse",

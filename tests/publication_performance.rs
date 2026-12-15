@@ -132,21 +132,15 @@ fn a_publication_lists_the_work_tree_and_stages_one_private_index_once() {
             "{listed}"
         );
     }
-    // The scopes are listed once for the boundaries of local state and once
-    // with the storage records beside them, and `publish` lists both again
-    // for its placement; every other step is given the kept answer.
-    for (command, commands, listings) in [("plan", &planning, 2), ("publish", &publishing, 4)] {
-        assert!(
-            count(commands, &["ls-files", "--cached", "--others"]) <= listings,
-            "{command}: {commands:?}"
-        );
-        // Nothing is written into the work tree, so one private index is
-        // staged and checked, and its content is copied for every later
-        // step that needs the same. The index is filled from the base tree,
-        // checked and written as a tree in the process.
+    // The work tree is listed, staged into a private index, checked and
+    // written as a tree in the process: nothing is written into the work
+    // tree and no local step starts `git`.
+    for (command, commands) in [("plan", &planning), ("publish", &publishing)] {
         for (wanted, times) in [
-            (&["add"][..], 1),
-            (&["status", "--ignored"][..], 1),
+            (&["ls-files"][..], 0),
+            (&["add"][..], 0),
+            (&["status"][..], 0),
+            (&["hash-object"][..], 0),
             (&["read-tree"][..], 0),
             (&["write-tree"][..], 0),
             (&["diff"][..], 0),
