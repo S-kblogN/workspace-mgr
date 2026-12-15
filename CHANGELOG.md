@@ -76,9 +76,26 @@ start `git`.
   files the same way. Files are written out (`refresh`, `discard`, the
   preparation of a stored revision) as `git checkout-index` writes them,
   through the smudge filters, with their modes and links.
+- Files are hashed as Git's `index_fd` hashes them: a file that a filter
+  cleans is fed to it from the file, a file above `core.bigFileThreshold`
+  that nothing converts is hashed, and staged, as it is read rather than
+  held in memory, and a file that shrank after it was found is a short
+  read, as in Git. The size the index keeps is cut to 32 bits as Git cuts
+  it.
+- A status reads the index file once. Before a status or `git add -A`
+  compares the files of an index of 1,000 entries or more, they are looked
+  at in threads, as Git preloads the index under `core.preloadIndex`.
+- `git add -A` in the process reads the index again, and stages anew, where
+  another process wrote it meanwhile, as the other index writes do.
+- A long-running filter that breaks the protocol is asked to end with
+  `SIGTERM`, as Git asks it, and killed 2 seconds later if it is still
+  there. An entry whose object is no blob is not written out, as Git
+  writes none.
 - The temporary checkout of a stored revision is registered, removed and
   pruned in the process, as `git worktree` does it.
-- Refused as unsupported setups: a sparse checkout where the work tree is
+- Refused as unsupported setups: a path of the work tree that is longer
+  from the root of the file system than the system takes, which Git reads
+  from the root of the work tree; a sparse checkout where the work tree is
   walked, staged or given a new checkout; a repository of its own at a
   path of the index or one `git add` would record as a submodule; names
   of the index that differ only in case under `core.ignoreCase`, or a
@@ -89,6 +106,16 @@ start `git`.
   links between checkouts (`worktree.useRelativePaths`), a
   `config.worktree` that may set `core.bare` or `core.worktree`, a
   `reference-transaction` hook and a checkout named `@`.
+
+### Fixed
+
+- Integer settings (`core.filesRefLockTimeout`, `core.packedRefsTimeout`,
+  `core.bigFileThreshold`) are read as Git reads them: in hexadecimal and
+  octal too, with the units `k`, `m` and `g`, within Git's range, and a
+  bad value stops the command with Git's error.
+- A `.gitattributes` of the work tree that cannot be read, or that is a
+  symbolic link, is warned of and the index's is read in its place, as
+  Git does, where the command used to fail.
 
 ## [0.8.26] - 2026-12-15
 
@@ -127,6 +154,17 @@ longer start `git`.
 - The index written in the process holds its checksum also under
   `index.skipHash` and `feature.manyFiles`, and no untracked cache; Git
   rebuilds the cache when it next looks at the work tree.
+- An index is read without its lock, which is taken for the write alone;
+  where another process wrote the index in between, the update is made
+  again from a new read, so that its write is not lost. A lock file that
+  is there stops the writes where Git stops, `git write-tree` included.
+- `git diff --cached` in the process passes over the directories whose
+  cache of trees holds the tree compared with, as Git does, which spares
+  the comparison of their entries.
+- An entry that may be racily clean is marked by the second of its time,
+  as Git compares it, and not by the nanosecond.
+- A split index is told from its file, so that its write is refused as
+  documented; the library had joined its parts as it read them.
 
 ## [0.8.25] - 2026-12-15
 
@@ -158,6 +196,20 @@ start `git`.
   of archives read (`git ls-files --stage`, `git rev-parse :<path>`) are
   read in the process. A message stored or printed in another encoding
   than UTF-8 is refused.
+- Writing an object that is stored already freshens it as Git does: the
+  pack it is found in is given the time of now, unless it is a cruft pack,
+  else its loose file, and where neither can be freshened the object is
+  written anew, so that a collection that runs meanwhile does not prune an
+  object a new commit names.
+
+### Fixed
+
+- The sizes of objects on disk pass over a pack that a repack removed
+  since the packs were listed, and list the packs anew before an object is
+  called missing, as Git does.
+- A ref deletion that failed reads `packed-refs` anew before it takes the
+  ref for gone, which a `git pack-refs` within the same second of a coarse
+  clock could otherwise make it believe.
 
 ## [0.8.24] - 2026-12-14
 

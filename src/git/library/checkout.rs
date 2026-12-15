@@ -22,7 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use super::adding::kept;
 use super::index_writes::Entry;
 use super::status::{DATA_CHANGED, Examination, MODE_CHANGED, TYPE_CHANGED, stat_of};
-use super::{Repo, byte_path, failed};
+use super::{Repo, failed, in_tree};
 use crate::error::Result;
 
 const S_IFMT: u32 = 0o170000;
@@ -44,7 +44,7 @@ struct Target {
 
 impl Target {
     fn file(&self, name: &[u8]) -> Result<PathBuf> {
-        Ok(self.base.join(byte_path(name)?))
+        in_tree(&self.base, name)
     }
 
     /// `has_dirs_only_path` for the leading directories of `name`: those
@@ -123,8 +123,8 @@ impl Repo {
     ) -> Result<()> {
         let root = self.own_work_tree()?.to_path_buf();
         let index = match index {
-            Some(index) => self.index_for_write(index)?,
-            None => self.index_for_write(&self.index_path())?,
+            Some(index) => self.index_for_read(index)?,
+            None => self.index_for_read(&self.index_path())?,
         };
         let target = match prefix {
             Some(prefix) => {
@@ -256,13 +256,15 @@ impl Repo {
                 shown(&entry.path)
             )));
         }
-        let Some(_) = self.header(entry.id)? else {
+        // `read_blob_entry`: an object that is no blob is not written.
+        let header = self.header(entry.id)?;
+        if header.is_none_or(|header| header.kind() != gix::objs::Kind::Blob) {
             return Ok(Err(format!(
                 "unable to read sha1 file of {} ({})",
                 shown(&entry.path),
                 entry.id
             )));
-        };
+        }
         let (_, blob) = self.read(entry.id)?;
         let (content, executable) = match kind {
             S_IFLNK if examination.comparison.symlinks => {

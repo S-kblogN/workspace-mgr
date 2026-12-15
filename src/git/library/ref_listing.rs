@@ -554,8 +554,12 @@ impl Repo {
             };
             let prepared = self.inner.refs.transaction().prepare(
                 [edit],
-                facts.lock_timeout("core.filesreflocktimeout", 100),
-                facts.lock_timeout("core.packedrefstimeout", 1000),
+                facts
+                    .lock_timeout("core.filesreflocktimeout", 100)
+                    .map_err(Error::message)?,
+                facts
+                    .lock_timeout("core.packedrefstimeout", 1000)
+                    .map_err(Error::message)?,
             );
             let error = match prepared {
                 Ok(transaction) => match transaction.commit(None::<gix::actor::SignatureRef<'_>>) {
@@ -564,6 +568,16 @@ impl Repo {
                 },
                 Err(error) => error.to_string(),
             };
+            // The library takes `packed-refs` anew only where its time is
+            // later than the one it read, which a `git pack-refs` within the
+            // same second of a coarse clock is not: it is read anew here,
+            // before a ref it no longer finds is taken for gone.
+            if self.inner.refs.packed_refs_path().exists() {
+                self.inner
+                    .refs
+                    .force_refresh_packed_buffer()
+                    .map_err(|error| refused(error.to_string()))?;
+            }
             let still = self.find_ref(name)?.map(|found| found.target);
             if still.is_none() {
                 // Gone, which is what was asked.

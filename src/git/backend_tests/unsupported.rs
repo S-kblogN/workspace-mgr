@@ -205,6 +205,104 @@ fn a_post_index_change_hook_refuses_the_write_of_an_index() {
     write(&configured);
 }
 
+/// A split index keeps its shared part in a file of its own, which a write
+/// of the whole index would not keep: such an index is read, and not
+/// written. A private index beside it is written.
+#[test]
+fn a_split_index_refuses_its_write() {
+    if !alone!() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    let repo = lab.copy("split-index-write");
+    git(&repo, ["update-index", "--split-index"]);
+    let index = repo.root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    let blob = repo.write_blob(b"new\n").unwrap();
+    let main = Path::new(".git/index");
+    for error in [
+        refusal(repo.reset_index("HEAD")),
+        refusal(repo.stage_entry(main, "100644", &blob, "new.txt")),
+        refusal(repo.write_tree(main)),
+    ] {
+        assert!(error.contains("a split index"), "{error}");
+    }
+    assert_eq!(fs::read(&index).unwrap(), before);
+    let all = [".".to_owned()];
+    assert_eq!(
+        repo.staged_entries(None, &all).unwrap().len(),
+        git(&repo, ["ls-files", "--stage"]).lines().count()
+    );
+    let private = Path::new(".git/private-index");
+    repo.read_tree_into(private, "HEAD").unwrap();
+    repo.stage_entry(private, "100644", &blob, "new.txt")
+        .unwrap();
+    let written = repo.write_tree(private).unwrap();
+    let entries = git(&repo, ["ls-tree", "-r", "--name-only", &written]);
+    assert!(entries.lines().any(|line| line == "new.txt"), "{entries}");
+}
+
+/// A path of the work tree whose whole path is longer than the system
+/// takes, while its path from the root of the work tree is not: `git`
+/// reads it from the root, the program refuses it rather than take it for
+/// absent.
+#[test]
+fn a_path_longer_than_the_system_takes_is_refused() {
+    use crate::git::library::{IgnoredFiles, StatusRequest, UntrackedFiles};
+    if !alone!() {
+        return;
+    }
+    let limit = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut root = directory.path().canonicalize().unwrap();
+    while root.as_os_str().len() < limit - 300 {
+        let room = limit - 300 - root.as_os_str().len();
+        root.push("r".repeat(room.clamp(1, 200)));
+    }
+    fs::create_dir_all(&root).unwrap();
+    let repo = GitRepo::init_with_ref_files(&root);
+    let blob = repo.write_blob(b"content\n").unwrap();
+    let long = format!("{}/{}/file.txt", "a".repeat(150), "b".repeat(150));
+    git(
+        &repo,
+        [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{long}"),
+        ],
+    );
+    git(&repo, ["checkout-index", "--all"]);
+    assert_eq!(git(&repo, ["status", "--porcelain"]), format!("A  {long}"));
+    assert!(fs::symlink_metadata(root.join(&long)).is_err());
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::All),
+        ignored: IgnoredFiles::No,
+        renames: false,
+        nul: false,
+    };
+    for error in [
+        refusal(repo.status(None, request, &[])),
+        refusal(repo.add_all(Path::new(".git/index"), std::slice::from_ref(&long))),
+    ] {
+        assert!(
+            error.contains("longer from the root of the file system"),
+            "{error}"
+        );
+    }
+    // Untracked below a directory of that length.
+    git(&repo, ["rm", "-q", "--cached", &long]);
+    let error = refusal(repo.visible_paths(&[]));
+    assert!(
+        error.contains("longer from the root of the file system"),
+        "{error}"
+    );
+}
+
 /// A ref file that is a symbolic link to a name below `refs/`, as
 /// `core.preferSymlinkRefs` writes one: `git` reads it as a symbolic ref,
 /// the library would follow the link.

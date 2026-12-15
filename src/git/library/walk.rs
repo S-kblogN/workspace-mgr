@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use super::super::facts::IgnoreSettings;
 use super::pathspec::{Asked, MATCHED_LEADING, Pathspec};
-use super::{IgnoreFile, Repo, byte_path, failed, in_order, unsupported};
+use super::{IgnoreFile, Repo, byte_path, failed, in_order, in_tree, unsupported};
 use crate::error::Result;
 
 const MODE_GITLINK: u32 = 0o160000;
@@ -195,7 +195,7 @@ impl Excludes {
             source.push(b'/');
         }
         source.extend_from_slice(b".gitignore");
-        let file = self.root.join(byte_path(&source)?);
+        let file = in_tree(&self.root, &source)?;
         let file = IgnoreFile::load(&file, &source, false, self.fold)?;
         self.files.insert(directory.to_vec(), file.clone());
         Ok(file)
@@ -394,7 +394,7 @@ impl Walk<'_> {
                 .iter()
                 .position(|byte| *byte == b'/')
                 .map_or(length, |at| start + at);
-            if !self.root.join(byte_path(&path[..end])?).is_dir() {
+            if !in_tree(&self.root, &path[..end])?.is_dir() {
                 last = path[..end].to_vec();
                 break;
             }
@@ -539,7 +539,7 @@ impl Walk<'_> {
         let mut state = Treatment::Nothing;
         let directory = match base.is_empty() {
             true => self.root.to_path_buf(),
-            false => self.root.join(byte_path(base)?),
+            false => in_tree(&self.root, base)?,
         };
         // `git` passes over a directory it cannot read.
         let Ok(reader) = std::fs::read_dir(&directory) else {
@@ -606,7 +606,7 @@ impl Walk<'_> {
     /// Whether `directory` holds a repository of its own, as
     /// `is_nonbare_repository_dir` finds one, other than this one.
     fn nested_repository(&self, directory: &[u8]) -> Result<bool> {
-        let directory = self.root.join(byte_path(directory)?);
+        let directory = in_tree(&self.root, directory)?;
         if !holds_repository(&directory) {
             return Ok(false);
         }
@@ -769,26 +769,10 @@ impl Repo {
     /// The entries of the index file at `path`, none where there is no
     /// file: path, mode and stage.
     pub(super) fn tracked_entries(&self, path: &Path) -> Result<Vec<(Vec<u8>, u32, u8)>> {
-        let Some(file) = self.read_index(path)? else {
-            return Ok(Vec::new());
-        };
-        if file.is_sparse() {
-            return unsupported(format!(
-                "a sparse index at {} (index.sparse), which holds directories for files",
-                path.display()
-            ));
+        match self.read_index(path)? {
+            Some(file) => tracked_of(&file, path),
+            None => Ok(Vec::new()),
         }
-        Ok(file
-            .entries()
-            .iter()
-            .map(|entry| {
-                (
-                    entry.path(&file).to_vec(),
-                    entry.mode.bits(),
-                    entry.stage_raw() as u8,
-                )
-            })
-            .collect())
     }
 
     /// `git check-ignore --quiet -- <path>`: whether a rule that is not
@@ -937,7 +921,7 @@ impl Repo {
                 // built for names no kind, and then asks the work tree,
                 // which a rule for directories alone decides by.
                 if listing.ignored {
-                    let found = self.root.join(byte_path(path)?).symlink_metadata();
+                    let found = in_tree(&self.root, path)?.symlink_metadata();
                     let is_dir = found.is_ok_and(|found| found.is_dir());
                     if !excludes.excluded(path, is_dir)? {
                         continue;
@@ -951,4 +935,26 @@ impl Repo {
         }
         Ok(listed)
     }
+}
+
+/// The entries of the index file `file`, read from `path`: path, mode and
+/// stage.
+pub(super) fn tracked_of(file: &gix::index::File, path: &Path) -> Result<Vec<(Vec<u8>, u32, u8)>> {
+    if file.is_sparse() {
+        return unsupported(format!(
+            "a sparse index at {} (index.sparse), which holds directories for files",
+            path.display()
+        ));
+    }
+    Ok(file
+        .entries()
+        .iter()
+        .map(|entry| {
+            (
+                entry.path(file).to_vec(),
+                entry.mode.bits(),
+                entry.stage_raw() as u8,
+            )
+        })
+        .collect())
 }

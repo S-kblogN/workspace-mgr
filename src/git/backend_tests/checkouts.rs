@@ -357,3 +357,77 @@ fn attribute_files_count_from_when_they_are_read() {
         );
     }
 }
+
+/// An entry whose object is no blob is not written: `git` reports that it
+/// cannot read the blob and goes on with the others.
+#[test]
+fn an_entry_of_no_blob_is_not_written() {
+    if !alone!() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let repo = based(&root, format, "", &[("d/a.txt", b"a\n"), ("b.txt", b"b\n")]);
+        let tree = git(&repo, ["rev-parse", "HEAD:d"]);
+        let info = format!("100644 {tree}\tnot-a-blob.txt\n");
+        crate::process::run_bytes(
+            "git",
+            ["update-index", "--index-info"],
+            &repo.root,
+            &BTreeMap::new(),
+            Some(info.as_bytes()),
+            true,
+        )
+        .unwrap();
+        fs::remove_file(repo.root.join("b.txt")).unwrap();
+        let paths = [b"not-a-blob.txt".to_vec(), b"b.txt".to_vec()];
+        let (tree, failed) = agree(&repo, Expect::Same, |side| {
+            side.checkout_index(None, &paths, None, false)
+        })
+        .unwrap();
+        assert!(failed);
+        assert!(tree.iter().any(|line| line.contains("b.txt")), "{tree:?}");
+        assert!(
+            !tree.iter().any(|line| line.contains("not-a-blob")),
+            "{tree:?}"
+        );
+    }
+}
+
+/// A `.gitattributes` of the work tree that cannot be read, or that is a
+/// symbolic link, is warned of, and the index's is read in its place.
+#[test]
+fn an_attributes_file_that_cannot_be_read_is_read_from_the_index() {
+    if !alone!() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repo = based(
+        &root,
+        "sha1",
+        "",
+        &[(".gitattributes", b"*.txt foo\n"), ("a.txt", b"a\n")],
+    );
+    let attributes = repo.root.join(".gitattributes");
+    let index = Path::new(".git/index");
+    let paths = [b"a.txt".to_vec()];
+    let read = |repo: &GitRepo| {
+        agree(repo, Expect::Same, |side| {
+            side.attributes(index, &paths, &["foo", "bar"])
+        })
+        .unwrap()
+    };
+    fs::write(&attributes, "*.txt bar\n").unwrap();
+    fs::set_permissions(&attributes, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = read(&repo);
+    fs::set_permissions(&attributes, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(unreadable[0][0], b"set", "{unreadable:?}");
+    assert_eq!(unreadable[0][1], b"unspecified", "{unreadable:?}");
+    fs::remove_file(&attributes).unwrap();
+    fs::write(repo.root.join("elsewhere"), "*.txt bar\n").unwrap();
+    std::os::unix::fs::symlink("elsewhere", &attributes).unwrap();
+    let linked = read(&repo);
+    assert_eq!(linked, unreadable);
+}

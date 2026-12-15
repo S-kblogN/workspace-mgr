@@ -176,11 +176,9 @@ impl Repo {
 
     /// The entries of an index as `git diff --cached` sees them: an entry
     /// added with intent to add is not there, and a directory of a sparse
-    /// index stands for the entries of its tree.
-    fn compared_entries(&self, path: &Path) -> Result<Vec<Staged>> {
-        let Some(file) = self.read_index(path)? else {
-            return Ok(Vec::new());
-        };
+    /// index stands for the entries of its tree. The entries below the
+    /// directories of `same`, sorted, are left out.
+    fn compared_entries(&self, file: &gix::index::File, same: &[Vec<u8>]) -> Result<Vec<Staged>> {
         let mut found = Vec::new();
         for entry in file.entries() {
             if entry
@@ -189,7 +187,14 @@ impl Repo {
             {
                 continue;
             }
-            let path = entry.path(&file).to_vec();
+            let path: &[u8] = entry.path(file);
+            // The greatest directory not after the path is the only one
+            // that can hold it, because none of them holds another.
+            let before = same.partition_point(|directory| directory.as_slice() <= path);
+            if before > 0 && path.starts_with(&same[before - 1]) {
+                continue;
+            }
+            let path = path.to_vec();
             if entry.mode.is_sparse() {
                 let mut directory = path;
                 if !directory.ends_with(b"/") {
@@ -238,7 +243,8 @@ impl Repo {
                 )
                 .is_some_and(|found| !found.is_excluded()),
         };
-        let pairs = self.compared_pairs(index, base, &mut selected)?;
+        let file = self.read_index(index)?;
+        let pairs = self.compared_pairs(file.as_deref(), base, &mut selected)?;
         let gitlink =
             |side: &Option<Spec>| side.as_ref().is_some_and(|side| side.mode == MODE_GITLINK);
         if pairs
@@ -251,23 +257,31 @@ impl Repo {
     }
 
     /// The changes `git diff --cached` queues from the tree of `base` (or
-    /// of `HEAD`) to the index file at `index`, among the paths `selected`
-    /// takes by path and mode, before renames are detected and whatever
-    /// the settings of submodules say.
+    /// of `HEAD`) to the index `file` as read (none where there is no
+    /// file), among the paths `selected` takes by path and mode, before
+    /// renames are detected and whatever the settings of submodules say.
     pub(super) fn compared_pairs(
         &self,
-        index: &Path,
+        file: Option<&gix::index::File>,
         base: Option<&str>,
         selected: &mut dyn FnMut(&[u8], u32) -> bool,
     ) -> Result<Vec<Pair>> {
         if self.facts().bytes("diff.orderFile").is_some() {
             return unsupported("diff.orderFile, which orders what `git diff` lists");
         }
+        let mut same = Vec::new();
         let tree = match self.compared_tree(base)? {
-            Some(tree) => self.tree_files(tree)?,
+            Some(tree) => {
+                let cache = file.and_then(|file| file.tree());
+                self.tree_files_beside(tree, cache, &mut same)?
+            }
             None => Vec::new(),
         };
-        let staged = self.compared_entries(index)?;
+        same.sort();
+        let staged = match file {
+            Some(file) => self.compared_entries(file, &same)?,
+            None => Vec::new(),
+        };
         let mut pairs = Vec::new();
         let (mut one, mut two) = (0, 0);
         while one < tree.len() || two < staged.len() {
