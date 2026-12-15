@@ -374,9 +374,12 @@ impl<T: PartialEq + Debug> Written<T> {
     }
 
     /// Every reflog line that appeared carries a time at which the write
-    /// ran.
+    /// ran. Git takes that time from `time()`, which on Linux reads a
+    /// coarse clock that may still be in the second before the one this
+    /// test read from the precise clock at the start.
     pub(super) fn timed(self) -> Self {
         let (started, ended) = self.ran;
+        let started = started.saturating_sub(1);
         for (log, stamp) in &self.stamps {
             assert!(
                 (started..=ended).contains(stamp),

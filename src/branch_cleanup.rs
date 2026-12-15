@@ -124,6 +124,15 @@ fn plan(
     validate_push_destination(repo, &config.git.remote)?;
     let (locals, symbolic) = local_heads(repo)?;
     let remotes = remote_heads(repo, &config.git.remote)?;
+    // A branch the listing leaves out is planned as one the remote does not
+    // have. An answer without the shared branch proves no branch absent.
+    if !remotes.contains_key(&config.git.branch) {
+        return Err(crate::git::no_shared_branch(
+            &config.git.remote,
+            &config.git.branch,
+            "a listing of its branches",
+        ));
+    }
     let default = remote_default(repo, &config.git.remote)?;
     let current = repo.current_branch()?;
     let branches = locals
@@ -385,7 +394,7 @@ fn verify_live_refs(
     remote_present: bool,
 ) -> Result<()> {
     let local = repo.optional_oid(&format!("refs/heads/{}", target.branch))?;
-    let remote = repo.remote_branch_oid(&config.git.remote, &target.branch)?;
+    let remote = repo.remote_branch_oid(&config.git.remote, &target.branch, &config.git.branch)?;
     if local.as_deref() != target.local.then_some(target.head_oid.as_str())
         || remote.as_deref() != remote_present.then_some(target.head_oid.as_str())
     {
@@ -747,10 +756,19 @@ mod tests {
             };
             empty.answer_for(&fixture.repo, "origin");
             let report = fixture.cleanup();
+            unavailable(&fixture, &report);
+            assert!(empty.served() >= 1);
+        }
+
+        /// Nothing was planned or deleted, because the listing of the
+        /// remote's branches did not hold the shared branch.
+        fn unavailable(fixture: &Fixture, report: &BranchCleanupReport) {
             assert_eq!(report.status, "unavailable");
             assert_eq!(report.warnings.len(), 1);
             assert!(
-                report.warnings[0].contains("cannot identify the remote default branch safely"),
+                report.warnings[0].contains(
+                    "Git remote \"origin\" answered a listing of its branches without the shared branch \"main\""
+                ),
                 "{:?}",
                 report.warnings
             );
@@ -758,68 +776,62 @@ mod tests {
             assert!(!report.remote_writes);
             assert_eq!(fixture.local(), Some(fixture.merged.clone()));
             assert_eq!(fixture.remote(), "refs/heads/main\nrefs/heads/merged\n");
-            assert!(empty.served() >= 2);
         }
 
-        /// The listing of the remote's branches (1) is answered empty and
-        /// its default branch (2) by the remote; the listing that confirms
-        /// each branch before it is deleted (3) is answered by the remote
-        /// or, with `confirmation_empty`, empty as well.
-        fn cleanup_with_an_empty_branch_listing(
-            confirmation_empty: bool,
-        ) -> Option<(Fixture, BranchCleanupReport)> {
+        // Read as it is, an empty listing of the remote's branches (1) plans
+        // the merged branch as one the remote does not have. No plan is
+        // made from it.
+        #[test]
+        fn an_empty_branch_listing_makes_no_cleanup_plan() {
+            let (_tools, gh) = tools();
+            if !apart!((GH, gh.as_str())) {
+                return;
+            }
             let fixture = fixture();
-            let remote = Remote::serving(&fixture.repo, &fixture.bare, move |listing| {
-                listing == 1 || (confirmation_empty && listing > 2)
-            })?;
+            let Some(remote) =
+                Remote::serving(&fixture.repo, &fixture.bare, |listing| listing == 1)
+            else {
+                return;
+            };
+            remote.answer_for(&fixture.repo, "origin");
+            unavailable(&fixture, &fixture.cleanup());
+            assert_eq!(remote.listings(), 1);
+        }
+
+        // The listing of the remote's branches (1) and of its default branch
+        // (2) are answered by the remote, and the plan deletes the merged
+        // branch here and on the remote. The listing that confirms the
+        // branch before it is deleted (3) is answered empty: read as it is,
+        // it would say the remote branch was gone. It is refused, and no
+        // branch is deleted.
+        #[test]
+        fn an_empty_confirmation_deletes_no_branch() {
+            let (_tools, gh) = tools();
+            if !apart!((GH, gh.as_str())) {
+                return;
+            }
+            let fixture = fixture();
+            let Some(remote) = Remote::serving(&fixture.repo, &fixture.bare, |listing| listing > 2)
+            else {
+                return;
+            };
             remote.answer_for(&fixture.repo, "origin");
             let report = fixture.cleanup();
             assert_eq!(report.status, "complete", "{:?}", report.warnings);
-            // The branch is planned as one the remote does not have.
             assert_eq!(report.planned.len(), 1);
-            assert!(report.planned[0].local && !report.planned[0].remote);
-            assert!(!report.remote_writes);
-            assert_eq!(fixture.remote(), "refs/heads/main\nrefs/heads/merged\n");
-            Some((fixture, report))
-        }
-
-        #[test]
-        fn an_empty_branch_listing_alone_deletes_nothing() {
-            let (_tools, gh) = tools();
-            if !apart!((GH, gh.as_str())) {
-                return;
-            }
-            let Some((fixture, report)) = cleanup_with_an_empty_branch_listing(false) else {
-                return;
-            };
+            assert!(report.planned[0].local && report.planned[0].remote);
             assert!(report.deleted.is_empty());
             assert_eq!(report.errors.len(), 1);
             assert!(
-                report.errors[0]
-                    .error
-                    .contains("branch has new or changed commits during cleanup"),
+                report.errors[0].error.contains(
+                    "Git remote \"origin\" answered a listing of its refs without the shared branch \"main\""
+                ),
                 "{}",
                 report.errors[0].error
             );
+            assert!(!report.remote_writes);
             assert_eq!(fixture.local(), Some(fixture.merged.clone()));
-        }
-
-        // The local branch is at the head of its merged pull request, which
-        // is what permits deleting it; the remote's answers only decide
-        // whether the remote branch is deleted too, and it is not.
-        #[test]
-        fn empty_branch_listings_delete_the_merged_local_branch_and_leave_the_remote_one() {
-            let (_tools, gh) = tools();
-            if !apart!((GH, gh.as_str())) {
-                return;
-            }
-            let Some((fixture, report)) = cleanup_with_an_empty_branch_listing(true) else {
-                return;
-            };
-            assert!(report.errors.is_empty(), "{:?}", report.errors);
-            assert_eq!(report.deleted.len(), 1);
-            assert!(report.deleted[0].local && !report.deleted[0].remote);
-            assert_eq!(fixture.local(), None);
+            assert_eq!(fixture.remote(), "refs/heads/main\nrefs/heads/merged\n");
         }
     }
 }

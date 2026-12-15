@@ -14,12 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::GitRepo;
 use super::network_faults::{
     Listener, SSH_FAILURES, cut_upload_pack, end, environment, failing_ssh, hanging, quoted,
     recorded, refused_port, wrong_password_helper,
 };
 use super::tests::{UNSET, rerun_apart_with};
+use super::{GitRepo, SharedListing};
 use crate::error::{Error, Result};
 
 const MAIN: [&str; 1] = ["refs/heads/main"];
@@ -175,6 +175,10 @@ impl Stage {
         vec![
             ("remote_refs", shown(repo.remote_refs(None, remote, &MAIN))),
             (
+                "remote_refs_with_shared",
+                shown(repo.remote_refs_with_shared(None, remote, "main", &[])),
+            ),
+            (
                 "remote_refs_bytes",
                 shown(repo.remote_refs_bytes(remote, &MAIN)),
             ),
@@ -185,7 +189,7 @@ impl Stage {
             ),
             (
                 "remote_branch_oid",
-                shown(repo.remote_branch_oid(remote, "main")),
+                shown(repo.remote_branch_oid(remote, "main", "main")),
             ),
             ("fetch_branch", shown(repo.fetch_branch(remote, "main"))),
             (
@@ -251,9 +255,13 @@ impl Stage {
     /// runs when a call has returned.
     fn stops_everywhere(&self, remote: &str, or_unfinished: bool, after: impl Fn()) {
         let repo = &self.repo;
-        let calls: [(&'static str, &dyn Fn() -> Result<()>); 3] = [
+        let calls: [(&'static str, &dyn Fn() -> Result<()>); 4] = [
             ("remote_refs", &|| {
                 repo.remote_refs(Some(LIMIT), remote, &MAIN).map(drop)
+            }),
+            ("remote_refs_with_shared", &|| {
+                repo.remote_refs_with_shared(Some(LIMIT), remote, "main", &[])
+                    .map(drop)
             }),
             ("fetch_mirror", &|| {
                 repo.fetch_mirror(Some(LIMIT), remote, &MIRROR)
@@ -297,7 +305,7 @@ impl Stage {
 }
 
 /// How many Git commands [`Stage::ask`] runs, one for each helper.
-const COMMANDS: usize = 8;
+const COMMANDS: usize = 9;
 
 /// False when this Git cannot speak HTTP at all, which a test then has
 /// nothing to say about; on CI that is a failure, not a reason to skip.
@@ -615,14 +623,47 @@ fn a_healthy_remote_answers_with_the_ref_or_with_nothing() {
             Some("main")
         );
         assert_eq!(
-            repo.remote_branch_oid(&remote, "main").unwrap().as_deref(),
+            repo.remote_branch_oid(&remote, "main", "main")
+                .unwrap()
+                .as_deref(),
             Some(main.as_str())
+        );
+        let shared = SharedListing {
+            tip: main.clone(),
+            rows: String::new(),
+        };
+        assert_eq!(
+            repo.remote_refs_with_shared(None, &remote, "main", &[])
+                .unwrap(),
+            shared
+        );
+        // The shared branch among the patterns as well is one row: Git
+        // lists a ref once, whatever number of patterns it matches.
+        assert_eq!(
+            repo.remote_refs_with_shared(Some(Duration::from_secs(120)), &remote, "main", &MAIN)
+                .unwrap(),
+            shared
         );
 
         let absent = ["refs/heads/absent"];
         assert_eq!(repo.remote_refs(None, &remote, &absent).unwrap(), "");
         assert_eq!(repo.remote_refs_bytes(&remote, &absent).unwrap(), b"");
-        assert_eq!(repo.remote_branch_oid(&remote, "absent").unwrap(), None);
+        assert_eq!(
+            repo.remote_branch_oid(&remote, "absent", "main").unwrap(),
+            None
+        );
+        assert_eq!(
+            repo.remote_refs_with_shared(None, &remote, "main", &absent)
+                .unwrap(),
+            shared
+        );
+        // A remote without the shared branch has answered, but its answer
+        // is refused as one that holds no refs would be.
+        no_shared_branch(repo.remote_branch_oid(&remote, "main", "absent"), "absent");
+        no_shared_branch(
+            repo.remote_refs_with_shared(None, &remote, "absent", &MAIN),
+            "absent",
+        );
         match repo.fetch_branch(&remote, "absent") {
             Err(Error::Command {
                 code: 128, detail, ..
@@ -643,8 +684,104 @@ fn a_healthy_remote_answers_with_the_ref_or_with_nothing() {
     }
 }
 
+// Git lists every ref whose name ends in a pattern asked for. A listing
+// with the shared branch shows branches and tags alone, and leaves out a
+// row that Git lists only because its name ends in the shared branch's; a
+// row that ends in a pattern of the caller stays the caller's to refuse.
 #[test]
-fn an_empty_remote_answers_every_listing_with_nothing_and_fails_a_fetch_of_a_branch() {
+fn a_listing_with_the_shared_branch_shows_no_ref_that_merely_ends_in_its_name() {
+    if !apart!() {
+        return;
+    }
+    let stage = Stage::new();
+    let (path, main) = stage.healthy();
+    let bare = GitRepo::at(Path::new(&path));
+    for reference in [
+        "refs/original/refs/heads/main",
+        "refs/original/refs/heads/task",
+        "refs/heads/old/refs/heads/main",
+        "refs/tags/old/refs/heads/main",
+    ] {
+        bare.run(["update-ref", reference, &main]).unwrap();
+    }
+    let repo = &stage.repo;
+    let remote = stage.remote(&path);
+    // The plain listing shows each ref that ends in the name.
+    assert_eq!(
+        repo.remote_refs(None, &remote, &MAIN)
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    let shared = SharedListing {
+        tip: main.clone(),
+        rows: String::new(),
+    };
+    assert_eq!(
+        repo.remote_refs_with_shared(None, &remote, "main", &[])
+            .unwrap(),
+        shared
+    );
+    assert_eq!(
+        repo.remote_refs_with_shared(
+            None,
+            &remote,
+            "main",
+            &["refs/tags/workspace-mgr/archive-registry/*"]
+        )
+        .unwrap(),
+        shared
+    );
+    assert_eq!(
+        repo.remote_branch_oid(&remote, "task", "main").unwrap(),
+        None
+    );
+    // A branch asked for is a row even when its name ends in the shared
+    // branch's.
+    assert_eq!(
+        repo.remote_branch_oid(&remote, "old/refs/heads/main", "main")
+            .unwrap()
+            .as_deref(),
+        Some(main.as_str())
+    );
+    // A branch whose name merely ends in the one asked for is refused, as
+    // it always was.
+    bare.run(["update-ref", "refs/heads/old/refs/heads/task", &main])
+        .unwrap();
+    let error = repo
+        .remote_branch_oid(&remote, "task", "main")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unexpected remote ref"), "{error}");
+    // Nothing but branches and tags is asked for.
+    let error = repo
+        .remote_refs_with_shared(None, &remote, "main", &["refs/original/*"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("branches and tags only"), "{error}");
+}
+
+/// `answer` is the refusal of an answer without the shared branch `shared`:
+/// an error that may differ when repeated, and no listing in which nothing
+/// matched.
+fn no_shared_branch<T: std::fmt::Debug>(answer: Result<T>, shared: &str) {
+    match answer {
+        Err(Error::Transient {
+            detail,
+            unanswered: false,
+        }) => assert!(
+            detail.contains(&format!(
+                "answered a listing of its refs without the shared branch {shared:?}"
+            )),
+            "{detail}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_empty_remote_answers_a_plain_listing_with_nothing_and_fails_a_fetch_or_a_shared_listing() {
     if !apart!() {
         return;
     }
@@ -657,7 +794,12 @@ fn an_empty_remote_answers_every_listing_with_nothing_and_fails_a_fetch_of_a_bra
         assert_eq!(repo.remote_refs_bytes(&remote, &MAIN).unwrap(), b"");
         assert_eq!(repo.remote_heads(&remote).unwrap(), "");
         assert_eq!(repo.remote_default_branch(&remote).unwrap(), None);
-        assert_eq!(repo.remote_branch_oid(&remote, "main").unwrap(), None);
+        no_shared_branch(repo.remote_branch_oid(&remote, "main", "main"), "main");
+        no_shared_branch(repo.remote_branch_oid(&remote, "task", "main"), "main");
+        no_shared_branch(
+            repo.remote_refs_with_shared(None, &remote, "main", &[]),
+            "main",
+        );
         for fetch in [
             repo.fetch_branch(&remote, "main").map(drop),
             repo.fetch_objects(&remote, "refs/heads/main"),
@@ -676,7 +818,9 @@ fn an_empty_remote_answers_every_listing_with_nothing_and_fails_a_fetch_of_a_bra
 
 // Git reads an empty 200 that is not a smart answer as the `info/refs` of a
 // dumb server without refs, so a broken intermediary looks like an empty
-// remote. Pinned as a known hazard of today's path; see docs/architecture.md.
+// remote. The plain listings and the pruning fetch take it as such; the
+// callers whose decision rests on an absence require the shared branch in
+// the answer as well, and refuse it. See docs/architecture.md.
 #[test]
 fn an_empty_http_200_is_read_by_git_as_a_remote_without_refs() {
     if !apart!() {
@@ -704,7 +848,12 @@ fn an_empty_http_200_is_read_by_git_as_a_remote_without_refs() {
     );
     assert_eq!(repo.remote_heads(&remote).unwrap(), "");
     assert_eq!(repo.remote_default_branch(&remote).unwrap(), None);
-    assert_eq!(repo.remote_branch_oid(&remote, "main").unwrap(), None);
+    no_shared_branch(repo.remote_branch_oid(&remote, "main", "main"), "main");
+    no_shared_branch(repo.remote_branch_oid(&remote, "task", "main"), "main");
+    no_shared_branch(
+        repo.remote_refs_with_shared(None, &remote, "main", &[]),
+        "main",
+    );
     for fetch in [
         repo.fetch_branch(&remote, "main").map(drop),
         repo.fetch_objects(&remote, "refs/heads/main"),
@@ -730,7 +879,8 @@ fn an_empty_http_200_is_read_by_git_as_a_remote_without_refs() {
 
 // The same reading of a page that is one line without an end: Git checks a
 // line of a dumb listing only when it ends, so the page counts as no refs,
-// where the same page with a newline is refused. A known hazard as well.
+// where the same page with a newline is refused. A listing with the shared
+// branch refuses it as well.
 #[test]
 fn an_http_200_page_of_one_unended_line_is_read_by_git_as_a_remote_without_refs() {
     if !apart!() {
@@ -748,7 +898,11 @@ fn an_http_200_page_of_one_unended_line_is_read_by_git_as_a_remote_without_refs(
     assert_eq!(repo.remote_refs_bytes(&remote, &MAIN).unwrap(), b"");
     assert_eq!(repo.remote_heads(&remote).unwrap(), "");
     assert_eq!(repo.remote_default_branch(&remote).unwrap(), None);
-    assert_eq!(repo.remote_branch_oid(&remote, "main").unwrap(), None);
+    no_shared_branch(repo.remote_branch_oid(&remote, "task", "main"), "main");
+    no_shared_branch(
+        repo.remote_refs_with_shared(None, &remote, "main", &[]),
+        "main",
+    );
     repo.fetch_mirror(None, &remote, &MIRROR).unwrap();
     assert!(repo.fetch_branch(&remote, "main").is_err());
     stage.left_nothing(&remote);

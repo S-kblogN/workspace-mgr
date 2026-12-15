@@ -142,7 +142,11 @@ pub fn record_attempt(
             .optional_oid("HEAD")?
             .ok_or_else(|| Error::message("archive requires a committed checkout"))?,
         previous_local: repo.optional_oid(&format!("refs/heads/{}", owner.branch))?,
-        previous_remote: repo.remote_branch_oid(&owner.remote, &owner.branch)?,
+        previous_remote: repo.remote_branch_oid(
+            &owner.remote,
+            &owner.branch,
+            &owner.base_branch,
+        )?,
         status: "prepared".to_owned(),
         metadata,
         relocation: relocation.clone(),
@@ -649,7 +653,9 @@ pub fn cancel(
             },
             attempt,
         )?;
-        if repo.remote_branch_oid(&owner.remote, &owner.branch)? != attempt.previous_remote {
+        if repo.remote_branch_oid(&owner.remote, &owner.branch, &owner.base_branch)?
+            != attempt.previous_remote
+        {
             return Err(Error::message(
                 "archive cancel refuses an attempt whose publication branch was pushed; revert it through review",
             ));

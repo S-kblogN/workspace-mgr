@@ -715,3 +715,42 @@ fn unreadable_shared_revision_is_not_an_unpublished_path() {
     );
     assert!(crate::archive_migration::pending_rename_source(&repo, &task, &unreadable).is_err());
 }
+
+/// An answer that Git reads as a remote without refs, an HTTP `200`
+/// without a body, says nothing about the task branch. Read as "the task
+/// branch is not on the remote", `inspect_remote_task` would report a task
+/// never published and skip the checks of the branch it has; it refuses
+/// the answer instead. (The rename of this fixture's task is refused by
+/// the checks of its paths as well.) The test runs in a process of its
+/// own.
+#[cfg(unix)]
+#[test]
+fn an_empty_listing_of_the_task_branch_is_refused() {
+    use crate::git::empty_answer::{Remote, apart};
+
+    if !apart!() {
+        return;
+    }
+    let (_temporary, repo, task, _receipt, _raw) = fixture();
+    let base = repo.optional_oid("HEAD").unwrap().unwrap();
+    // The remote answers: the task branch is there, and its checks refuse
+    // this fixture's branch as another task's.
+    let found = inspect_remote_task(&repo, &task, &base)
+        .unwrap_err()
+        .to_string();
+    assert!(found.contains("already belongs to another task"), "{found}");
+
+    let Some(empty) = Remote::empty(&repo) else {
+        return;
+    };
+    empty.answer_for(&repo, "origin");
+    let error = inspect_remote_task(&repo, &task, &base).unwrap_err();
+    assert!(error.is_transient(), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("answered a listing of its refs without the shared branch \"main\""),
+        "{error}"
+    );
+    assert!(empty.served() >= 1);
+}

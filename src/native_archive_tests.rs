@@ -717,6 +717,7 @@ impl Fixture {
         let remote = temp.path().join("remote.git").to_str().unwrap().to_owned();
         repo.run(["init", "-q", "--bare", &remote]).unwrap();
         repo.run(["remote", "add", "origin", &remote]).unwrap();
+        repo.push_shared_branch();
         fs::write(
             repo.root.join(".workspace-mgr.toml"),
             "[git]\nremote='origin'\nbranch='main'\n",

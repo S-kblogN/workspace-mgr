@@ -253,7 +253,8 @@ fn snapshot(repo: &GitRepo, task: &ResolvedTask) -> Result<DiscardSnapshot> {
         &remote_base_oid,
         &format!("{}/{}", task.remote, task.base_branch),
     )?;
-    let remote_branch_oid = repo.remote_branch_oid(&task.remote, &task.branch)?;
+    let remote_branch_oid =
+        repo.remote_branch_oid(&task.remote, &task.branch, &task.base_branch)?;
     if let Some(observed) = &remote_branch_oid {
         let fetched = repo.fetch_branch(&task.remote, &task.branch)?;
         if &fetched != observed {
@@ -667,7 +668,11 @@ fn delete_remote_branch(context: &DiscardContext) -> Result<()> {
     ])?;
     if context
         .admin_repo
-        .remote_branch_oid(&context.task.remote, &context.task.branch)?
+        .remote_branch_oid(
+            &context.task.remote,
+            &context.task.branch,
+            &context.task.base_branch,
+        )?
         .is_some()
     {
         return Err(Error::message(
@@ -681,10 +686,11 @@ fn restore_remote_branch(context: &DiscardContext) -> Result<()> {
     let Some(oid) = &context.snapshot.remote_branch_oid else {
         return Ok(());
     };
-    if let Some(existing) = context
-        .admin_repo
-        .remote_branch_oid(&context.task.remote, &context.task.branch)?
-    {
+    if let Some(existing) = context.admin_repo.remote_branch_oid(
+        &context.task.remote,
+        &context.task.branch,
+        &context.task.base_branch,
+    )? {
         return if &existing == oid {
             Ok(())
         } else {
@@ -703,9 +709,11 @@ fn restore_remote_branch(context: &DiscardContext) -> Result<()> {
         &context.task.remote,
         &refspec,
     ])?;
-    let observed = context
-        .admin_repo
-        .remote_branch_oid(&context.task.remote, &context.task.branch)?;
+    let observed = context.admin_repo.remote_branch_oid(
+        &context.task.remote,
+        &context.task.branch,
+        &context.task.base_branch,
+    )?;
     if observed.as_deref() != Some(oid) {
         return Err(Error::message(
             "failed to restore remote task branch after discard rollback",
@@ -916,5 +924,109 @@ mod tests {
         assert!(!in_shared_tree(&repo, &state(&base, &base), "other").unwrap());
         assert!(in_shared_tree(&repo, &state(&unreadable, &base), "other").is_err());
         assert!(in_shared_tree(&repo, &state(&base, &unreadable), "other").is_err());
+    }
+
+    /// One answer that Git reads as a remote without refs, an HTTP `200`
+    /// without a body, to the listing of the task branch after the shared
+    /// branch was fetched. The task was merged and its directory has left
+    /// the shared branch since, so the task branch on the remote is all
+    /// that tells it from a task never published. Read as "the task branch
+    /// is not on the remote", the answer would lift the refusal to discard
+    /// a merged task; it is refused instead. The test runs in a process of
+    /// its own.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_listing_of_the_task_branch_is_refused() {
+        use crate::git::empty_answer::{Remote, apart};
+
+        if !apart!() {
+            return;
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let bare = root.join("remote.git");
+        crate::process::run(
+            "git",
+            ["init", "--bare", "-q", bare.to_str().unwrap()],
+            &root,
+        )
+        .unwrap();
+        let repo = GitRepo::at(root.join("checkout"));
+        fs::create_dir(&repo.root).unwrap();
+        repo.run(["init", "-q", "-b", "main"]).unwrap();
+        for (key, value) in [
+            ("user.name", "Discard fixture"),
+            ("user.email", "discard@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            repo.run(["config", key, value]).unwrap();
+        }
+        repo.run(["remote", "add", "origin", bare.to_str().unwrap()])
+            .unwrap();
+        fs::write(Config::path(&repo), Config::default().render().unwrap()).unwrap();
+        let id = "20261008-120000-merged";
+        let directory = repo.root.join(id);
+        fs::create_dir(&directory).unwrap();
+        let manifest = directory.join(crate::policy::TASK_MANIFEST_NAME);
+        fs::write(&manifest, format!(
+            "schema_version = 2\nkind = \"deliverable\"\nid = \"{id}\"\nslug = \"merged\"\npath = \"{id}\"\nbranch = \"codex/merged\"\ntitle = \"Discard fixture\"\npurpose = \"A merged task\"\nadditional_scopes = []\n"
+        )).unwrap();
+        repo.run(["add", "-A"]).unwrap();
+        // The task branch is merged: the shared branch contains it.
+        repo.run([
+            "commit",
+            "-q",
+            "-m",
+            &format!("Publish the task\n\nWorkspace-Task: {id}"),
+        ])
+        .unwrap();
+        repo.run([
+            "push",
+            "-q",
+            "origin",
+            "main",
+            "main:refs/heads/codex/merged",
+        ])
+        .unwrap();
+        let published = repo.optional_oid("HEAD").unwrap();
+        // The task directory leaves the shared branch, and stays on disk.
+        repo.run(["rm", "-q", "-r", "--cached", id]).unwrap();
+        repo.run(["commit", "-q", "-m", "Move the task away"])
+            .unwrap();
+        repo.run(["push", "-q", "origin", "main"]).unwrap();
+        let task = ResolvedTask::load(&repo, &Config::default(), &manifest).unwrap();
+        let answered = snapshot(&repo, &task).unwrap();
+        assert_eq!(answered.remote_branch_oid, published);
+        let refused = reject_merged_task(&repo, &task, &answered)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(
+                "task branch is already contained in the remote shared branch; merged tasks cannot be discarded"
+            ),
+            "{refused}"
+        );
+        // Without the task branch no other check refuses.
+        let unseen = DiscardSnapshot {
+            remote_branch_oid: None,
+            ..answered
+        };
+        reject_merged_task(&repo, &task, &unseen).unwrap();
+
+        // Listing 1 is the fetch of the shared branch, listing 2 the one of
+        // the task branch.
+        let Some(remote) = Remote::serving(&repo, &bare, |listing| listing == 2) else {
+            return;
+        };
+        remote.answer_for(&repo, "origin");
+        let error = snapshot(&repo, &task).unwrap_err();
+        assert!(error.is_transient(), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("answered a listing of its refs without the shared branch \"main\""),
+            "{error}"
+        );
+        assert_eq!(remote.listings(), 2);
     }
 }

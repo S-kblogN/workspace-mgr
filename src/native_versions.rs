@@ -768,13 +768,19 @@ fn destination_binding_snapshot(
         // requested after each of them asked.
         return Ok(PurgeRun::binding_lines(&*run.fresh_refs(repo)?));
     }
-    let observed = repo.remote_refs(
+    // An answer without the shared branch would show no claim at all.
+    let shared = crate::config::Config::load(repo)?.git.branch;
+    let observed = repo.remote_refs_with_shared(
         None,
         remote,
+        &shared,
         &["refs/tags/workspace-mgr/archive-registry/*"],
     )?;
     let mut bindings = BTreeMap::new();
-    for row in GitRepo::ref_rows(&observed, "invalid archive destination binding response") {
+    for row in GitRepo::ref_rows(
+        &observed.rows,
+        "invalid archive destination binding response",
+    ) {
         let (oid, reference) = row?;
         if ![40, 64].contains(&oid.len())
             || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
