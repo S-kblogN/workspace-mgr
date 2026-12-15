@@ -13,6 +13,7 @@
 //! other are not written here.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{EntryKind, Repo, TREE_DEPTH, failed, too_deep, unsupported};
@@ -198,6 +199,91 @@ pub(super) struct Index {
     pub(super) written: Option<(u64, u32)>,
     /// The resolve-undo extension (`REUC`), in the order of its paths.
     pub(super) resolve_undo: Option<Vec<Resolved>>,
+    /// What its file was when it was read, `None` where there was none: it
+    /// is written only while the file is still that one.
+    pub(super) seen: Option<Seen>,
+}
+
+/// What an index file is: its trailing checksum and what the file system
+/// says of it. Git renames every index it writes into place, which gives
+/// the file another inode and change time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Seen {
+    checksum: Option<gix::ObjectId>,
+    file: [i64; 7],
+}
+
+/// What the index file at `path` is now; `None` where there is none.
+fn seen(path: &Path, hash: gix::hash::Kind) -> Result<Option<Seen>> {
+    let io = |source: std::io::Error| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io(error)),
+    };
+    let checksum = match super::index_checksum(path, hash) {
+        Ok(checksum) => checksum,
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Some(Seen {
+        checksum,
+        file: file_identity(&metadata),
+    }))
+}
+
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> [i64; 7] {
+    use std::os::unix::fs::MetadataExt;
+    [
+        metadata.dev() as i64,
+        metadata.ino() as i64,
+        metadata.size() as i64,
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ]
+}
+
+#[cfg(not(unix))]
+fn file_identity(metadata: &std::fs::Metadata) -> [i64; 7] {
+    let since = |time: std::io::Result<std::time::SystemTime>| {
+        time.ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .unwrap_or_default()
+    };
+    let modified = since(metadata.modified());
+    let created = since(metadata.created());
+    [
+        0,
+        0,
+        metadata.len() as i64,
+        modified.as_secs() as i64,
+        i64::from(modified.subsec_nanos()),
+        created.as_secs() as i64,
+        i64::from(created.subsec_nanos()),
+    ]
+}
+
+/// Git's words for a lock file of the index at `path` that is there.
+fn locked(path: &Path) -> Error {
+    Error::message(format!(
+        "Unable to create '{}.lock': File exists.\n\nAnother git process seems to be running \
+         in this repository, or the lock file may be stale",
+        path.display()
+    ))
+}
+
+/// Whether the index file `bytes` is the split part of a split index: it
+/// has the extension `link`, which names its shared part.
+fn split(bytes: &[u8], hash: usize) -> bool {
+    raw_extension(bytes, hash, b"link").is_some()
 }
 
 /// What the resolve-undo extension keeps of a path whose unresolved stages
@@ -244,6 +330,13 @@ impl Index {
             self.leaving(entry);
         }
     }
+}
+
+/// The lock file of the file at `path`.
+fn lock_file(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
 }
 
 /// The data of the extension `signature` of the index file `bytes`, read
@@ -371,6 +464,10 @@ impl Repo {
     /// The index at `path` as this module reads it for a write, or a new
     /// one where there is no file. A split or a sparse index is refused.
     pub(super) fn index_for_write(&self, path: &Path) -> Result<Index> {
+        let hash = self.inner.object_hash();
+        // Taken before the file is read: a file written meanwhile then
+        // fails the write rather than having it pass over that change.
+        let seen = seen(path, hash)?;
         let Some(file) = self.read_index(path)? else {
             return Ok(Index {
                 path: path.to_path_buf(),
@@ -379,14 +476,24 @@ impl Repo {
                 tree: None,
                 written: None,
                 resolve_undo: None,
+                seen,
             });
         };
-        if file.link().is_some() {
-            return unsupported(format!(
-                "a split index at {} (core.splitIndex), whose shared part an in-process \
-                 write does not keep",
-                path.display()
-            ));
+        // The library joins the parts of a split index as it reads them and
+        // keeps no trace of the split: the file is asked, where a shared
+        // part Git would read is there.
+        if self.shared_index_beside(path) {
+            let bytes = std::fs::read(path).map_err(|source| Error::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            if split(&bytes, hash.len_in_bytes()) {
+                return unsupported(format!(
+                    "a split index at {} (core.splitIndex), whose shared part an in-process \
+                     write does not keep",
+                    path.display()
+                ));
+            }
         }
         if file.is_sparse() {
             return unsupported(format!(
@@ -447,7 +554,41 @@ impl Repo {
             tree: file.tree().map(CacheTree::from_library),
             written: file_time(path),
             resolve_undo,
+            seen,
         })
+    }
+
+    /// Whether a shared part of a split index (`sharedindex.<id>`) is in the
+    /// directory of the repository or beside the index file at `path`, the
+    /// places Git reads it from.
+    fn shared_index_beside(&self, path: &Path) -> bool {
+        let shared = |directory: &Path| {
+            std::fs::read_dir(directory).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b"sharedindex.")
+                })
+            })
+        };
+        shared(self.inner.git_dir()) || path.parent().is_some_and(shared)
+    }
+
+    /// `attempt`, a read of an index for a write and its write, made again
+    /// where another process wrote the index between the two
+    /// ([`Error::IndexChanged`]): `git` holds the lock of the index from
+    /// its read on, which no other write passes; the program holds it for
+    /// the write alone, so that an interrupt leaves it behind for no longer
+    /// than one write. Five times at most.
+    fn retried<T>(&self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut left = 5;
+        loop {
+            match attempt() {
+                Err(Error::IndexChanged { .. }) if left > 1 => left -= 1,
+                other => return other,
+            }
+        }
     }
 
     /// Writes `index` whole to its file, as `write_locked_index` does:
@@ -482,10 +623,12 @@ impl Repo {
             // An entry whose file changed in the second the index was
             // written in may look clean to Git; it reads the file again
             // where the size does not match (`ce_smudge_racily_clean_entry`).
-            if let Some((seconds, nanoseconds)) = index.written
+            // Git compares the seconds alone (`is_racy_stat` without
+            // `USE_NSEC`, as Git is built), and so do its later reads.
+            if let Some((seconds, _)) = index.written
+                && seconds != 0
                 && entry.mode != MODE_GITLINK
-                && (stat[2] != 0 || stat[3] != 0)
-                && (u64::from(stat[2]), stat[3]) >= (seconds, nanoseconds)
+                && u64::from(stat[2]) >= seconds
             {
                 stat[8] = 0;
             }
@@ -575,11 +718,21 @@ impl Repo {
             permissions,
         )
         .map_err(|error| {
+            if lock_file(&index.path).exists() {
+                return locked(&index.path);
+            }
             Error::message(format!(
                 "Unable to create '{}.lock': {error}",
                 index.path.display()
             ))
         })?;
+        // Under the lock: a file another process wrote since it was read
+        // would lose that write. The lock goes with `lock` where it fails.
+        if seen(&index.path, hash)? != index.seen {
+            return Err(Error::IndexChanged {
+                path: index.path.clone(),
+            });
+        }
         use std::io::Write;
         lock.write_all(&out).map_err(|source| Error::Io {
             path: index.path.clone(),
@@ -596,27 +749,62 @@ impl Repo {
     /// holds them: in the order of their paths, which is the one of the
     /// trees, and without the trees themselves.
     pub(super) fn tree_files(&self, tree: gix::ObjectId) -> Result<Vec<Entry>> {
+        self.tree_files_beside(tree, None, &mut Vec::new())
+    }
+
+    /// The files of `tree` as `git diff --cached` reads them beside an
+    /// index whose cache of trees is `cache`: a directory for which the
+    /// cache holds the same tree and a count of entries is not read but
+    /// named in `same`, ending in a slash, because `git` takes every entry
+    /// of the index below it for unchanged without looking at one
+    /// (`cache_tree_matches_traversal`, in `unpack_callback`).
+    pub(super) fn tree_files_beside(
+        &self,
+        tree: gix::ObjectId,
+        cache: Option<&gix::index::extension::Tree>,
+        same: &mut Vec<Vec<u8>>,
+    ) -> Result<Vec<Entry>> {
         let mut found = Vec::new();
-        self.collect_files(tree, &mut Vec::new(), 0, &mut found)?;
+        self.collect_files(tree, cache, &mut Vec::new(), 0, &mut found, same)?;
         Ok(found)
     }
 
     fn collect_files(
         &self,
         tree: gix::ObjectId,
+        cache: Option<&gix::index::extension::Tree>,
         path: &mut Vec<u8>,
         depth: usize,
         found: &mut Vec<Entry>,
+        same: &mut Vec<Vec<u8>>,
     ) -> Result<()> {
         if depth > TREE_DEPTH {
             return too_deep();
         }
+        let below: HashMap<&[u8], &gix::index::extension::Tree> = cache
+            .map(|cache| {
+                cache
+                    .children
+                    .iter()
+                    .map(|child| (child.name.as_slice(), child))
+                    .collect()
+            })
+            .unwrap_or_default();
         for entry in self.tree(tree)? {
             let start = path.len();
             path.extend_from_slice(&entry.name);
             if entry.kind == EntryKind::Tree {
                 path.push(b'/');
-                self.collect_files(entry.id, path, depth + 1, found)?;
+                let node = below.get(entry.name.as_slice()).copied();
+                match node {
+                    Some(node)
+                        if node.num_entries.is_some_and(|count| count > 0)
+                            && node.id == entry.id =>
+                    {
+                        same.push(path.clone());
+                    }
+                    _ => self.collect_files(entry.id, node, path, depth + 1, found, same)?,
+                }
             } else {
                 found.push(Entry::new(kind_mode(entry.kind), entry.id, path.clone()));
             }
@@ -686,6 +874,10 @@ impl Repo {
     /// the tree's entries, knowing nothing about the work tree, with its
     /// cache of trees.
     pub(in crate::git) fn read_tree_into(&self, path: &Path, tree: &str) -> Result<()> {
+        self.retried(|| self.read_tree_once(path, tree))
+    }
+
+    fn read_tree_once(&self, path: &Path, tree: &str) -> Result<()> {
         let tree = self.root_tree(tree)?;
         let entries = self.tree_files(tree)?;
         for entry in &entries {
@@ -704,6 +896,10 @@ impl Repo {
     /// tree's entries, those equal to the index's keeping what Git knew
     /// about their files, with the tree's cache of trees.
     pub(in crate::git) fn reset_index(&self, tree: &str) -> Result<()> {
+        self.retried(|| self.reset_index_once(tree))
+    }
+
+    fn reset_index_once(&self, tree: &str) -> Result<()> {
         let tree = self.root_tree(tree)?;
         let path = self.index_path();
         let mut index = self.index_for_write(&path)?;
@@ -779,6 +975,10 @@ impl Repo {
         id: &str,
         file: &str,
     ) -> Result<()> {
+        self.retried(|| self.stage_entry_once(path, mode, id, file))
+    }
+
+    fn stage_entry_once(&self, path: &Path, mode: &str, id: &str, file: &str) -> Result<()> {
         let refused = |why: &str| -> Result<()> {
             failed(format!(
                 "git update-index: --cacheinfo cannot add {file}: {why}"
@@ -840,25 +1040,44 @@ impl Repo {
     /// `path`: each path given goes, at every stage, also one the index
     /// does not hold.
     pub(in crate::git) fn unstage(&self, path: &Path, files: &[&str]) -> Result<()> {
-        let mut index = self.index_for_write(path)?;
-        for file in files {
-            let name = file.as_bytes();
-            // `git` passes over a path it would not store, with a line.
-            if self.checked_path(name, MODE_FILE).is_err() {
-                continue;
-            }
+        // `git` passes over a path it would not store, with a line.
+        let names: std::collections::HashSet<&[u8]> = files
+            .iter()
+            .map(|file| file.as_bytes())
+            .filter(|name| self.checked_path(name, MODE_FILE).is_ok())
+            .collect();
+        self.retried(|| {
+            let mut index = self.index_for_write(path)?;
             if let Some(tree) = &mut index.tree {
-                tree.invalidate(name);
+                for name in &names {
+                    tree.invalidate(name);
+                }
             }
-            index.remove_path(name);
-        }
-        self.write_index(&index)
+            let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut index.entries)
+                .into_iter()
+                .partition(|entry| names.contains(entry.path.as_slice()));
+            index.entries = kept;
+            for entry in &gone {
+                index.leaving(entry);
+            }
+            // Git writes the index only where it changed, which a cache of
+            // trees does as soon as it is there: it is invalidated.
+            if gone.is_empty() && index.tree.is_none() {
+                return Ok(());
+            }
+            self.write_index(&index)
+        })
     }
 
     /// `git write-tree` on the index file at `path`: the tree of its
     /// entries, written with every tree below it, and the cache of trees
     /// written back where it was not valid throughout.
     pub(in crate::git) fn write_tree(&self, path: &Path) -> Result<String> {
+        // `git write-tree` takes the lock of the index before it reads it,
+        // and stops where it cannot.
+        if lock_file(path).exists() {
+            return Err(locked(path));
+        }
         let mut index = self.index_for_write(path)?;
         if let Some(tree) = &index.tree
             && self.fully_valid(tree)?
@@ -1037,6 +1256,16 @@ impl Repo {
         pathspecs: &[String],
         must_match: bool,
     ) -> Result<()> {
+        self.retried(|| self.reset_paths_once(index, tree, pathspecs, must_match))
+    }
+
+    fn reset_paths_once(
+        &self,
+        index: Option<&Path>,
+        tree: &str,
+        pathspecs: &[String],
+        must_match: bool,
+    ) -> Result<()> {
         let path = match index {
             Some(index) => self.root.join(index),
             None => {
@@ -1151,5 +1380,92 @@ impl Repo {
         }
         index.entries = entries;
         self.write_index(&index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::GitRepo;
+    use crate::git::library::Purpose;
+
+    fn names(repo: &Repo, path: &Path) -> Vec<String> {
+        let index = repo.index_for_write(path).unwrap();
+        let names = index.entries.iter().map(|entry| &entry.path);
+        names
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
+    }
+
+    /// An index that another process writes between the read of a write
+    /// and the write is not written over: the write fails under the lock,
+    /// which it leaves, and the update is made again from a new read.
+    #[test]
+    fn an_index_written_meanwhile_is_read_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = GitRepo::init_with_ref_files(root);
+        let blob = git.write_blob(b"content\n").unwrap();
+        let repo = Repo::open(root, Purpose::Unreplaced).unwrap();
+        let path = root.join(".git/private-index");
+        repo.stage_entry(&path, "100644", &blob, "one.txt").unwrap();
+
+        let index = repo.index_for_write(&path).unwrap();
+        repo.stage_entry(&path, "100644", &blob, "two.txt").unwrap();
+        let error = repo.write_index(&index).unwrap_err();
+        assert!(matches!(error, Error::IndexChanged { .. }), "{error}");
+        assert!(!lock_file(&path).exists());
+        assert_eq!(names(&repo, &path), ["one.txt", "two.txt"]);
+
+        let mut attempts = 0;
+        repo.retried(|| {
+            attempts += 1;
+            let mut index = repo.index_for_write(&path)?;
+            if attempts == 1 {
+                repo.stage_entry(&path, "100644", &blob, "three.txt")?;
+            }
+            index.remove_path(b"one.txt");
+            repo.write_index(&index)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(names(&repo, &path), ["three.txt", "two.txt"]);
+
+        // A file that keeps changing stops the update after five reads.
+        let mut attempts = 0;
+        let error = repo
+            .retried(|| {
+                attempts += 1;
+                let index = repo.index_for_write(&path)?;
+                let name = format!("again-{attempts}.txt");
+                repo.stage_entry(&path, "100644", &blob, &name)?;
+                repo.write_index(&index)
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::IndexChanged { .. }), "{error}");
+        assert_eq!(attempts, 5);
+    }
+
+    /// A file of a split index is told from its extension `link`, whatever
+    /// the library makes of it.
+    #[test]
+    fn a_split_index_is_told_from_its_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = GitRepo::init_with_ref_files(root);
+        std::fs::write(root.join("file.txt"), "content\n").unwrap();
+        git.run(["add", "file.txt"]).unwrap();
+        let index = root.join(".git/index");
+        let hash = gix::hash::Kind::Sha1.len_in_bytes();
+        assert!(!split(&std::fs::read(&index).unwrap(), hash));
+        git.run(["update-index", "--split-index"]).unwrap();
+        assert!(split(&std::fs::read(&index).unwrap(), hash));
+        let repo = Repo::open(root, Purpose::Unreplaced).unwrap();
+        assert!(repo.shared_index_beside(&index));
+        let error = repo.index_for_write(&index).unwrap_err().to_string();
+        assert!(error.contains("a split index"), "{error}");
+        git.run(["update-index", "--no-split-index"]).unwrap();
+        assert!(!split(&std::fs::read(&index).unwrap(), hash));
+        assert_eq!(names(&repo, &index), ["file.txt"]);
     }
 }

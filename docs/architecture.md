@@ -399,11 +399,23 @@ How they work:
   where it was not valid), `git reset -- <paths>` (`reset_paths`) and
   `git restore --staged` (`restore_staged`, which fails as Git fails for
   a pathspec that selects nothing and for a path of an unresolved merge
-  the tree does not hold).
+  the tree does not hold). Git takes the lock of the index before it
+  reads it and holds it to the write. The program reads the index without
+  the lock and takes it for the write alone, so that an interrupt leaves
+  it behind for no longer than one write; under the lock the file must
+  still be the one it read (the same checksum, inode, size and times),
+  or the whole update is made again from a new read, five times at most,
+  so that no write of another process in between is lost. A lock file
+  that is there stops each of them where Git stops: `write_tree` before
+  it reads, the others at their write, and `unstage` of paths the index
+  does not hold passes without a write where the index has no cache of
+  trees, as `git update-index` passes.
 - `staged_changes` and `has_staged_changes` compare the index with a tree
   as `git diff --cached` does: an entry added with `--intent-to-add`
   counts as absent, a path of an unresolved merge counts once, a sparse
-  index is read in full. `added_paths` detects renames as `git diff
+  index is read in full, and a directory for which the cache of trees of
+  the index holds the tree compared with is passed over without a look at
+  its entries (`cache_tree_matches_traversal`). `added_paths` detects renames as `git diff
   --find-renames` does: exact matches first, then files of the same base
   name, then by Git's estimate of similarity within `diff.renameLimit`,
   and copies where `diff.renames` asks for them. `check_staged` reports
@@ -457,8 +469,11 @@ How they work:
   the order of the index, a path of an unresolved merge once for each of
   its stages, and a sparse index in full, its directories read as trees.
   Index formats 2 to 4, a split index and an index without a checksum are
-  read; `GIT_INDEX_FILE` names the index as it does for `git`. The
-  private indexes are written whole whatever `core.splitIndex` says,
+  read; `GIT_INDEX_FILE` names the index as it does for `git`. A split
+  index is told from its file (the extension `link`) where a shared part
+  (`sharedindex.<id>`) is in the Git directory or beside the index, since
+  the library joins the parts as it reads them; its write is refused.
+  The private indexes are written whole whatever `core.splitIndex` says,
   since `git` keeps the shared part of a split index in the Git directory
   and the library looks for it beside the index (see
   [Known differences from `git`](#known-differences-from-git)). Pathspecs
@@ -733,7 +748,8 @@ and left:
   `index.skipHash` or `feature.manyFiles` let Git 2.40 and later write
   zeros, which every release reads and `git fsck` of an earlier one
   would take for damage. They mark every entry that may be racily clean
-  for Git to look at its file again, where Git first compares the
+  for Git to look at its file again, comparing seconds as Git built
+  without `USE_NSEC` compares them, where Git first compares the
   content; and `reset_paths` leaves the entries it replaces without what
   Git knew about their files, where `git reset` refreshes them. Either
   way the next `git status` hashes those files once more.

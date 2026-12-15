@@ -205,6 +205,43 @@ fn a_post_index_change_hook_refuses_the_write_of_an_index() {
     write(&configured);
 }
 
+/// A split index keeps its shared part in a file of its own, which a write
+/// of the whole index would not keep: such an index is read, and not
+/// written. A private index beside it is written.
+#[test]
+fn a_split_index_refuses_its_write() {
+    if !alone!() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    let repo = lab.copy("split-index-write");
+    git(&repo, ["update-index", "--split-index"]);
+    let index = repo.root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    let blob = repo.write_blob(b"new\n").unwrap();
+    let main = Path::new(".git/index");
+    for error in [
+        refusal(repo.reset_index("HEAD")),
+        refusal(repo.stage_entry(main, "100644", &blob, "new.txt")),
+        refusal(repo.write_tree(main)),
+    ] {
+        assert!(error.contains("a split index"), "{error}");
+    }
+    assert_eq!(fs::read(&index).unwrap(), before);
+    let all = [".".to_owned()];
+    assert_eq!(
+        repo.staged_entries(None, &all).unwrap().len(),
+        git(&repo, ["ls-files", "--stage"]).lines().count()
+    );
+    let private = Path::new(".git/private-index");
+    repo.read_tree_into(private, "HEAD").unwrap();
+    repo.stage_entry(private, "100644", &blob, "new.txt")
+        .unwrap();
+    let written = repo.write_tree(private).unwrap();
+    let entries = git(&repo, ["ls-tree", "-r", "--name-only", &written]);
+    assert!(entries.lines().any(|line| line == "new.txt"), "{entries}");
+}
+
 /// A ref file that is a symbolic link to a name below `refs/`, as
 /// `core.preferSymlinkRefs` writes one: `git` reads it as a symbolic ref,
 /// the library would follow the link.

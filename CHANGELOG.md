@@ -40,6 +40,17 @@ longer start `git`.
 - The index written in the process holds its checksum also under
   `index.skipHash` and `feature.manyFiles`, and no untracked cache; Git
   rebuilds the cache when it next looks at the work tree.
+- An index is read without its lock, which is taken for the write alone;
+  where another process wrote the index in between, the update is made
+  again from a new read, so that its write is not lost. A lock file that
+  is there stops the writes where Git stops, `git write-tree` included.
+- `git diff --cached` in the process passes over the directories whose
+  cache of trees holds the tree compared with, as Git does, which spares
+  the comparison of their entries.
+- An entry that may be racily clean is marked by the second of its time,
+  as Git compares it, and not by the nanosecond.
+- A split index is told from its file, so that its write is refused as
+  documented; the library had joined its parts as it read them.
 
 ## [0.8.25] - 2026-12-15
 

@@ -137,11 +137,9 @@ impl Repo {
 
     /// The entries of an index as `git diff --cached` sees them: an entry
     /// added with intent to add is not there, and a directory of a sparse
-    /// index stands for the entries of its tree.
-    fn compared_entries(&self, path: &Path) -> Result<Vec<Staged>> {
-        let Some(file) = self.read_index(path)? else {
-            return Ok(Vec::new());
-        };
+    /// index stands for the entries of its tree. The entries below the
+    /// directories of `same`, sorted, are left out.
+    fn compared_entries(&self, file: &gix::index::File, same: &[Vec<u8>]) -> Result<Vec<Staged>> {
         let mut found = Vec::new();
         for entry in file.entries() {
             if entry
@@ -150,7 +148,14 @@ impl Repo {
             {
                 continue;
             }
-            let path = entry.path(&file).to_vec();
+            let path: &[u8] = entry.path(file);
+            // The greatest directory not after the path is the only one
+            // that can hold it, because none of them holds another.
+            let before = same.partition_point(|directory| directory.as_slice() <= path);
+            if before > 0 && path.starts_with(&same[before - 1]) {
+                continue;
+            }
+            let path = path.to_vec();
             if entry.mode.is_sparse() {
                 let mut directory = path;
                 if !directory.ends_with(b"/") {
@@ -191,11 +196,20 @@ impl Repo {
         if self.facts().bytes("diff.orderFile").is_some() {
             return unsupported("diff.orderFile, which orders what `git diff` lists");
         }
+        let file = self.read_index(index)?;
+        let mut same = Vec::new();
         let tree = match self.compared_tree(base)? {
-            Some(tree) => self.tree_files(tree)?,
+            Some(tree) => {
+                let cache = file.as_deref().and_then(|file| file.tree());
+                self.tree_files_beside(tree, cache, &mut same)?
+            }
             None => Vec::new(),
         };
-        let staged = self.compared_entries(index)?;
+        same.sort();
+        let staged = match file.as_deref() {
+            Some(file) => self.compared_entries(file, &same)?,
+            None => Vec::new(),
+        };
         let mut search = super::pathspec_search(&self.root, pathspecs, false)?;
         let mut selected = |path: &[u8], mode: u32| match search.as_mut() {
             None => true,
