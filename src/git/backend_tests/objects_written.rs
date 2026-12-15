@@ -472,6 +472,71 @@ fn an_object_stored_elsewhere_is_read_in_process() {
     }
 }
 
+/// The packs of a repository's own object directory.
+fn pack_files(repo: &GitRepo) -> Vec<PathBuf> {
+    let directory = repo.root.join(".git/objects/pack");
+    let mut packs: Vec<PathBuf> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "pack")
+        })
+        .collect();
+    packs.sort();
+    packs
+}
+
+/// `git` gives the pack it finds an object in the time of now rather than
+/// write the object again, and writes an object of a cruft pack anew, as a
+/// loose object, since a cruft pack keeps the times of its objects apart.
+#[test]
+fn a_packed_object_is_freshened_or_written_as_git_does() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let blob = lab.id("blob");
+        let packed = Twin::of(&lab, "freshened-pack", Form::Packed);
+        let old = packed.both().map(|repo| {
+            let packs = pack_files(repo);
+            assert!(!packs.is_empty(), "{format}");
+            packs.iter().map(|pack| set_back(pack)).max().unwrap()
+        });
+        let written = agree_written(&packed, Expect::Same, |repo| repo.write_blob(b"content\n"));
+        assert_eq!(written.as_deref(), Ok(blob));
+        for (repo, old) in packed.both().into_iter().zip(old) {
+            assert!(!object_file(repo, blob).exists(), "{format}");
+            let fresh = pack_files(repo)
+                .iter()
+                .filter(|pack| modified(pack) > old + Duration::from_secs(60 * 60))
+                .count();
+            assert_eq!(fresh, 1, "{format}");
+        }
+
+        let cruft = Twin::of(&lab, "cruft-pack", Form::Loose);
+        let unreachable = cruft.both().map(|repo| {
+            let id = git_fed(repo, &["hash-object", "-w", "--stdin"], b"unreachable\n");
+            git(repo, ["repack", "--cruft", "-d", "-q"]);
+            assert!(!object_file(repo, &id).exists(), "{format}");
+            let mtimes = pack_files(repo)
+                .iter()
+                .filter(|pack| pack.with_extension("mtimes").is_file())
+                .count();
+            assert_eq!(mtimes, 1, "{format}");
+            id
+        });
+        let written = agree_written(&cruft, Expect::Same, |repo| {
+            repo.write_blob(b"unreachable\n")
+        });
+        assert_eq!(written.as_deref(), Ok(unreachable[0].as_str()));
+        for (repo, id) in cruft.both().into_iter().zip(&unreachable) {
+            assert!(object_file(repo, id).is_file(), "{format}");
+        }
+    }
+}
+
 fn written_and_named(twin: &Twin, expect: Expect, content: &[u8]) {
     let written = agree_written(twin, expect, |repo| repo.hash_object("blob", content, true));
     let through_blob = agree_written(twin, expect, |repo| repo.write_blob(content));

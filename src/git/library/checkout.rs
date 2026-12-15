@@ -123,8 +123,8 @@ impl Repo {
     ) -> Result<()> {
         let root = self.own_work_tree()?.to_path_buf();
         let index = match index {
-            Some(index) => self.index_for_write(index)?,
-            None => self.index_for_write(&self.index_path())?,
+            Some(index) => self.index_for_read(index)?,
+            None => self.index_for_read(&self.index_path())?,
         };
         let target = match prefix {
             Some(prefix) => {

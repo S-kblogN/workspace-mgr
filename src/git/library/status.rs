@@ -1003,7 +1003,7 @@ impl Repo {
         }
         let mut selected =
             |path: &[u8], mode: u32| pathspec.matches(path, mode == MODE_GITLINK) != 0;
-        let pairs = self.compared_pairs(index_path, None, &mut selected)?;
+        let pairs = self.compared_pairs(file, None, &mut selected)?;
         let (after, uses) = match settings {
             Some(settings) => {
                 let mut blobs = Blobs::new(self, index_path.to_path_buf());

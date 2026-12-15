@@ -613,6 +613,173 @@ fn indexes_are_reset_as_git_resets_them() {
     }
 }
 
+/// `git diff --cached` passes over a directory for which the cache of trees
+/// of the index holds the tree it is compared with, without a look at the
+/// entries below it. An entry changed where the cache does not know of it,
+/// which no `git` command leaves but a file written by another tool may, is
+/// therefore not listed below such a directory, and is listed at the top.
+#[test]
+fn a_directory_the_cache_of_trees_holds_is_passed_over_as_git_does() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let fixture = Fixture::new(format);
+        let twin = Twin::copy(
+            &fixture.repo.root,
+            &fixture.directory.path().join("cached"),
+            Form::Loose,
+        );
+        let (base, x) = (fixture.base(), fixture.blob("x"));
+        let private = Path::new(PRIVATE);
+        let x_id = (0..x.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&x[at..at + 2], 16).unwrap())
+            .collect::<Vec<u8>>();
+        for repo in twin.both() {
+            let file = repo.root.join(PRIVATE);
+            indexed(repo, &file, &["read-tree", base], b"");
+            let mut bytes = fs::read(&file).unwrap();
+            for path in ["a.txt", "d/f.txt", "d/sub/g.txt"] {
+                let mut name = path.as_bytes().to_vec();
+                name.push(0);
+                let at = bytes
+                    .windows(name.len())
+                    .position(|window| window == name.as_slice())
+                    .unwrap();
+                // The ID comes before the flags of two bytes, which come
+                // before the path in an index of version 2.
+                let id = at - 2 - hash_size(format);
+                bytes[id..id + x_id.len()].copy_from_slice(&x_id);
+            }
+            // Another checksum, which no reader checks, for another file.
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+            fs::write(&file, bytes).unwrap();
+        }
+        let steps: [Step<'_>; 4] = [
+            step("listed", move |side| {
+                Ok(format!(
+                    "{:?}",
+                    side.staged_changes(Some(private), Some(base), &[])?
+                ))
+            }),
+            step("listed below the directory", move |side| {
+                let pathspecs = owned(&["d"]);
+                let changes = side.staged_changes(Some(private), Some(base), &pathspecs)?;
+                Ok(format!("{changes:?}"))
+            }),
+            step("added", move |side| {
+                Ok(format!("{:?}", side.added_paths(private, base)?))
+            }),
+            step("checked", move |side| side.staged_check(private, base)),
+        ];
+        for (name, run) in &steps {
+            let answer =
+                |result: Result<String>| result.map_err(|error| untraced(&error.to_string()));
+            let by_library = answer(run(&twin.library));
+            let by_git = answer(run(&Oracle(&twin.git)));
+            assert_eq!(by_library, by_git, "{format} {name}");
+        }
+        let listed = twin
+            .library
+            .staged_changes(Some(private), Some(base), &[])
+            .unwrap();
+        assert_eq!(listed, [b"a.txt".to_vec()], "{format}");
+    }
+}
+
+/// An index whose lock file another process holds: `git read-tree`, `git
+/// write-tree`, `git reset` and `git update-index` stop where they would
+/// write it, and `git update-index` passes where nothing changes. The lock
+/// file stays, and so does the index.
+#[test]
+fn a_locked_index_is_written_as_git_writes_it() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let fixture = Fixture::new(format);
+        let twin = Twin::copy(
+            &fixture.repo.root,
+            &fixture.directory.path().join("locked"),
+            Form::Loose,
+        );
+        let (base, next, x) = (fixture.base(), fixture.next(), fixture.blob("x"));
+        let private = Path::new(PRIVATE);
+        let plain = Path::new(".git/plain-index");
+        for repo in twin.both() {
+            git(repo, ["read-tree", base]);
+            repo.read_tree_into(private, base).unwrap();
+            // An index without a cache of trees.
+            repo.stage_entry(plain, "100644", x, "x.txt").unwrap();
+        }
+        let steps: [Step<'_>; 9] = [
+            step("read-tree", move |side| {
+                side.read_tree_into(private, next).map(done)
+            }),
+            step("write-tree", move |side| side.write_tree(private)),
+            step("add", move |side| {
+                side.stage_entry(private, "100644", x, "new.txt").map(done)
+            }),
+            step(
+                "remove what is absent beside a cache of trees",
+                move |side| side.unstage(private, &["absent"]).map(done),
+            ),
+            step("remove what is absent", move |side| {
+                side.unstage(plain, &["absent"]).map(done)
+            }),
+            step("remove", move |side| {
+                side.unstage(plain, &["x.txt"]).map(done)
+            }),
+            step("write-tree without a cache of trees", move |side| {
+                side.write_tree(plain)
+            }),
+            step("reset the index", move |side| {
+                side.reset_index(next).map(done)
+            }),
+            step("reset paths", move |side| {
+                side.reset_paths(next, &owned(&["d"])).map(done)
+            }),
+        ];
+        let files = [".git/index", PRIVATE, ".git/plain-index"];
+        for repo in twin.both() {
+            for file in files {
+                fs::write(repo.root.join(format!("{file}.lock")), "").unwrap();
+            }
+        }
+        let read = |repo: &GitRepo| files.map(|file| fs::read(repo.root.join(file)).unwrap());
+        let before = twin.both().map(read);
+        for (name, run) in &steps {
+            let answer =
+                |result: Result<String>| result.map_err(|error| untraced(&error.to_string()));
+            let by_library = answer(run(&twin.library));
+            let by_git = answer(run(&Oracle(&twin.git)));
+            assert_eq!(
+                by_library.is_ok(),
+                by_git.is_ok(),
+                "{format} {name}: {by_library:?} {by_git:?}"
+            );
+            if let (Ok(by_library), Ok(by_git)) = (&by_library, &by_git) {
+                assert_eq!(by_library, by_git, "{format} {name}");
+            }
+            if let Err(error) = &by_library {
+                assert!(
+                    error.contains("Unable to create '"),
+                    "{format} {name}: {error}"
+                );
+            }
+            for (repo, before) in twin.both().into_iter().zip(&before) {
+                assert_eq!(&read(repo), before, "{format} {name}");
+                for file in files {
+                    let lock = repo.root.join(format!("{file}.lock"));
+                    assert!(lock.is_file(), "{format} {name}: {file}.lock");
+                }
+            }
+        }
+    }
+}
+
 /// Paths of an index made the tree's, by `git reset` and by `git restore
 /// --staged`, which also fails for a pathspec that selects nothing.
 #[test]

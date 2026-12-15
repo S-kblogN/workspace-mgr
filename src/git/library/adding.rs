@@ -731,6 +731,17 @@ impl Repo {
         exported: &'r Path,
         pathspecs: &[String],
     ) -> Result<()> {
+        // Made again from a new read where another process wrote the
+        // index meanwhile; the objects written stay, as `git` leaves them.
+        self.retried(|| self.add_all_once(index_path, exported, pathspecs))
+    }
+
+    fn add_all_once<'r>(
+        &'r self,
+        index_path: &Path,
+        exported: &'r Path,
+        pathspecs: &[String],
+    ) -> Result<()> {
         self.own_work_tree()?;
         self.refuse_sparse_checkout()?;
         let keys = ["add.ignoreerrors", "add.ignore-errors"];

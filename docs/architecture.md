@@ -352,8 +352,14 @@ How they work:
   for which only the library saw a change is tried again, five times at
   most.
 - `write_blob` and `hash_object -w` write a loose object through a
-  temporary file and a rename and read it back; an object that is stored
-  already is not written again, and its loose file is freshened.
+  temporary file and a rename and read it back, and so does every other
+  write of an object. An object that is stored already is freshened as
+  Git freshens it (`freshen_packed_object`, `freshen_loose_object`) and
+  not written again: the pack it is found in first is given the time of
+  now, once, unless it is a cruft pack; else the loose file of the first
+  object directory that has one. Where neither can be freshened it is
+  written anew, loose, as Git writes it, so that a prune that has begun
+  does not take it.
 - `refs_under` lists the refs below a prefix as `git for-each-ref` does,
   in its safe order: every loose ref is read before `packed-refs`, which
   is read anew afterwards, so a ref that `git pack-refs` packs meanwhile
@@ -399,11 +405,23 @@ How they work:
   where it was not valid), `git reset -- <paths>` (`reset_paths`) and
   `git restore --staged` (`restore_staged`, which fails as Git fails for
   a pathspec that selects nothing and for a path of an unresolved merge
-  the tree does not hold).
+  the tree does not hold). Git takes the lock of the index before it
+  reads it and holds it to the write. The program reads the index without
+  the lock and takes it for the write alone, so that an interrupt leaves
+  it behind for no longer than one write; under the lock the file must
+  still be the one it read (the same checksum, inode, size and times),
+  or the whole update is made again from a new read, five times at most,
+  so that no write of another process in between is lost. A lock file
+  that is there stops each of them where Git stops: `write_tree` before
+  it reads, the others at their write, and `unstage` of paths the index
+  does not hold passes without a write where the index has no cache of
+  trees, as `git update-index` passes.
 - `staged_changes` and `has_staged_changes` compare the index with a tree
   as `git diff --cached` does: an entry added with `--intent-to-add`
   counts as absent, a path of an unresolved merge counts once, a sparse
-  index is read in full. `added_paths` detects renames as `git diff
+  index is read in full, and a directory for which the cache of trees of
+  the index holds the tree compared with is passed over without a look at
+  its entries (`cache_tree_matches_traversal`). `added_paths` detects renames as `git diff
   --find-renames` does: exact matches first, then files of the same base
   name, then by Git's estimate of similarity within `diff.renameLimit`,
   and copies where `diff.renames` asks for them. `check_staged` reports
@@ -457,8 +475,11 @@ How they work:
   the order of the index, a path of an unresolved merge once for each of
   its stages, and a sparse index in full, its directories read as trees.
   Index formats 2 to 4, a split index and an index without a checksum are
-  read; `GIT_INDEX_FILE` names the index as it does for `git`. The
-  private indexes are written whole whatever `core.splitIndex` says,
+  read; `GIT_INDEX_FILE` names the index as it does for `git`. A split
+  index is told from its file (the extension `link`) where a shared part
+  (`sharedindex.<id>`) is in the Git directory or beside the index, since
+  the library joins the parts as it reads them; its write is refused.
+  The private indexes are written whole whatever `core.splitIndex` says,
   since `git` keeps the shared part of a split index in the Git directory
   and the library looks for it beside the index (see
   [Known differences from `git`](#known-differences-from-git)). Pathspecs
@@ -760,7 +781,23 @@ and left:
   name and the host. A `TZ` written as a rule and not as a zone name is
   read by the `jiff` library.
 - `hash_object` does not run Git's checks on the shape of a tree, commit or
-  tag it is given, and an object in a pack is not freshened.
+  tag it is given. An object is freshened by setting the times of its file
+  as its owner sets them, where Git also may through its right to write:
+  the pack or loose file of another account is not freshened, and the
+  object is written anew.
+- Nothing the program writes is synced to disk under `core.fsync`,
+  `core.fsyncObjectFiles` or `core.fsyncMethod`; the library has no such
+  step. Git's default syncs none of the files the program writes (loose
+  objects, refs, `packed-refs`, indexes) either, but a repository set to
+  sync them (`committed`, `added`, `all`) gets less from the program than
+  from Git after a crash of the system.
+- An interrupt (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`) while a ref,
+  `packed-refs` or an index is written leaves its `.lock` file behind,
+  which Git removes of its own on such a signal: Git and the program
+  refuse to write that file until the lock file is removed by hand. A
+  loose object being written leaves its temporary `.tmp*` file in
+  `objects`, which `git prune` does not remove. Each window is the few
+  milliseconds of one write; the program installs no handler of signals.
 - `remote_urls` prints bytes of a URL that are not UTF-8 as the Unicode
   replacement character. `config_read` gives the last value of a key with
   several values where `git config --bool` would fail, and refuses a path
@@ -810,7 +847,8 @@ and left:
   `index.skipHash` or `feature.manyFiles` let Git 2.40 and later write
   zeros, which every release reads and `git fsck` of an earlier one
   would take for damage. They mark every entry that may be racily clean
-  for Git to look at its file again, where Git first compares the
+  for Git to look at its file again, comparing seconds as Git built
+  without `USE_NSEC` compares them, where Git first compares the
   content; and `reset_paths` leaves the entries it replaces without what
   Git knew about their files, where `git reset` refreshes them. Either
   way the next `git status` hashes those files once more.

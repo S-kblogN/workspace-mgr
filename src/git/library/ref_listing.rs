@@ -498,6 +498,16 @@ impl Repo {
                 },
                 Err(error) => error.to_string(),
             };
+            // The library takes `packed-refs` anew only where its time is
+            // later than the one it read, which a `git pack-refs` within the
+            // same second of a coarse clock is not: it is read anew here,
+            // before a ref it no longer finds is taken for gone.
+            if self.inner.refs.packed_refs_path().exists() {
+                self.inner
+                    .refs
+                    .force_refresh_packed_buffer()
+                    .map_err(|error| refused(error.to_string()))?;
+            }
             let still = self.find_ref(name)?.map(|found| found.target);
             if still.is_none() {
                 // Gone, which is what was asked.
