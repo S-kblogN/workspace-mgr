@@ -7,11 +7,26 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 The history is walked and compared inside the process with the `gix`
 library: `git log --all` and `git diff --name-only` with rename detection
-no longer start `git`, and no command that stays local asks for Git's
-version. Every local Git operation is now done in the process. `git` runs
-for fetches, ref listings of a remote and pushes, the check of its version
-before them, and the packed size that the cloud-usage limit reads once a
-publication exceeds it, whose move waits for a decision.
+no longer start `git`. `git` now runs, by decision, for fetches, ref
+listings of a remote and pushes; for its version, which they check before
+they run and `setup` and `doctor` check as well; and for the packed size
+that the cloud-usage limit reads once a publication exceeds it, which
+estimates what a push stores. Every other Git operation is done in the
+process. A termination signal removes lock files and temporary files
+before it ends the program.
+
+### Added
+
+- `SIGINT`, `SIGTERM` and `SIGQUIT` remove the lock files of the `gix`
+  library (of a ref, `packed-refs` or an index) and the temporary files
+  the program writes and renames over another file, a download from S3
+  among them, before the signal ends the program, as Git removes its own.
+  The program installs the library's handler before it makes any such
+  file. `SIGHUP` and `SIGKILL`, the temporary file of a loose object that
+  the library writes, temporary directories and the files that stand for
+  a nonce are not covered; the architecture notes list them. The handler
+  comes with the `interrupt` feature of `gix`, which adds the crates
+  `signal-hook` and `signal-hook-registry`.
 
 ### Changed
 
@@ -26,10 +41,6 @@ publication exceeds it, whose move waits for a decision.
   repository, where the pattern without magic it used selected none; the
   doctor's own checks pass over such a record as before. `log.follow` no
   longer narrows that history.
-- `doctor` and `setup` look for `git` on `PATH` without running it. The
-  `repository-runtime` check names the Git found and the version that
-  pushes, fetches and remote reads need, and no longer the version of the
-  Git found; without Git it is an error, and the other checks still run.
 - The replay of a branch's history leaves out the changes of a commit
   without parents where `log.showRoot` is false, as `git log` does.
 - A literal path with a slash at its end selects a directory or a

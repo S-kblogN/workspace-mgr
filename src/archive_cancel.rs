@@ -1170,7 +1170,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::message("archive metadata has no parent"))?;
     let permissions = fs::metadata(path).ok().map(|m| m.permissions());
-    let mut file = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut file = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     file.write_all(bytes).at(path)?;
     if let Some(permissions) = permissions {
         file.as_file().set_permissions(permissions).at(path)?;

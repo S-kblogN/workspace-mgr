@@ -864,7 +864,7 @@ fn atomic_write(path: &Path, text: &str) -> Result<()> {
     let permissions = fs::metadata(path)
         .ok()
         .map(|metadata| metadata.permissions());
-    let mut file = tempfile::NamedTempFile::new_in(parent).at(path)?;
+    let mut file = crate::git::TemporaryFile::new_in(parent).at(path)?;
     file.write_all(text.as_bytes()).at(path)?;
     file.flush().at(path)?;
     if let Some(permissions) = permissions {

@@ -401,7 +401,7 @@ fn write_plan(path: &Path, plan: &DiscardPlan) -> Result<()> {
     fs::create_dir_all(parent).at(parent)?;
     let bytes = serde_json::to_vec_pretty(plan)
         .map_err(|error| Error::message(format!("failed to encode discard plan: {error}")))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     use std::io::Write;
     temporary.write_all(&bytes).at(path)?;
     temporary.flush().at(path)?;

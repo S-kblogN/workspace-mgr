@@ -2030,7 +2030,7 @@ fn write_placement(repo: &GitRepo, path: &str, target: StorageTarget, reason: &s
         reason: reason.to_owned(),
     })
     .map_err(|error| Error::message(format!("failed to render placement metadata: {error}")))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     temporary.write_all(rendered.as_bytes()).at(&sidecar)?;
     temporary.flush().at(&sidecar)?;
     temporary.persist(&sidecar).map_err(|error| Error::Io {
@@ -2216,7 +2216,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, contents: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::message("storage metadata path has no parent"))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     temporary.write_all(contents).at(path)?;
     temporary.flush().at(path)?;
     temporary.persist(path).map_err(|error| Error::Io {

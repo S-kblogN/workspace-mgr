@@ -8,24 +8,25 @@ Release artifacts are built and tested natively on:
 Building from source requires Rust 1.99 or newer. Repository development, CI,
 and release builds use Rust 1.99.0, pinned in `rust-toolchain.toml`.
 The native installer and `workspace-mgr setup` require platform Git.
-Every command that runs Git, which is every command that reaches a remote,
-requires Git 2.36.0 or newer; no other command runs it. Storage operations
+Every command that runs Git requires Git 2.36.0 or newer: every command
+that reaches a remote, and `setup` and `doctor`, which check its version;
+no other command runs it. Storage operations
 run in the Rust
 binary, including AWS Signature Version 4, exact-version reads, history copying,
 registry publication, and cancellation. They require no Python or DVC install.
 
-Every local Git operation is done inside the process by the `gix` library:
-refs, objects, commits, trees and their comparisons, history walks, the
-configuration, the indexes, the work tree with its ignore rules,
-attributes and filters, and linked checkouts. The `git` executable is
-still required for the remote: ref listings of a remote, fetches and
-pushes, and, once the totals of a publication exceed the cloud-usage
-limit, the packed size it reads, whose move waits for a decision. Each
-operation has one implementation; no setting or
-environment variable moves an operation from one to the other, and an
-operation done in the process never runs `git` instead. The variable
-`WORKSPACE_MGR_GIT_BACKEND` of releases 0.8.17 to 0.8.19 is gone and is
-ignored if set.
+Every local Git operation but the packed size of a publication is done
+inside the process by the `gix` library: refs, objects, commits, trees and
+their comparisons, history walks, the configuration, the indexes, the
+work tree with its ignore rules, attributes and filters, and linked
+checkouts. The `git` executable is still required, by decision, for ref
+listings of a remote, fetches and pushes, and for that packed size, which
+the cloud-usage limit reads once the totals of a publication exceed it
+and which estimates what a push stores. Each operation has one
+implementation; no setting or environment variable moves an operation
+from one to the other, and an operation done in the process never runs
+`git` instead. The variable `WORKSPACE_MGR_GIT_BACKEND` of releases
+0.8.17 to 0.8.19 is gone and is ignored if set.
 
 A repository the library cannot read as `git` reads it is refused with an
 error that begins `unsupported Git setup:` and names the setup:

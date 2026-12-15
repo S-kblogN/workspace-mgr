@@ -6,24 +6,25 @@ run independent computation or network requests concurrently.
 
 ## Shared work
 
-- Every local Git operation is done inside the process by the Git library
-  (see [Git access](architecture.md#git-access)): refs, objects, commits,
-  trees and histories, the configuration, the indexes and the work tree.
-  Blob IDs, modes, missing objects, and requested paths are checked.
+- Every local Git operation but the packed size of a publication is done
+  inside the process by the Git library (see
+  [Git access](architecture.md#git-access)): refs, objects, commits, trees
+  and histories, the configuration, the indexes and the work tree. Blob
+  IDs, modes, missing objects, and requested paths are checked.
 - Refresh compares overlay paths with the tree and with the hashes of their
   files through the clean filters, then writes the approved ordinary Git
   paths as `git checkout-index` writes them. Executable modes, symlinks,
   filters and overlay conflicts remain checked. Temporary historical
   worktrees load their exact index and check out only storage controls,
   avoiding unrelated payloads and their smudge filters.
-- A command that reaches no remote starts no `git` process (since 0.8.28),
-  not even to ask for Git's version. `git` runs for fetches, ref listings
-  of a remote and pushes, after one `git version` per process before the
-  first of them, and for the packed size of a publication whose totals
-  exceed its cloud-usage limit. Every ref listing of a remote and every
-  fetch is one `git` process: over `file://` the library saved 6 to 12 ms
-  per listing and 30 to 50 ms per fetch with nothing to fetch, and could
-  not be stopped at a limit; see
+- A command that reaches no remote starts no `git` process (since 0.8.28)
+  but `git version` in `doctor` and `setup`. `git` runs for fetches, ref
+  listings of a remote and pushes, after one `git version` per process
+  before the first of them, and for the packed size of a publication whose
+  totals exceed its cloud-usage limit, which estimates what a push stores.
+  Every ref listing of a remote and every fetch is one `git` process: over
+  `file://` the library saved 6 to 12 ms per listing and 30 to 50 ms per
+  fetch with nothing to fetch, and could not be stopped at a limit; see
   [Network operations stay with git](architecture.md#network-operations-stay-with-git).
 - The index and the checkouts of a repository are read in the process
   (since 0.8.23): a listing of the shared index or of a private
@@ -793,8 +794,10 @@ directories its cache of trees vouches for, and the program did neither.
 It now does both, as Git does (`core.preloadIndex`, one thread for each
 500 entries, 20 at most), which brought those rows below 0.8.24. A
 publication that exceeds the cloud-usage limit still starts `git
-pack-objects` for its packed size, which waits for a decision (see
+pack-objects` for its packed size, which stays with `git` by decision (see
 [Helpers that run `git`](architecture.md#helpers-that-run-git)); none of
 these runs reached it. The release binary grew from 13,939,040 to
-14,700,640 bytes (5.5%) with the code that does the work of the commands
-it no longer starts; no crate was added.
+14,685,248 bytes (5.4%) with the code that does the work of the commands
+it no longer starts and the cleanup on a termination signal; the
+`interrupt` feature of `gix`, which brings that cleanup, added the two
+crates `signal-hook` and `signal-hook-registry`.

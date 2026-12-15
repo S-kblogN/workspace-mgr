@@ -20,13 +20,13 @@ pub struct SetupReport {
 }
 
 pub fn setup(options: &SetupOptions) -> Result<SetupReport> {
-    // Git is looked for, not run: it pushes, fetches and reads remotes,
-    // and its version is checked before it runs.
     if which::which("git").is_err() {
         return Err(Error::message(
             "Git is unavailable; install Git before using workspace-mgr",
         ));
     }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    crate::process::require_git(&cwd)?;
     // Preserve the old report field and CLI flag without inspecting, replacing,
     // or deleting any former private runtime or user directory.
     let _ = &options.runtime_dir;

@@ -146,7 +146,7 @@ fn save(path: &Path, state: &Value) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::message("archive reservation has no parent"))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut file = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     let bytes = serde_json::to_vec(state).map_err(|error| Error::message(error.to_string()))?;
     file.write_all(&bytes).at(path)?;
     file.as_file().sync_all().at(path)?;

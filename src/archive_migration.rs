@@ -692,7 +692,7 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::message("archive metadata has no parent"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temp = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     temp.write_all(bytes).at(path)?;
     if let Ok(metadata) = fs::metadata(path) {
         temp.as_file()

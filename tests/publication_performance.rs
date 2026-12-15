@@ -116,7 +116,7 @@ fn a_publication_starts_git_for_the_remote_alone() {
 }
 
 /// Commands that read and change local state alone start no `git`
-/// process at all, not even to ask for its version.
+/// process, but for `doctor`, which asks for Git's version alone.
 #[test]
 fn local_commands_start_no_git() {
     let fixture = managed_fixture();
@@ -151,6 +151,15 @@ fn local_commands_start_no_git() {
     {
         let trace = fixture.root.join(format!("local-{index}.trace.jsonl"));
         let (_, commands) = traced(&task, args, &trace);
-        assert_eq!(commands, Vec::<Vec<String>>::new(), "{args:?}");
+        let asked = commands.iter().map(|argv| git_subcommand(argv));
+        let expected: &[&str] = match args {
+            ["doctor"] => &["version"],
+            _ => &[],
+        };
+        assert_eq!(
+            asked.collect::<Vec<_>>(),
+            expected,
+            "{args:?}: {commands:?}"
+        );
     }
 }

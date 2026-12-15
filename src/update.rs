@@ -223,10 +223,10 @@ fn write_cache(path: &Path, cache: &UpdateCache) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("update cache path has no parent"))?;
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent)?;
     serde_json::to_writer(&mut temporary, cache)?;
     temporary.write_all(b"\n")?;
-    temporary.as_file_mut().sync_all()?;
+    temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
 }

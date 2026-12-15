@@ -222,13 +222,15 @@ Why every command that talks to a remote runs `git` is under
 [Network operations stay with git](#network-operations-stay-with-git).
 
 - Git 2.36.0 or newer is required for the commands that run it, which all
-  reach a remote. The version is asked once per process, before the first
-  of them, and an older Git is refused with one error. A command that
-  reaches no remote starts no `git` process, not even for its version:
-  `setup` and `doctor` look for `git` on `PATH` without running it. 2.36.0
-  was chosen when local commands still ran `worktree list -z` and
-  `checkout-index --ignore-skip-worktree-bits`, which came with it; the
-  fetches, listings and pushes use no option of a later release.
+  reach a remote, and `setup` and `doctor` check it. The version is asked
+  once per process, before the first command that reaches a remote, and an
+  older Git is refused with one error; `setup` refuses it with that error
+  as well, and `doctor` reports a missing or older Git as its one check,
+  `repository-runtime`. Any other command that reaches no remote starts no
+  `git` process. 2.36.0 was chosen when local commands still ran
+  `worktree list -z` and `checkout-index --ignore-skip-worktree-bits`,
+  which came with it; the fetches, listings and pushes use no option of a
+  later release.
 - Git runs with `LC_MESSAGES=C` and without `LC_ALL` and `LANGUAGE`; the
   character type of `LC_ALL` is kept as `LC_CTYPE`. The few decisions that
   read Git's wording therefore do not depend on the user's language.
@@ -781,24 +783,32 @@ unsupported setup; no caller passes either.
 
 ### Helpers that run `git`
 
-The remote is the one reason left to start `git`. These helpers always run
-it, and nothing else does their work:
+The remote is the one reason left to start `git`, and what stays with it
+stays by decision. These helpers always run it, and nothing else does
+their work:
 
 - Every network operation (`fetch`, `push`, `ls-remote`), for the reasons
   under [Network operations stay with git](#network-operations-stay-with-git),
   and the check of Git's version before the first of them.
+- The version of the Git that pushes and fetches (`git version`), which
+  `setup` requires and `doctor` reports in its `repository-runtime` check.
 - The packed size of a publication that the cloud-usage limit reads once
   the totals of a publication exceed the limit (`git pack-objects
-  --stdout`): the library's packs search no deltas and compress with
-  another zlib, so its size could not be Git's. Whether it moves waits for
-  a decision.
+  --stdout`, with one thread, a window of 10, a depth of 50 and the
+  default compression). It stays with `git` beside the network: `git push`
+  packs with the same program, so the size estimates what the push
+  stores. The library's packs search no deltas (and compress with another
+  zlib), so a size of theirs would overstate a task whose history edits
+  large files, since the published set holds every version since the
+  base, and would refuse publications that pass today. It runs only when a
+  total exceeds the limit.
 
-A command that reaches no remote starts no `git` process: `doctor`,
-`instructions`, `config show`, `task list`, `task show`, `task status` and
-`storage status` start none, and `plan`, `publish` and `refresh` start it
-to fetch, list and push alone, and for the packed size above. The tests
-trace every `git` process these commands start and fail on any other (see
-[Tests](#tests)).
+A command that reaches no remote starts no `git` process but `git version`
+in `doctor` and `setup`: `instructions`, `config show`, `task list`, `task
+show`, `task status` and `storage status` start none, and `plan`,
+`publish` and `refresh` start it to fetch, list and push alone, and for the
+packed size above. The tests trace every `git` process these commands start
+and fail on any other (see [Tests](#tests)).
 
 A publication asks `visible_paths` about the same scopes many times, so it
 keeps the listing for each set of scopes while it runs and looks up only
@@ -866,17 +876,44 @@ and left:
   objects, refs, `packed-refs`, indexes) either, but a repository set to
   sync them (`committed`, `added`, `all`) gets less from the program than
   from Git after a crash of the system.
-- An interrupt (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`) while a ref,
-  `packed-refs` or an index is written leaves its `.lock` file behind,
-  which Git removes of its own on such a signal: Git and the program
-  refuse to write that file until the lock file is removed by hand. A
-  loose object being written leaves its temporary `.tmp*` file in
-  `objects`, which `git prune` does not remove. Each window is the few
-  milliseconds of one write; the program installs no handler of signals.
-  An interrupt while `add_worktree` makes a checkout leaves the new
-  registration with its `locked` file, which keeps `git worktree prune`
-  away, and the checkout's directory, where Git removes both on such a
-  signal; `git worktree remove --force --force` clears them.
+- `SIGINT`, `SIGTERM` and `SIGQUIT` remove the lock files the library
+  holds while a ref, `packed-refs` or an index is written, and every
+  temporary file that the program writes and then renames over another
+  file, a download of S3 content among them, before the signal ends the
+  program as its default action does. Git removes its own files on such a
+  signal; the program installs the library's handler for it
+  (`gix::tempfile::signal::setup`) first thing in `main`, before anything
+  registers a file, and writes its temporary files through a handle of
+  its own, which leaves them in the library's registry for as long as a
+  write takes. What a signal leaves:
+  - `SIGHUP`, which Git handles as well, as when a terminal closes, and
+    `SIGKILL` end the program without removing anything: a `.lock` file
+    stays, and Git and the program refuse to write that file until it is
+    removed by hand.
+  - A loose object being written: the library writes it to a temporary
+    `.tmp*` file in `objects` that it does not register, which `git
+    prune` does not remove. The window is the few milliseconds of one
+    write, or as long as a large file takes to compress.
+  - Directories, which the library does not register: those the program
+    makes in the system's temporary directory, such as the checkout that
+    prepares a revision of stored outputs, whose registration in the
+    repository stays as well, and the directory beside the outputs in
+    which a storage checkout assembles them (`.workspace-mgr-checkout-*`).
+  - A file with a random name that stands for a nonce for the moment its
+    name is read, and a file of the work tree being written out, which is
+    written in place as Git writes it.
+  - An interrupt while `add_worktree` makes a checkout leaves the new
+    registration with its `locked` file, which keeps `git worktree prune`
+    away, and the checkout's directory, where Git removes both on such a
+    signal; `git worktree remove --force --force` clears them.
+  - Every file it removes otherwise, where the signal comes while the
+    program registers or releases such a file, in any of its threads: the
+    library's handler then passes over the whole cleanup rather than wait
+    for the registry.
+- The locks the program takes on its own transactions are `flock`s on
+  files it keeps (`transaction.lock`, `repository.lock` and those in
+  `storage-locks`): the system releases them when the program ends,
+  however it ends.
 - `remote_urls` prints bytes of a URL that are not UTF-8 as the Unicode
   replacement character. `config_read` gives the last value of a key with
   several values where `git config --bool` would fail, and refuses a path
@@ -1004,9 +1041,10 @@ That no local work starts `git` is tested twice. The integration tests in
 `plan`, `publish`, `refresh` and the commands that stay local with Git's
 trace on, and fail on any `git` process the program starts that does not
 ask for Git's version, fetch, list a remote or push; the local commands
-may start none at all. A scan of the production code (`src/git.rs`) fails
-on a call of a repository's runners that does not push, the packed size
-of a publication aside.
+may start none at all, `doctor` aside, which asks for Git's version alone.
+A scan of the production code (`src/git.rs`) fails on a call of a
+repository's runners that does not push, the packed size of a publication
+aside.
 
 ## Network operations stay with git
 
@@ -1436,11 +1474,14 @@ and the sizes of objects on disk; 0.8.26 the writes of an index, the
 comparisons of an index with a tree and attributes; 0.8.27 the work tree:
 its walk, `status`, staging, filters, writing files out and linked
 checkouts; 0.8.28 the walks of `git log --all` with Git's simplification
-and the comparison with rename detection, and no command that stays local
-asks for Git's version any longer. Every local Git operation is done in
-the process. With `git` still: pushes and every read from a remote, the
-check of Git's version before them, and the packed size of a publication,
-which waits for a decision (see [Helpers that run `git`](#helpers-that-run-git)).
+and the comparison with rename detection, and a handler that removes the
+library's lock files and the program's temporary files on a termination
+signal. With `git` still, by decision: pushes and every read from a
+remote; Git's version, which they check before they run and `setup` and
+`doctor` check as well; and the packed size of a publication, which
+estimates what a push stores (see
+[Helpers that run `git`](#helpers-that-run-git)). Every other Git
+operation is done in the process.
 
 ## Update observation boundary
 

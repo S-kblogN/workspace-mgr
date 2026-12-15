@@ -50,6 +50,10 @@ struct State {
     next_version: usize,
     reject_put: Option<String>,
     lose_put_response: bool,
+    /// The key of a GET whose body stops halfway until this is `None`.
+    hold_get: Option<String>,
+    /// That the held GET sent half of its body and waits.
+    holding: bool,
 }
 
 /// A real HTTP boundary with versioned, immutable objects. The tests use no
@@ -86,6 +90,9 @@ impl S3Fixture {
                         if let Some((request, body)) = read_request(&mut stream) {
                             let identity =
                                 format!("{} {} {:?}", request.method, request.key, request.query);
+                            let held = request.method == "GET"
+                                && serving_state.lock().unwrap().hold_get.as_deref()
+                                    == Some(request.key.as_str());
                             let response =
                                 respond(&mut serving_state.lock().unwrap(), request, body);
                             if let Some(response) = response {
@@ -101,7 +108,16 @@ impl S3Fixture {
                                         line.to_ascii_lowercase().starts_with("content-length:")
                                     })
                                     .unwrap();
-                                let outcome = stream.write_all(&response);
+                                let outcome = match held {
+                                    true => write_held(
+                                        &mut stream,
+                                        &response,
+                                        header_end,
+                                        &serving_state,
+                                        &serving_stop,
+                                    ),
+                                    false => stream.write_all(&response),
+                                };
                                 serving_state.lock().unwrap().trace.push(format!(
                                     "{identity} => {} {length}, actualbody={}, write={outcome:?}",
                                     header.lines().next().unwrap(),
@@ -206,6 +222,25 @@ impl Drop for S3Fixture {
             worker.unwrap();
         }
     }
+}
+
+/// Writes `response` up to half of its body, and the rest once the test lets
+/// go of the held GET or stops the server.
+fn write_held(
+    stream: &mut TcpStream,
+    response: &[u8],
+    header_end: usize,
+    state: &Mutex<State>,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    let half = header_end + (response.len() - header_end) / 2;
+    stream.write_all(&response[..half])?;
+    stream.flush()?;
+    state.lock().unwrap().holding = true;
+    while state.lock().unwrap().hold_get.is_some() && !stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    stream.write_all(&response[half..])
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<(Request, Vec<u8>)> {
@@ -784,6 +819,116 @@ fn foreign_target_object_refuses_before_any_upload_or_control_conversion() {
             .iter()
             .all(|request| matches!(request.method.as_str(), "HEAD" | "GET"))
     );
+}
+
+/// The temporary files and the lock files of Git below `root`: a file whose
+/// name starts with `.tmp`, and one that ends in `.lock` that is not one of
+/// the files the program keeps to lock its own transactions with.
+fn leftovers(root: &Path) -> Vec<String> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().is_file())
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            let kept = matches!(&*name, "transaction.lock" | "repository.lock")
+                || entry
+                    .path()
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with("storage-locks"));
+            name.starts_with(".tmp") || (name.ends_with(".lock") && !kept)
+        })
+        .map(|entry| {
+            entry
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .display()
+                .to_string()
+        })
+        .collect()
+}
+
+/// `SIGINT` in the middle of a download removes the file the download is
+/// written to, and the signal still ends the program; a run after it
+/// finishes the work.
+#[test]
+fn a_signal_in_the_middle_of_a_download_leaves_no_temporary_file() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let remote = S3Fixture::new();
+    let fixture = legacy_repository(&remote);
+    let bytes = (0..64 * 1024)
+        .map(|at| (at % 251) as u8)
+        .collect::<Vec<_>>();
+    let checksum = digest(&bytes);
+    let key = cas_key(&checksum, true);
+    remote.seed(&key, &bytes);
+    file_pointer(&fixture.shared, "data/a.bin", &checksum, bytes.len(), true);
+    assert_eq!(leftovers(&fixture.root), Vec::<String>::new());
+    remote.state.lock().unwrap().hold_get = Some(key);
+
+    // Into a file, which a pipe that nobody reads meanwhile could not take.
+    let errors = fixture.root.join("manage.stderr");
+    let mut child = binary_command()
+        .arg("manage")
+        .current_dir(&fixture.shared)
+        .env("WORKSPACE_MGR_FORMAT", "json")
+        .envs(AUTH.iter().copied())
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    // The download is under way: half of it is in a temporary file.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let partial = loop {
+        let found = leftovers(&fixture.root);
+        if remote.state.lock().unwrap().holding && !found.is_empty() {
+            break found;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = fs::read_to_string(&errors).unwrap();
+            panic!("manage ended before the held download: {status:?}\n{stderr}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the download never began"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        partial.iter().all(|path| Path::new(path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".tmp")),
+        "{partial:?}"
+    );
+    let sent = std::process::Command::new("sh")
+        .args(["-c", "kill -s INT \"$1\"", "sh"])
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = child.wait().unwrap();
+    remote.state.lock().unwrap().hold_get = None;
+    assert_eq!(status.signal(), Some(2), "{status:?}");
+    assert_eq!(
+        leftovers(&fixture.root),
+        Vec::<String>::new(),
+        "{partial:?}"
+    );
+
+    let applied = run(&fixture.shared, &["manage"]);
+    assert_eq!(applied["status"], "managed");
+    assert_binding(
+        &remote,
+        "data/a.bin",
+        &checksum,
+        &bytes,
+        &native(&fixture.shared, "data/a.bin"),
+    );
+    assert_eq!(leftovers(&fixture.root), Vec::<String>::new());
 }
 
 #[test]

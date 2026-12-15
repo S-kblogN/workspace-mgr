@@ -1854,7 +1854,7 @@ fn persist(path: &Path, encoded: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::message("private S3 purge state has no parent"))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     temporary.write_all(encoded).at(path)?;
     temporary.write_all(b"\n").at(path)?;
     temporary.flush().at(path)?;

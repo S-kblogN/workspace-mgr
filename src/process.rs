@@ -81,11 +81,12 @@ where
     Ok(result)
 }
 
-/// The oldest Git the program runs, for the remote alone. It was chosen when
-/// local commands still ran `worktree list --porcelain -z` and
-/// `checkout-index --ignore-skip-worktree-bits`, which arrived in 2.36.0; the
-/// fetches, listings and pushes use no option of a later release, and no
-/// earlier one is tested.
+/// The oldest Git the program runs: for the remote, and for its version,
+/// which `doctor` reports and `setup` requires. It was chosen when local
+/// commands still ran `worktree list --porcelain -z` and `checkout-index
+/// --ignore-skip-worktree-bits`, which arrived in 2.36.0; the fetches,
+/// listings and pushes use no option of a later release, and no earlier one
+/// is tested.
 pub const MINIMUM_GIT: (u32, u32, u32) = (2, 36, 0);
 
 pub fn git_version_text((major, minor, patch): (u32, u32, u32)) -> String {

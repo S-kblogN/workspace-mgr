@@ -570,10 +570,10 @@ pub(crate) fn read(
         verify_entries(&client, repo, &cached)?;
         let cache_root = cache.root();
         fs::create_dir_all(cache_root).at(cache_root)?;
-        let scratch = tempfile::tempdir_in(cache_root).at(cache_root)?;
-        let requests = missing.iter().enumerate().collect::<Vec<_>>();
-        let downloaded = bounded_map(&requests, |(index, entry)| {
-            let destination = scratch.path().join(index.to_string());
+        let downloaded = bounded_map(&missing, |entry| {
+            // A file of the cache that a termination signal removes while
+            // the download is under way.
+            let destination = crate::git::TemporaryPath::new_in(cache_root).at(cache_root)?;
             let mut current = (*entry).clone();
             let mut hashes = native_engine::HashInventory::new();
             let mut seen = BTreeSet::new();
@@ -585,7 +585,7 @@ pub(crate) fn read(
                 }
                 let mut attempt = 0;
                 let response = loop {
-                    match client.get_to_file(&args, &destination) {
+                    match client.get_to_file(&args, destination.path()) {
                         Ok(response) => break Ok(response),
                         Err(error) if error.is_retryable() && attempt < 4 => {
                             // Sixteen workers repeating at once is what an
@@ -603,7 +603,8 @@ pub(crate) fn read(
                 match response {
                     Ok(response) => {
                         validate_info(&current, &response.value)?;
-                        if !content_matches_with_inventory(entry, &destination, &mut hashes)? {
+                        if !content_matches_with_inventory(entry, destination.path(), &mut hashes)?
+                        {
                             return Err(Error::message(format!(
                                 "downloaded content hash mismatch: {}",
                                 entry.metadata.object
@@ -618,8 +619,8 @@ pub(crate) fn read(
                 }
             }
         })?;
-        bounded_map_with_workers(&downloaded, cpus, false, |(metadata, path, verified)| {
-            cache.install_entry_with_inventory(metadata, path, &mut verified.clone())
+        bounded_map_with_workers(&downloaded, cpus, false, |(metadata, file, verified)| {
+            cache.install_entry_with_inventory(metadata, file.path(), &mut verified.clone())
         })?;
         native_engine::install_directory_manifests(repo, pointers)?;
     } else {

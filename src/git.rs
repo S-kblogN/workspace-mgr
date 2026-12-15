@@ -14,7 +14,10 @@ mod backend_tests;
 mod facts;
 mod library;
 
-pub(crate) use library::{IgnoredFiles, StatusRequest, UntrackedFiles};
+pub(crate) use library::{
+    IgnoredFiles, StatusRequest, TemporaryFile, TemporaryPath, UntrackedFiles,
+    remove_temporary_files_on_termination,
+};
 #[cfg(all(test, unix))]
 mod network_faults;
 #[cfg(all(test, unix))]
@@ -6398,7 +6401,7 @@ mod tests {
 
         /// The production calls of [`RUNNERS`] that do not push: their file
         /// and runner. `cloud_usage` measures a pack as `git pack-objects`
-        /// makes it, which waits for a decision (docs/architecture.md).
+        /// makes it, which stays with `git` by decision (docs/architecture.md).
         const NOT_PUSHES: &[(&str, &str)] = &[("cloud_usage.rs", "repo.stream(")];
 
         /// The calls of a runner in production code whose first text is no
@@ -6509,7 +6512,9 @@ mod tests {
             }
             let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
             let (features, plain) = library_features(&manifest);
-            assert_eq!(features, ["sha1", "sha256", "revision"]);
+            // `interrupt` brings the handler that removes lock and temporary
+            // files on a termination signal (`signal-hook`), and no client.
+            assert_eq!(features, ["sha1", "sha256", "revision", "interrupt"]);
             assert!(plain, "gix is built without its default features");
             // The crates below `gix` that hold its clients are in
             // `Cargo.lock` already, without them; they must not be named
