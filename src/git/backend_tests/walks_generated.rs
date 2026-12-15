@@ -76,6 +76,60 @@ const RULES: [&str; 26] = [
     "!b",
 ];
 
+/// [`same_or_refused`] for a listing of the work tree. The walk starts at
+/// the leading directories that the pathspecs that do not exclude share,
+/// which Git 2.56 finds from the first of them; earlier releases find them
+/// from the first pathspec, as the program does, and so start at the top
+/// where that one excludes, where a listing of ignored directories may name
+/// one that no pathspec names. From 2.56 on, `git` is held there to what
+/// the program lists with the exclusions put last.
+fn listed_or_refused(repo: &GitRepo, listing: Untracked, pathspecs: &[String]) -> bool {
+    let query = |side: &dyn Queries| side.ls_files(None, listing, pathspecs);
+    let leading = pathspecs.first().is_some_and(|first| excludes(first));
+    if !leading || !git_at_least(2, 56) {
+        return same_or_refused(repo, query);
+    }
+    let own = agree(repo, Expect::Own, query);
+    if let Err(error) = &own
+        && error.contains(UNSUPPORTED)
+    {
+        eprintln!("refused: {error}");
+        return true;
+    }
+    let (excluding, selecting): (Vec<&String>, Vec<&String>) =
+        pathspecs.iter().partition(|pathspec| excludes(pathspec));
+    let last: Vec<String> = selecting.into_iter().chain(excluding).cloned().collect();
+    let found = agree(repo, Expect::Own, |side| {
+        side.ls_files(None, listing, &last)
+    });
+    let git = query(&Oracle(repo)).map_err(|error| untraced(&error.to_string()));
+    if found.is_ok() || git.is_ok() {
+        assert_eq!(
+            found,
+            git,
+            "the program, with the exclusions last, and git disagree at {}",
+            repo.root.display()
+        );
+    }
+    false
+}
+
+/// Whether a pathspec excludes: the magic word `exclude`, or `!` or `^`
+/// among the short magic.
+fn excludes(pathspec: &str) -> bool {
+    if let Some(long) = pathspec.strip_prefix(":(") {
+        let words = long.split(')').next().unwrap_or_default();
+        return words.split(',').any(|word| word == "exclude");
+    }
+    let Some(short) = pathspec.strip_prefix(':') else {
+        return false;
+    };
+    short
+        .chars()
+        .take_while(|magic| matches!(magic, '/' | '!' | '^'))
+        .any(|magic| magic != '/')
+}
+
 /// The pathspecs the listings are asked with.
 const PATHSPECS: [&str; 30] = [
     ".",
@@ -402,7 +456,7 @@ fn random_work_trees_are_listed_as_git_lists_them() {
                     case.shown
                 );
                 let query = |side: &dyn Queries| side.ls_files(None, listing, &pathspecs);
-                if same_or_refused(&bench.repo, query) {
+                if listed_or_refused(&bench.repo, listing, &pathspecs) {
                     refused += 1;
                 } else if let Ok(found) = agree(&bench.repo, Expect::Own, query) {
                     listed += found.len();
