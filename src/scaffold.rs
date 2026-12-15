@@ -920,7 +920,7 @@ pub fn create_task(options: &TaskCreateOptions) -> Result<TaskCreateReport> {
     let base_oid = if options.dry_run {
         // An answer without the shared branch is refused.
         let oid = repo
-            .remote_refs_with_shared(None, &config.git.remote, &config.git.branch, &[])?
+            .remote_refs_with_shared(&config.git.remote, &config.git.branch, &[])?
             .tip;
         repo.fetch_branch_objects(&config.git.remote, &config.git.branch, &oid)?;
         oid

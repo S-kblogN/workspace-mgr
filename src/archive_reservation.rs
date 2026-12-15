@@ -173,7 +173,7 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
 /// shared branch: an answer without that branch is an error, never "no
 /// reservation", which would let a release forget a reservation that stays.
 fn remote_oid(repo: &GitRepo, git: &GitConfig, reference: &str) -> Result<Option<String>> {
-    let listing = repo.remote_refs_with_shared(None, &git.remote, &git.branch, &[reference])?;
+    let listing = repo.remote_refs_with_shared(&git.remote, &git.branch, &[reference])?;
     let mut oid = None;
     for row in GitRepo::ref_rows(
         &listing.rows,

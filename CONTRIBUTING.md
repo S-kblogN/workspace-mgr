@@ -65,7 +65,11 @@ A read from a Git remote (`ls-remote`, `fetch`) is a function of `GitRepo`
 in `src/git.rs` that runs `git`; it has no library body, and the test that
 scans the other source files fails on a raw `ls-remote` or `fetch` there.
 The reasons are in `docs/architecture.md`, "Network operations stay with
-git". A test of a network failure uses the listeners and stand-in programs
+git". Each of these functions sets its own time limit (a total one for a
+listing, one without progress for a fetch); a unit test shortens both with
+`git::set_network_limits`, and a test of the binary with
+`WORKSPACE_MGR_TEST_GIT_NETWORK_LIMIT_MS`, which only a `test-storage` build
+reads. A test of a network failure uses the listeners and stand-in programs
 of `src/git/network_faults.rs`: they listen on 127.0.0.1 inside the test
 process, the test runs in a process of its own with an empty home and
 without a credential helper, proxy variables or an ssh agent, and it never

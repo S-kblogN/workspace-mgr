@@ -12,6 +12,7 @@ mod network_faults;
 use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(feature = "test-storage")]
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -388,55 +389,91 @@ fn known_hazard_an_empty_http_answer_fails_refresh_plan_and_publish_as_a_missing
     assert!(server.served() >= 3, "{}", server.served());
 }
 
-/// `refresh` puts no time limit on its fetch today: against a peer that
-/// accepts and says nothing it waits for as long as the peer stays, and
-/// fails like any other unreachable remote once the peer goes away.
-#[test]
-fn refresh_waits_for_a_silent_remote_and_fails_once_it_goes_away() {
+/// What a test build lowers both limits of Git's network reads to, and how
+/// the stopped fetch is described.
+#[cfg(feature = "test-storage")]
+const LIMIT_MS: &str = "2000";
+#[cfg(feature = "test-storage")]
+const STOPPED: &str = "workspace-mgr: git fetch was stopped after 2 s without progress: ";
+#[cfg(feature = "test-storage")]
+const RETRY: &str = "\nThe Git remote did not answer in time; retry when it can be reached.\n";
+
+/// Against a peer that accepts and then says nothing, the first fetch of
+/// the command is stopped once Git has reported no progress for the limit:
+/// the command ends with status 2, says that the remote did not answer in
+/// time, and has changed nothing. The same checkout then works against its
+/// remote. The limit is 60 s; a test build lowers it to 2 s, so an end long
+/// before 60 s shows that the limit, and nothing else, stopped the fetch.
+#[cfg(feature = "test-storage")]
+fn stopped_at_the_limit_when_the_remote_falls_silent(verb: Verb) {
     let checkout = Checkout::new();
     let before = checkout.state();
     let peer = Listener::silent();
     checkout.point_origin(&url("git", peer.port), None);
-    let (cwd, args) = Verb::Refresh.invocation(&checkout);
+    let (cwd, args) = verb.invocation(&checkout);
+    let started = Instant::now();
     let mut child = checkout
         .command(&cwd, args)
+        .env(GIT_NETWORK_LIMIT_ENV, LIMIT_MS)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start workspace-mgr");
-
-    // The two seconds count from when Git has reached the peer, which on a
-    // loaded machine is not when the command was started.
-    let started = Instant::now();
-    while peer.served() == 0 && started.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let reached = peer.served();
-    std::thread::sleep(Duration::from_secs(2));
-    let early = child.try_wait().unwrap();
-    if early.is_some() || reached == 0 {
-        let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
-        panic!(
-            "refresh reached the remote {reached} times and ended as {early:?} while it was silent\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    drop(peer);
-    let released = Instant::now();
+    // A command that its limit does not stop is ended here, so that the
+    // test fails instead of waiting for the peer.
     while child.try_wait().unwrap().is_none() {
-        if released.elapsed() >= Duration::from_secs(10) {
+        if started.elapsed() >= Duration::from_secs(30) {
             child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("refresh did not end within 10 s of the remote going away");
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "{verb:?} against a silent remote was not stopped within 30 s\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let took = started.elapsed();
     let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(stderr.starts_with(GIT_FAILED), "{stderr}");
-    assert_eq!(output.stdout, b"", "{stderr}");
-    assert_eq!(checkout.state(), before, "{stderr}");
+    let context = format!("{verb:?} against a silent remote, ended after {took:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{context}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.starts_with(STOPPED), "{context}: {stderr}");
+    assert!(stderr.ends_with(RETRY), "{context}: {stderr}");
+    assert_eq!(stdout, "", "{context}: {stderr}");
+    assert_eq!(checkout.state(), before, "{context}: {stderr}");
+    assert!(peer.served() >= 1, "{context}: nobody asked");
+    assert!(took >= Duration::from_secs(2), "{context}: {stderr}");
+    drop(peer);
+
+    checkout.point_origin(checkout.git.remote.to_str().unwrap(), None);
+    let output = checkout.run(verb);
+    assert!(
+        output.status.success(),
+        "{verb:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(checkout.state(), before, "{verb:?}");
+}
+
+#[cfg(feature = "test-storage")]
+#[test]
+fn refresh_is_stopped_at_the_limit_when_the_remote_falls_silent() {
+    stopped_at_the_limit_when_the_remote_falls_silent(Verb::Refresh);
+}
+
+#[cfg(feature = "test-storage")]
+#[test]
+fn plan_is_stopped_at_the_limit_when_the_remote_falls_silent() {
+    stopped_at_the_limit_when_the_remote_falls_silent(Verb::Plan);
+}
+
+#[cfg(feature = "test-storage")]
+#[test]
+fn publish_is_stopped_at_the_limit_when_the_remote_falls_silent() {
+    stopped_at_the_limit_when_the_remote_falls_silent(Verb::Publish);
 }
