@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use super::objects::{absent, write_blob};
 use super::*;
+use crate::git::ObjectSize;
 
 /// The ids of every object of the lab.
 fn every(lab: &Lab) -> Vec<String> {
@@ -192,6 +193,19 @@ fn since_2_54() -> bool {
     git_at_least(2, 54)
 }
 
+/// What the program is held to where the empty tree takes part in a
+/// replacement. Git 2.56 sizes an object replaced by the empty tree on disk
+/// as the loose file of the empty tree where one is stored, as `git mktree`
+/// stores it, while it sizes the empty tree itself as the one it has built
+/// in; the program sizes both as the built-in one, as Git 2.54 and earlier
+/// do, and `git` is asked there only before 2.56.
+fn beside_the_empty_tree() -> Expect {
+    match git_at_least(2, 56) {
+        true => Expect::Own,
+        false => Expect::Same,
+    }
+}
+
 /// Gives `file` the time of `like`.
 fn set_modified(file: &Path, like: &Path) {
     let time = fs::metadata(like).unwrap().modified().unwrap();
@@ -227,12 +241,35 @@ fn replaced_objects_are_sized_as_git_sizes_them() {
         // without storing it; the empty tree replaced is not.
         let tree = lab.id("tree");
         let empty = lab.id("empty-tree");
+        let legacy = lab.id("legacy-tree");
         replace(tree, empty);
         let trees = vec![tree.to_owned(), empty.to_owned()];
-        let _ = agree(&repo, Expect::Same, |repo| repo.object_sizes(&trees));
+        let found = agree(&repo, beside_the_empty_tree(), |repo| {
+            repo.object_sizes(&trees)
+        });
+        let built_in = |oid: &str| ObjectSize {
+            oid: oid.to_owned(),
+            kind: "tree".to_owned(),
+            size: 0,
+            disk_size: 0,
+        };
+        assert_eq!(found, Ok(vec![built_in(tree), built_in(empty)]), "{format}");
         git(&repo, ["update-ref", "-d", &format!("refs/replace/{tree}")]);
-        replace(empty, lab.id("legacy-tree"));
-        let _ = agree(&repo, Expect::Same, |repo| repo.object_sizes(&trees));
+        replace(empty, legacy);
+        let found = agree(&repo, beside_the_empty_tree(), |repo| {
+            repo.object_sizes(&trees)
+        });
+        // The empty tree replaced is sized as what replaces it.
+        let replacement = agree(&repo, Expect::Same, |repo| {
+            repo.object_sizes(&[legacy.to_owned()])
+        });
+        let replacement = replacement.unwrap().remove(0);
+        let found = found.unwrap_or_else(|error| panic!("{format}: {error}"));
+        let renamed = ObjectSize {
+            oid: empty.to_owned(),
+            ..replacement
+        };
+        assert_eq!(found[1], renamed, "{format}");
         // Unless replace refs are not to be read.
         git(&repo, ["config", "core.useReplaceRefs", "false"]);
         let _ = agree(&repo, Expect::Same, |repo| repo.object_sizes(&trees));
