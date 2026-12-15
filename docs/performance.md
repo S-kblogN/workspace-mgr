@@ -752,3 +752,49 @@ engine, and every call counts as a write: it lists the work tree again
 after each and stages its indexes afresh as 0.8.23 did, so it saves only
 the listings between the calls. The release binary grew from 13,905,760
 to 13,939,040 bytes (0.2%).
+
+### Local commands, 0.8.24 and 0.8.28
+
+0.8.25 to 0.8.28 move every Git operation that reaches no remote into the
+process. The same script and fixture compared the build of 0.8.24 with the
+build of 0.8.28, five times each in turn, on the same machine (Apple M4,
+macOS 27.2.1, Git 2.54.0); the table gives the medians.
+
+| Command | 0.8.24 | 0.8.28 | `git` processes |
+| --- | --- | --- | --- |
+| `refresh`, nothing to bring | 278 ms | 271 ms | 5 → 2 |
+| `task list` | 19 ms | 19 ms | 0 → 0 |
+| `task status` | 29 ms | 18 ms | 2 → 0 |
+| `task create` | 89 ms | 88 ms | 3 → 3 |
+| `plan`, 50 new files | 365 ms | 304 ms | 14 → 3 |
+| `publish`, 50 new files | 567 ms | 469 ms | 22 → 5 |
+| `refresh`, 1,200 changed files | 559 ms | 518 ms | 10 → 2 |
+
+What 0.8.28 still starts is the network and the check before it: `git
+version`, then `fetch` for `refresh`; `fetch` and `ls-remote` for `plan`
+and `task create`; and `fetch`, `ls-remote`, `push` and a last `ls-remote`
+for `publish`. Gone from `publish` are the identities (`var`), the
+listings of the work tree (`ls-files`), the staging of the scopes
+(`read-tree`, `add`, `write-tree`), the comparisons of the staged index
+(`diff --cached`, its whitespace check and `status --ignored`), the object
+reads (`cat-file`) and the commit (`commit-tree`); from `refresh`, the
+status of the checkout, the hashes of the changed files (`hash-object
+--filters`) and the files written out (`read-tree`, `checkout-index`).
+Time inside `git`, as Git's trace counts it, went from 239 ms to 119 ms
+for `publish`, from 129 ms to 26 ms for `plan` and from 367 ms to 50 ms
+for `refresh` with 1,200 changed files: the transfers alone.
+
+The work moved into the process costs about what Git spends on it, so the
+gain is mostly the processes that are no longer started. A first build of
+0.8.28 was slower than 0.8.24 for `refresh` (357 against 304 ms with
+nothing to bring, 630 against 557 ms with 1,200 changed files): `git
+status` looks at the files of the index in threads and passes over the
+directories its cache of trees vouches for, and the program did neither.
+It now does both, as Git does (`core.preloadIndex`, one thread for each
+500 entries, 20 at most), which brought those rows below 0.8.24. A
+publication that exceeds the cloud-usage limit still starts `git
+pack-objects` for its packed size, which waits for a decision (see
+[Helpers that run `git`](architecture.md#helpers-that-run-git)); none of
+these runs reached it. The release binary grew from 13,939,040 to
+14,700,640 bytes (5.5%) with the code that does the work of the commands
+it no longer starts; no crate was added.
