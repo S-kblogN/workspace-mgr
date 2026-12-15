@@ -165,7 +165,8 @@ fn check_refused(repo: &GitRepo, route: Expect, remote: &str, code: i32, said: &
 }
 
 /// The probed cases with an empty URL, which clears the list since Git
-/// 2.46 and is refused with an older `git`.
+/// 2.46 and is a URL of its own before: refused, as no `git` is asked
+/// which release it is.
 const EMPTIED: [&str; 3] = [
     "empty url value resets the list",
     "empty url value last",
@@ -173,7 +174,7 @@ const EMPTIED: [&str; 3] = [
 ];
 
 fn check(ground: &Ground, case: &Case) {
-    let route = match EMPTIED.contains(&case.label) && !git_at_least(2, 46) {
+    let route = match EMPTIED.contains(&case.label) {
         true => Expect::Unsupported,
         false => case.route,
     };

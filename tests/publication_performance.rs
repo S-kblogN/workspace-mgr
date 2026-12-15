@@ -12,41 +12,10 @@ fn managed_fixture() -> GitFixture {
     fixture
 }
 
-/// The arguments of every `git` process a command started, from the trace
-/// Git writes for it.
-fn started(trace: &Path) -> Vec<Vec<String>> {
-    std::fs::read_to_string(trace)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == "start")
-        .map(|event| {
-            event["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|arg| arg.as_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// How many of `commands` carry every argument of `wanted`.
-fn count(commands: &[Vec<String>], wanted: &[&str]) -> usize {
-    commands
-        .iter()
-        .filter(|argv| {
-            wanted
-                .iter()
-                .all(|arg| argv.iter().any(|given| given == arg))
-        })
-        .count()
-}
-
 /// Runs the command in `cwd` and gives what it printed and the `git`
-/// processes it started, traced into `trace` outside the work tree. No
-/// `GIT_` variable and no configuration of whoever runs the tests reaches
-/// the command.
+/// processes it started itself, traced into `trace` outside the work tree.
+/// No `GIT_` variable and no configuration of whoever runs the tests
+/// reaches the command.
 fn traced(cwd: &Path, args: &[&str], trace: &Path) -> (serde_json::Value, Vec<Vec<String>>) {
     let home = trace.with_extension("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -71,11 +40,11 @@ fn traced(cwd: &Path, args: &[&str], trace: &Path) -> (serde_json::Value, Vec<Ve
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    (json(&output), started(trace))
+    (json(&output), git_started(trace))
 }
 
 #[test]
-fn a_publication_lists_the_work_tree_and_stages_one_private_index_once() {
+fn a_publication_starts_git_for_the_remote_alone() {
     let fixture = managed_fixture();
     workspace(
         &fixture.shared,
@@ -132,31 +101,56 @@ fn a_publication_lists_the_work_tree_and_stages_one_private_index_once() {
             "{listed}"
         );
     }
-    // The scopes are listed once for the boundaries of local state and once
-    // with the storage records beside them, and `publish` lists both again
-    // for its placement; every other step is given the kept answer.
-    for (command, commands, listings) in [("plan", &planning, 2), ("publish", &publishing, 4)] {
-        assert!(
-            count(commands, &["ls-files", "--cached", "--others"]) <= listings,
-            "{command}: {commands:?}"
-        );
-        // Nothing is written into the work tree, so one private index is
-        // staged and checked, and its content is copied for every later
-        // step that needs the same. The index is filled from the base tree,
-        // checked and written as a tree in the process.
-        for (wanted, times) in [
-            (&["add"][..], 1),
-            (&["status", "--ignored"][..], 1),
-            (&["read-tree"][..], 0),
-            (&["write-tree"][..], 0),
-            (&["diff"][..], 0),
-            (&["update-index"][..], 0),
-        ] {
-            assert_eq!(
-                count(commands, wanted),
-                times,
-                "{command}, {wanted:?}: {commands:?}"
-            );
-        }
+    // The work tree is listed, staged into a private index, checked and
+    // written as a tree in the process: `git` runs to fetch, list and push
+    // alone.
+    for (command, commands, pushes) in [("plan", &planning, 0), ("publish", &publishing, 1)] {
+        assert_remote_only(command, commands);
+        let started = |name: &str| {
+            let named = commands.iter().filter(|argv| git_subcommand(argv) == name);
+            named.count()
+        };
+        assert!(started("ls-remote") >= 1, "{command}: {commands:?}");
+        assert_eq!(started("push"), pushes, "{command}: {commands:?}");
+    }
+}
+
+/// Commands that read and change local state alone start no `git`
+/// process at all, not even to ask for its version.
+#[test]
+fn local_commands_start_no_git() {
+    let fixture = managed_fixture();
+    workspace(
+        &fixture.shared,
+        [
+            "task",
+            "create",
+            "local",
+            "--title",
+            "Local",
+            "--purpose",
+            "Read local state without Git.",
+            "--timestamp",
+            "20260829-170400",
+        ],
+    );
+    let task = fixture.shared.join("20260829-170400-local");
+    document_task(&task);
+    std::fs::write(task.join("notes.txt"), "notes\n").unwrap();
+    for (index, args) in [
+        &["instructions", "--repo", "."][..],
+        &["config", "show"],
+        &["doctor"],
+        &["task", "list"],
+        &["task", "show", "20260829-170400-local"],
+        &["task", "status"],
+        &["storage", "status"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let trace = fixture.root.join(format!("local-{index}.trace.jsonl"));
+        let (_, commands) = traced(&task, args, &trace);
+        assert_eq!(commands, Vec::<Vec<String>>::new(), "{args:?}");
     }
 }

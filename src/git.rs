@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::process::{Bound, ByteOutput, CommandOutput, run_bytes, run_with, run_within, stream};
+#[cfg(test)]
+use crate::process::run_bytes;
+use crate::process::{Bound, ByteOutput, CommandOutput, run_with, run_within, stream};
 
 #[cfg(test)]
 mod backend_tests;
@@ -283,6 +285,15 @@ pub(crate) struct TreeChange {
     pub path: String,
 }
 
+/// A commit `git log --raw` shows, with the records it prints below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoggedCommit {
+    pub commit: String,
+    pub changes: Vec<TreeChange>,
+    /// The path of each change as stored, which `changes` gives lossily.
+    pub paths: Vec<Vec<u8>>,
+}
+
 /// Which changed paths a comparison keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Changed<'a> {
@@ -291,6 +302,9 @@ pub(crate) enum Changed<'a> {
     Ending(&'a [&'a str]),
     /// Paths Git's pathspec `:(glob)**/<name>` selects.
     Named(&'a str),
+    /// The path and every path below it, as Git's pathspec
+    /// `:(literal)<path>` selects them.
+    Literal(&'a str),
 }
 
 /// A revision given to [`GitRepo::new_objects`].
@@ -1108,6 +1122,8 @@ impl GitRepo {
         run_with("git", full, &self.root, &BTreeMap::new(), None, false)
     }
 
+    /// Only the comparisons with `git` read its output as bytes.
+    #[cfg(test)]
     pub fn run_bytes<I, S>(&self, args: I, input: Option<&[u8]>) -> Result<ByteOutput>
     where
         I: IntoIterator<Item = S>,
@@ -1826,11 +1842,15 @@ impl GitRepo {
     }
 
     /// The paths that differ between two commits, one per line as
-    /// `git diff --name-only` prints them. Stays on `git`: it detects
-    /// renames and quotes paths there, and the answer decides whether a
+    /// `git diff --name-only` prints them: renames detected as
+    /// `diff.renames` says, a rename by its new path alone, and paths
+    /// quoted as `core.quotePath` says. The answer decides whether a
     /// branch is moved back.
     pub(crate) fn changed_path_lines(&self, baseline: &str, current: &str) -> Result<String> {
-        Ok(self.run(["diff", "--name-only", baseline, current])?.stdout)
+        let lines = self
+            .library(library::Purpose::Replaced)?
+            .changed_path_lines(baseline, current)?;
+        Ok(String::from_utf8_lossy(&lines).into_owned())
     }
 
     /// Whether two commits differ at or below one of `paths`, each of
@@ -1846,42 +1866,33 @@ impl GitRepo {
             .differs_within(baseline, current, paths)
     }
 
-    /// Every change to a task manifest in the history of every ref, as
-    /// NUL-separated raw records. Stays on `git`: the walk covers all refs
-    /// and Git's history simplification decides which commits it shows.
-    pub(crate) fn manifest_history(&self) -> Result<Vec<u8>> {
-        Ok(self
-            .run_bytes(
-                [
-                    "log",
-                    "--all",
-                    "--format=",
-                    "--raw",
-                    "--no-abbrev",
-                    "--no-renames",
-                    "-z",
-                    "--",
-                    "**/.workspace-mgr-task.toml",
-                ],
-                None,
-            )?
-            .stdout)
+    /// The commits `git log --all --raw --no-renames -- <keep>` shows,
+    /// latest first, each with the records it prints below it: none for a
+    /// merge, and none for a commit without parents where `log.showRoot`
+    /// is false. Git's simplification of history decides which commits are
+    /// shown: one that changed none of the kept paths against a parent is
+    /// not, and the walk goes on through that parent alone.
+    pub(crate) fn logged_commits(&self, keep: Changed<'_>) -> Result<Vec<LoggedCommit>> {
+        let repo = self.library(library::Purpose::Replaced)?;
+        Ok(repo
+            .logged(keep, false)?
+            .into_iter()
+            .map(|shown| LoggedCommit {
+                commit: shown.commit.to_hex().to_string(),
+                changes: shown.records,
+                paths: shown.paths,
+            })
+            .collect())
     }
 
-    /// Whether any commit of any ref touched the literal `path`. Stays on
-    /// `git`: the same walk as [`Self::manifest_history`], and "never" is
-    /// the answer that permits, so it must be Git's.
+    /// Whether `git --literal-pathspecs log --all -1 -- <path>` shows a
+    /// commit: whether the walk of [`Self::logged_commits`] finds one that
+    /// changed the path or what is below it. "Never" is the answer that
+    /// permits, so it is Git's: the same simplification of history, and
+    /// with `log.follow` the walk `git` makes then.
     pub(crate) fn ever_recorded(&self, path: &str) -> Result<bool> {
-        let recorded = self.run([
-            "--literal-pathspecs",
-            "log",
-            "--all",
-            "-1",
-            "--format=%H",
-            "--",
-            path,
-        ])?;
-        Ok(!recorded.stdout.trim().is_empty())
+        let repo = self.library(library::Purpose::Replaced)?;
+        Ok(!repo.logged(Changed::Literal(path), true)?.is_empty())
     }
 
     /// The message of a commit as `git show -s --format=%B` prints it.
@@ -6368,6 +6379,82 @@ mod tests {
                 "local read-only Git queries or reads from a remote outside src/git.rs; add a typed helper to GitRepo:\n{}",
                 found.join("\n")
             );
+        }
+
+        /// The runners of a repository that start `git` with the arguments
+        /// given.
+        const RUNNERS: &[&str] = &[
+            "repo.run(",
+            "repo.run_unchecked(",
+            "repo.stream(",
+            "self.run(",
+            "self.run_unchecked(",
+            "self.stream(",
+        ];
+
+        /// The production calls of [`RUNNERS`] that do not push: their file
+        /// and runner. `cloud_usage` measures a pack as `git pack-objects`
+        /// makes it, which waits for a decision (docs/architecture.md).
+        const NOT_PUSHES: &[(&str, &str)] = &[("cloud_usage.rs", "repo.stream(")];
+
+        /// The calls of a runner in production code whose first text is no
+        /// `push`, in a file of `src` or `src/git`: the remote is the reason
+        /// for every `git` process the program starts, and reads from it
+        /// run by [`GitRepo::ask_remote`] alone.
+        fn runs_other_than_pushes(file: &str, source: &str) -> Vec<String> {
+            let lines = production_lines(source);
+            let mut found = Vec::new();
+            for (at, (number, line)) in lines.iter().enumerate() {
+                for runner in RUNNERS {
+                    let Some(start) = line.find(runner) else {
+                        continue;
+                    };
+                    let following = lines[at + 1..].iter().take(6).map(|(_, line)| *line);
+                    let call: Vec<&str> =
+                        std::iter::once(&line[start..]).chain(following).collect();
+                    let first = call.join(" ").split('"').nth(1).map(str::to_owned);
+                    let allowed =
+                        first.as_deref() == Some("push") || NOT_PUSHES.contains(&(file, *runner));
+                    if !allowed {
+                        found.push(format!("{file}:{number}: {}", line.trim()));
+                    }
+                }
+            }
+            found
+        }
+
+        #[test]
+        fn git_runs_for_pushes_and_reads_from_a_remote_alone() {
+            let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+            let mut found = Vec::new();
+            let mut scanned = 0;
+            for directory in [
+                root.to_path_buf(),
+                root.join("git"),
+                root.join("git/library"),
+            ] {
+                for entry in fs::read_dir(&directory).unwrap() {
+                    let path = entry.unwrap().path();
+                    let file = path.file_name().unwrap().to_str().unwrap().to_owned();
+                    if !file.ends_with(".rs") || file.ends_with("_tests.rs") {
+                        continue;
+                    }
+                    scanned += 1;
+                    let source = fs::read_to_string(&path).unwrap();
+                    found.extend(runs_other_than_pushes(&file, &source));
+                }
+            }
+            assert!(scanned > 60, "scanned only {scanned} source files");
+            assert!(
+                found.is_empty(),
+                "`git` started for other than the remote:\n{}",
+                found.join("\n")
+            );
+            // The scan sees a call that spans lines.
+            let local = "fn f() {\n    repo.run([\n        \"status\",\n    ]);\n}\n";
+            assert_eq!(runs_other_than_pushes("x.rs", local).len(), 1);
+            let push = "fn f() {\n    repo.run([\n        \"push\",\n    ]);\n}\n";
+            assert!(runs_other_than_pushes("x.rs", push).is_empty());
         }
 
         /// What the manifest says about `gix`: its features in order, and

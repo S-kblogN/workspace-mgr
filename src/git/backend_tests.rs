@@ -35,6 +35,7 @@ mod ignores_generated;
 mod index_writes;
 mod indexes;
 mod listings;
+mod logs;
 mod objects;
 mod objects_written;
 mod oracle;

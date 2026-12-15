@@ -508,7 +508,7 @@ impl<'r> Examination<'r> {
     /// The settings of submodules that may hide a change of one, read once.
     fn read_submodule_settings(&mut self) -> Result<()> {
         if !self.submodules_read {
-            self.repo.refuse_submodule_settings()?;
+            self.repo.refuse_submodule_settings(&self.index)?;
             self.submodules_read = true;
         }
         Ok(())

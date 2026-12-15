@@ -84,7 +84,8 @@ The [user guide](guide.md) explains how the commands form one workflow.
 
 ## `workspace-mgr setup`
 
-Verify Git and the built-in native storage engine.
+Check that Git is on `PATH`, without running it, and verify the built-in
+native storage engine.
 
 ```text
 workspace-mgr setup [--runtime-dir <path>] [--dry-run]

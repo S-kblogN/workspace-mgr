@@ -386,6 +386,72 @@ impl Repo {
         Ok(listed)
     }
 
+    /// What `git rev-list --all` starts from, in the order it reads them:
+    /// the refs by name, `HEAD`, and the `HEAD` of every other checkout
+    /// whose registration names one, in the order of the directory. A
+    /// `HEAD` that does not resolve is passed over; a broken ref fails, as
+    /// `git` fails for it.
+    pub(super) fn all_tips(&self) -> Result<Vec<(String, gix::ObjectId)>> {
+        if self.inner.git_dir() != self.common_dir() {
+            return unsupported(
+                "`--all` in a linked checkout, whose own refs and the main checkout's HEAD \
+                 `git` adds",
+            );
+        }
+        let mut tips = Vec::new();
+        for entry in self.refs_under("refs/", false)? {
+            let id = gix::ObjectId::from_hex(entry.oid.as_bytes())
+                .map_err(|error| Error::message(format!("bad object {}: {error}", entry.name)))?;
+            tips.push((entry.name, id));
+        }
+        let packed = self.packed_refs()?;
+        let mut head = |name: String, file: PathBuf| -> Result<()> {
+            let contents = match std::fs::read(&file) {
+                Ok(contents) => contents,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(());
+                }
+                // A directory or an unreadable file resolves to nothing.
+                Err(_) => return Ok(()),
+            };
+            let id = match parse_loose(&contents, self.inner.object_hash()) {
+                Raw::Object(id) => Some(id),
+                Raw::Symbolic(target) => self.resolve_target(target, &packed, 4)?.map(|(_, id)| id),
+                Raw::Broken => None,
+            };
+            match id {
+                Some(id) if id.is_null() => failed(format!("bad object {name}")),
+                Some(id) => {
+                    tips.push((name, id));
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        };
+        head("HEAD".to_owned(), self.inner.git_dir().join("HEAD"))?;
+        let registry = self.common_dir().join("worktrees");
+        let Ok(entries) = std::fs::read_dir(&registry) else {
+            return Ok(tips);
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                Error::message(format!("cannot list {}: {error}", registry.display()))
+            })?;
+            let own = entry.path();
+            // `git` knows a checkout by the path its registration names.
+            if std::fs::read(own.join("gitdir")).is_ok_and(|named| !named.is_empty()) {
+                let name = format!("worktrees/{}/HEAD", entry.file_name().to_string_lossy());
+                head(name, own.join("HEAD"))?;
+            }
+        }
+        Ok(tips)
+    }
+
     /// What `%(*objectname)` gives for a ref to `id`: for a tag, the
     /// object it finally names; nothing for any other object.
     fn peeled_tag(&self, name: &str, id: gix::ObjectId) -> Result<Option<gix::ObjectId>> {

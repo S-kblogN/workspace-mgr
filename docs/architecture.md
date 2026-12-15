@@ -221,25 +221,31 @@ environment variable that changes this.
 Why every command that talks to a remote runs `git` is under
 [Network operations stay with git](#network-operations-stay-with-git).
 
-- Git 2.36.0 or newer is required for the helpers that run it. The version
-  is asked once per process, before the first Git command, and an older Git
-  is refused with one error. 2.36.0 is the release that has every option the
-  commands use: `worktree list -z` and `checkout-index
-  --ignore-skip-worktree-bits` came with it, and no option of a later
-  release is used.
+- Git 2.36.0 or newer is required for the commands that run it, which all
+  reach a remote. The version is asked once per process, before the first
+  of them, and an older Git is refused with one error. A command that
+  reaches no remote starts no `git` process, not even for its version:
+  `setup` and `doctor` look for `git` on `PATH` without running it. 2.36.0
+  was chosen when local commands still ran `worktree list -z` and
+  `checkout-index --ignore-skip-worktree-bits`, which came with it; the
+  fetches, listings and pushes use no option of a later release.
 - Git runs with `LC_MESSAGES=C` and without `LC_ALL` and `LANGUAGE`; the
   character type of `LC_ALL` is kept as `LC_CTYPE`. The few decisions that
   read Git's wording therefore do not depend on the user's language.
-- Git runs without the four `GIT_*_PATHSPECS` variables. Every pathspec is
-  passed with explicit magic, mostly `:(literal)`, and a mode inherited from
-  the caller would change what it matches.
+- Git runs without the four `GIT_*_PATHSPECS` variables, and the helpers
+  done in the process read none of them either: a mode inherited from the
+  caller would change what a pathspec matches.
 - The signatures of the helpers carry no Git argument lists and no raw
   output. A test scans the other source files for raw query commands,
   `diff-tree`, `rev-list`, `log`, `show`, `check-ignore`, `check-attr`,
   `commit-tree`, `update-ref`, `var`, `read-tree`, `update-index`,
   `write-tree`, `diff`, `reset`, `restore`, `ls-files`, `hash-object`,
   `checkout-index` and `worktree` among them, and the options only `git
-  status` and `git add` take, and fails when one appears.
+  status` and `git add` take, and fails when one appears. A second scan
+  reads every call of a repository's runners in production code, in
+  `src/git.rs` and the library's files as well, and fails when one does
+  not push; the one exception is the packed size of a publication (see
+  [Helpers that run `git`](#helpers-that-run-git)).
 - Each query has three outcomes: a value, absent (or "no"), and an error. A
   ref that cannot be read, an object that is not stored where one is needed,
   or a revision that is not a tree is an error and is never read as absent,
@@ -254,8 +260,8 @@ Why every command that talks to a remote runs `git` is under
   60 seconds (see
   [Time limits of reads from a remote](#time-limits-of-reads-from-a-remote)).
   The scan named above covers `ls-remote` and `fetch` as well. Pushes still
-  pass their argument lists at the call site, are not scanned and have no
-  limit.
+  pass their argument lists at the call site and have no limit; the second
+  scan lets nothing else pass there.
 - A listing whose answer can decide that a ref is absent asks for the
   shared branch in the same request (`remote_refs_with_shared`, which
   lists branches and tags only, and `remote_branch_oid`, which uses it),
@@ -287,7 +293,9 @@ and start no `git` process:
   `file_text_at` and the lookups built on them;
 - ancestry: `is_ancestor`, `merge_bases`;
 - comparisons and walks: `changed_paths`, `tree_changes`, `changes_within`,
-  `new_objects`, `history_changes`;
+  `new_objects`, `history_changes`, and the history of every ref
+  (`logged_commits`, `ever_recorded`) and the paths two commits differ in
+  with renames found (`changed_path_lines`);
 - ignore rules of the checkout itself, the index left aside: `ignore_rules`
   and `ignores_unindexed`;
 - the index of the checkout or a private index: `all_staged_entries`,
@@ -337,10 +345,32 @@ How they work:
   definition; every other read follows them as `git` does.
 - A comparison of two trees is made over the trees themselves, in Git's
   entry order, without rename detection; a selection of changed paths is a
-  list of plain suffixes or one plain file name. The history walk of
-  `history_changes` follows Git's rules for a range with first-parent
-  history simplification by tree. Neither reads the index, the
-  commit-graph file or `diff.*` settings.
+  list of plain suffixes, one plain file name, or one literal path, which
+  with a slash at its end selects a directory or a submodule and not a
+  file. The history walk of `history_changes` follows Git's rules for a
+  range with first-parent history simplification by tree. Neither reads
+  the index, the commit-graph file or `diff.*` settings.
+- `logged_commits` and `ever_recorded` walk as `git log --all` does: from
+  every ref, from `HEAD` and from the `HEAD` of every other checkout whose
+  registration has a `gitdir` record, tags peeled and trees and blobs
+  passed over, a ref to an object that is not stored failing the walk;
+  latest commit first, and of equal times in the order they were read.
+  With a selection of paths, a commit that changed none of them against a
+  parent is left out and the walk goes on through that parent alone
+  (Git's default simplification of history). A merge shows no records, a
+  commit without parents its records against the empty tree unless
+  `log.showRoot` is false. `ever_recorded` ends at the first commit shown;
+  where `log.follow` makes `git log` follow its path, a commit is shown
+  only with records of its own, which is all the first one depends on.
+- `changed_path_lines` gives what `git diff --name-only <old> <new>`
+  prints: the paths of the changes between the two trees, renames and
+  copies found as `added_paths` finds them under `diff.renames` and
+  `diff.renameLimit`, each listed by its new path, quoted as Git quotes
+  them under `core.quotePath`. The attributes that make a file binary for
+  the scores are those of the work tree alone, as Git reads them without
+  an index; a change of a submodule makes Git read the index for the
+  settings of submodules, and then its `.gitattributes` count where the
+  work tree has none.
 - `update_ref` locks the ref as Git does, checks the expected old value
   under the lock, and writes the reflog entries Git writes, including the
   one of `HEAD` when `HEAD` names the branch. The time zone of the entry is
@@ -562,7 +592,13 @@ not run instead.
   `GIT_ALTERNATE_OBJECT_DIRECTORIES`. Refused for every helper.
 - A grafts file (`info/grafts` or `GIT_GRAFT_FILE`). Refused by the helpers
   that walk history (`is_ancestor`, `merge_bases`, `new_objects`,
-  `history_changes`); objects, refs and trees are read as usual.
+  `history_changes`, `logged_commits`, `ever_recorded`); objects, refs and
+  trees are read as usual.
+- `git log --all` from a linked checkout, where Git reads its own refs and
+  `HEAD` besides those of the main checkout; and `log.follow` where `git
+  log` follows the renames of a single pathspec without magic other than
+  `literal`. Refused by `logged_commits` and `history_changes`;
+  `ever_recorded` answers under `log.follow` (see above).
 - An object that is not stored in a partial clone (a repository with a
   promisor remote). `git` would fetch it; the helpers contact no remote
   and name the object. Fetch it with `git` and repeat the command.
@@ -575,16 +611,17 @@ not run instead.
   library would follow to a file. Refused by every helper that reads
   the ref.
 - A remote that only a legacy file `remotes/<name>` or `branches/<name>` in
-  the Git directory defines, and, with a Git older than 2.46, an empty
-  URL of a remote, which those releases keep as a URL where later ones
-  clear the list. Refused by `remote_urls`.
+  the Git directory defines, and an empty URL of a remote, which Git 2.46
+  and later read as the end of the list and earlier releases keep as a URL:
+  no `git` is run to learn its release. Refused by `remote_urls`.
 - An ignore file that the pattern parser would read otherwise than Git:
   one larger than 100 MiB, which Git 2.45.3 and later pass over; a line
   with a NUL byte; a pattern of white space other than spaces alone; 64
   asterisks or more, or more groups of `**` than the library follows; a
-  bracket and a colon that name no set (`[[:b ]`); and, with a Git older
-  than 2.52, two asterisks beside other text or more than two in a row
-  (`a**b`, `***`). Where `core.ignoreCase` is true also an escaped letter
+  bracket and a colon that name no set (`[[:b ]`); and two asterisks
+  beside other text or more than two in a row (`a**b`, `***`), which Git
+  reads in another way before 2.52: no `git` is run to learn its release.
+  Where `core.ignoreCase` is true also an escaped letter
   or a backslash at the end of a pattern, a class whose letters Git does
   not fold (`[O]ther`, `[!X]`, a range from one case into the other, a
   named class of letters), and a byte of a capital letter of Latin-1
@@ -635,9 +672,14 @@ not run instead.
   with `submodule.recurse`, a submodule that `reset_index` changes.
 - `diff.orderFile`, which orders what `git diff` lists, and a change of a
   submodule where `diff.ignoreSubmodules`, a `submodule.<name>.ignore`
-  setting or a `.gitmodules` file may tell `git diff` to leave it out.
-  Refused by `staged_changes`, `has_staged_changes`, `added_paths` and
-  `check_staged`, as is a `GIT_BASENAME_FACTOR` outside 0 to 100.
+  setting or a `.gitmodules` file may tell `git diff` to leave it out; Git
+  reads `.gitmodules` from the work tree, else from the index, else from
+  the tree of `HEAD`. Refused by `staged_changes`, `has_staged_changes`,
+  `added_paths`, `check_staged` and `changed_path_lines`, as is a
+  `GIT_BASENAME_FACTOR` outside 0 to 100; the settings of submodules also
+  by `status`, and by `logged_commits`, `ever_recorded` and
+  `history_changes` where they would print the change of a submodule or
+  their answer depends on one.
 - A path whose attribute `diff` names a driver no `diff.<driver>` setting
   defines while `diff.default.binary` is set, since the drivers Git knows
   by itself differ by release; a driver name that is not UTF-8; and an
@@ -693,18 +735,24 @@ unsupported setup; no caller passes either.
 
 ### Helpers that run `git`
 
-These helpers always run the `git` executable, and nothing else does their
-work:
+The remote is the one reason left to start `git`. These helpers always run
+it, and nothing else does their work:
 
-- `changed_path_lines`: rename detection and Git's quoting of paths.
-- `manifest_history`, `ever_recorded`: `git log --all` with its history
-  simplification over every ref.
-- The packed size of a publication that the cloud-usage limit reads (`git
-  pack-objects --stdout`): the library's packs search no deltas and
-  compress with another zlib, so its size could not be Git's. Whether it
-  moves waits for a decision.
 - Every network operation (`fetch`, `push`, `ls-remote`), for the reasons
-  under [Network operations stay with git](#network-operations-stay-with-git).
+  under [Network operations stay with git](#network-operations-stay-with-git),
+  and the check of Git's version before the first of them.
+- The packed size of a publication that the cloud-usage limit reads once
+  the totals of a publication exceed the limit (`git pack-objects
+  --stdout`): the library's packs search no deltas and compress with
+  another zlib, so its size could not be Git's. Whether it moves waits for
+  a decision.
+
+A command that reaches no remote starts no `git` process: `doctor`,
+`instructions`, `config show`, `task list`, `task show`, `task status` and
+`storage status` start none, and `plan`, `publish` and `refresh` start it
+to fetch, list and push alone, and for the packed size above. The tests
+trace every `git` process these commands start and fail on any other (see
+[Tests](#tests)).
 
 A publication asks `visible_paths` about the same scopes many times, so it
 keeps the listing for each set of scopes while it runs and looks up only
@@ -739,9 +787,11 @@ and left:
   prefix. `existing_paths` gives nothing for a directory whose tree is not
   stored, where `git` fails. `new_objects` fails where a tree of the base
   is not stored, where `git` passes over it.
-- A comparison of trees does not read `.gitmodules` (`ignore = all` hides
+- A comparison of two trees (`changed_paths`, `tree_changes`,
+  `changes_within`) does not read `.gitmodules` (`ignore = all` hides
   nothing), `diff.orderFile`, `core.maxTreeDepth`, the index or the
-  commit-graph file.
+  commit-graph file. The history walks and `changed_path_lines` refuse
+  where such settings may hide a change of a submodule (see above).
 - `current_branch` gives the plain branch name where a tag of the same name
   makes `git symbolic-ref --short` print `heads/<name>`, and nothing where
   `HEAD` names a ref outside `refs/heads/`.
@@ -778,10 +828,9 @@ and left:
   UTF-8 is folded in ASCII alone, where Git may fold more bytes by the
   locale: Git may then find a rule the program does not, and the path
   counts as not ignored, the answer that refuses more. No file system of
-  macOS holds such a name. The helpers that run `git` for a stand-in work
-  tree (`shadow_ignore_rules`, `shadow_ignored`) read every pattern as Git
-  does; the patterns they would read otherwise than `ignore_rules` are
-  refused by `ignore_rules` (see above).
+  macOS holds such a name. The rules of a stand-in work tree
+  (`shadow_ignore_rules`, `shadow_ignored`) are read the same way, with
+  the same refusals.
 - `worktrees` follows the `HEAD` of every checkout through symbolic refs
   as the checkout the program works in sees them; `git` reads the refs
   that belong to one checkout (`refs/worktree/`, `refs/bisect/`) in that
@@ -842,6 +891,11 @@ and left:
   checkout whose `gitdir` record is relative is listed by `worktrees` as
   newer Git lists it, but refused by `remove_worktree` and
   `prune_worktrees`.
+- `logged_commits`, `ever_recorded` and `history_changes` give commits,
+  not text: the settings that change only what `git log` prints
+  (`log.showSignature`, `log.decorate`, colors) are not read. Nor are the
+  commit-graph file and its filters of changed paths, which make `git log`
+  faster but not different.
 - `merge_bases` gives every best common ancestor, sorted by ID, where
   `git merge-base --all` sorts them by date. A publication whose task
   branch and base branch cross, so that they share several, refuses when
@@ -858,6 +912,9 @@ shape of repository (loose, packed, loose over packed, linked checkout,
 separate Git directory, alternates, shallow, bare, replace refs, included
 configuration), on generated trees, histories, ignore patterns,
 attributes and staged changes (whitespace checks and renames), on
+generated histories of many refs, tags and checkouts as `git log --all`
+walks and simplifies them and `git diff --name-only` lists the paths of
+two of their commits with renames, on
 generated work trees for the walk, the filters, `status`, `git add` and
 `git checkout-index` (local filter drivers and a filter process written
 for the tests, never a real LFS server), and for writes on two equal
@@ -868,6 +925,15 @@ variables, with `TZ=UTC` and with a home directory made for it that holds
 no configuration, so a variable set by `git bisect run` or a hook, the time
 zone of the machine and the settings of whoever runs the tests decide
 nothing.
+
+That no local work starts `git` is tested twice. The integration tests in
+`tests/publication_performance.rs` and `tests/refresh_performance.rs` run
+`plan`, `publish`, `refresh` and the commands that stay local with Git's
+trace on, and fail on any `git` process the program starts that does not
+ask for Git's version, fetch, list a remote or push; the local commands
+may start none at all. A scan of the production code (`src/git.rs`) fails
+on a call of a repository's runners that does not push, the packed size
+of a publication aside.
 
 ## Network operations stay with git
 
@@ -1296,9 +1362,12 @@ the process. 0.8.25 added commits, identities, ref listings and deletions
 and the sizes of objects on disk; 0.8.26 the writes of an index, the
 comparisons of an index with a tree and attributes; 0.8.27 the work tree:
 its walk, `status`, staging, filters, writing files out and linked
-checkouts. With `git` still: the history walks with Git's simplification
-and the comparison with rename detection that the cloud usage reads, the
-packed size of a publication, pushes, and every read from a remote.
+checkouts; 0.8.28 the walks of `git log --all` with Git's simplification
+and the comparison with rename detection, and no command that stays local
+asks for Git's version any longer. Every local Git operation is done in
+the process. With `git` still: pushes and every read from a remote, the
+check of Git's version before them, and the packed size of a publication,
+which waits for a decision (see [Helpers that run `git`](#helpers-that-run-git)).
 
 ## Update observation boundary
 

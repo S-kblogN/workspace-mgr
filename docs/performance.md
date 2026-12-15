@@ -6,32 +6,24 @@ run independent computation or network requests concurrently.
 
 ## Shared work
 
-- Git trees and immutable blobs are read inside the process by the Git
-  library (see [Git access](architecture.md#git-access)).
-  Blob IDs, modes, framing, missing objects, and requested paths are checked.
-  Index removal and staging use NUL-delimited batches, including unusual paths.
-- Refresh compares overlay paths with bounded literal tree and filtered hash
-  batches, then materializes approved ordinary Git paths with one NUL-delimited
-  `checkout-index` request. Executable modes, symlinks, filters and overlay
-  conflicts remain checked. Temporary historical worktrees load their exact
-  index and check out only storage controls, avoiding unrelated payloads and
-  their smudge filters.
-- Git's version is asked once per process, with one `git version` before the
-  first Git command; a command that runs no Git, such as a help page, does not
-  ask. A local read that the library answers starts no Git process, except
-  that Git is asked once per repository and process whether it starts with
-  the configuration it finds (one `rev-parse`). A ref update, a loose object
-  write, a config read, a remote URL, a comparison of two trees
-  (`changed_paths`, `tree_changes`) and the replay of a branch's history
-  (`history_changes`) start none either, except that Git is asked once per
-  repository and process for its configuration (one `config --list`), and
-  that the first `tree_changes` of a process, and the first after the index
-  file changed, is one `git diff-tree`. Ref deletions, commits, index
-  writes, work-tree operations and network operations still run `git`.
-  Every ref listing of a remote and every fetch is still one
-  `git` process: over `file://` the library saved 6 to 12 ms per listing
-  and 30 to 50 ms per fetch with nothing to fetch, and could not be
-  stopped at a limit; see
+- Every local Git operation is done inside the process by the Git library
+  (see [Git access](architecture.md#git-access)): refs, objects, commits,
+  trees and histories, the configuration, the indexes and the work tree.
+  Blob IDs, modes, missing objects, and requested paths are checked.
+- Refresh compares overlay paths with the tree and with the hashes of their
+  files through the clean filters, then writes the approved ordinary Git
+  paths as `git checkout-index` writes them. Executable modes, symlinks,
+  filters and overlay conflicts remain checked. Temporary historical
+  worktrees load their exact index and check out only storage controls,
+  avoiding unrelated payloads and their smudge filters.
+- A command that reaches no remote starts no `git` process (since 0.8.28),
+  not even to ask for Git's version. `git` runs for fetches, ref listings
+  of a remote and pushes, after one `git version` per process before the
+  first of them, and for the packed size of a publication whose totals
+  exceed its cloud-usage limit. Every ref listing of a remote and every
+  fetch is one `git` process: over `file://` the library saved 6 to 12 ms
+  per listing and 30 to 50 ms per fetch with nothing to fetch, and could
+  not be stopped at a limit; see
   [Network operations stay with git](architecture.md#network-operations-stay-with-git).
 - The index and the checkouts of a repository are read in the process
   (since 0.8.23): a listing of the shared index or of a private
@@ -45,15 +37,15 @@ run independent computation or network requests concurrently.
   first look is looked for again each time. A work-tree listing of more
   than 2,048 paths checks their presence in up to eight threads.
 - A publication lists the work tree of its scopes when it starts and, in
-  `publish`, once more before the placement (since 0.8.24): Git's answer
-  (`git ls-files --cached --others`) is kept for each set of scopes until
-  the program writes into a work tree, and only the presence of the
-  listed paths is looked up at each use. Every call of the storage engine
+  `publish`, once more before the placement (since 0.8.24): the listing,
+  as `git ls-files --cached --others` gives it, is kept for each set of
+  scopes until the program writes into a work tree, and only the presence
+  of the listed paths is looked up at each use. Every call of the storage engine
   counts as a write, even one that only reads. When nothing was written
   in between, the pre-flight and final private indexes are copies of the
   preview index, with the changed paths, the whitespace check and the
   tree read from it, so a publication whose scopes hold no storage
-  metadata runs one `read-tree`, one `add` and one `write-tree`. The
+  metadata fills, stages and writes one private index. The
   configuration entry of a private index is written only when its
   reconciliation changes it.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives

@@ -3,6 +3,51 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.28] - 2026-12-15
+
+The history is walked and compared inside the process with the `gix`
+library: `git log --all` and `git diff --name-only` with rename detection
+no longer start `git`, and no command that stays local asks for Git's
+version. Every local Git operation is now done in the process. `git` runs
+for fetches, ref listings of a remote and pushes, the check of its version
+before them, and the packed size that the cloud-usage limit reads once a
+publication exceeds it, whose move waits for a decision.
+
+### Changed
+
+- `doctor` reads the changes of task manifests in the history of every
+  ref as `git log --all` walks it, with Git's simplification of history,
+  and the cloud-usage check reads the paths two commits differ in as `git
+  diff --name-only` lists them, with renames and copies found under
+  `diff.renames` and `diff.renameLimit` and paths quoted under
+  `core.quotePath`.
+- `doctor` selects the task manifests of the history by Git's glob
+  `**/.workspace-mgr-task.toml`, which also selects one at the root of the
+  repository, where the pattern without magic it used selected none; the
+  doctor's own checks pass over such a record as before. `log.follow` no
+  longer narrows that history.
+- `doctor` and `setup` look for `git` on `PATH` without running it. The
+  `repository-runtime` check names the Git found and the version that
+  pushes, fetches and remote reads need, and no longer the version of the
+  Git found; without Git it is an error, and the other checks still run.
+- The replay of a branch's history leaves out the changes of a commit
+  without parents where `log.showRoot` is false, as `git log` does.
+- A literal path with a slash at its end selects a directory or a
+  submodule and what is below it, and no file of that name, as Git
+  selects it.
+- Refused as unsupported setups: `git log --all` from a linked checkout,
+  where Git also reads the refs of that checkout, and `log.follow` where
+  `git log` would follow the renames of the path it is asked about. The
+  settings of submodules (`diff.ignoreSubmodules`,
+  `submodule.<name>.ignore`, a `.gitmodules` file) are looked for in the
+  index and in the tree of `HEAD` as well as in the work tree, as Git
+  finds them, and refused wherever a change of a submodule is compared or
+  listed, the history walks and the paths two commits differ in
+  included. An ignore line with two asterisks beside other text or more
+  than two in a row, and an empty URL of a remote, are refused with every
+  Git, since no `git` runs to tell its release; they were refused only
+  with a Git older than 2.52 and 2.46 before.
+
 ## [0.8.27] - 2026-12-15
 
 The work tree is read, hashed, staged and written inside the process with

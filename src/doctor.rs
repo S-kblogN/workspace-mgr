@@ -9,10 +9,10 @@ use crate::config::{
     CONFIG_NAME, Config, cli_version_satisfies, declared_minimum_cli_version,
     installed_cli_version, minimum_cli_version_at,
 };
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::git::GitRepo;
 use crate::path::reject_symlink_traversal;
-use crate::process::{MINIMUM_GIT, git_version, git_version_text};
+use crate::process::{MINIMUM_GIT, git_version_text};
 use crate::scaffold;
 use crate::storage_metadata;
 use crate::task_catalog::{DoctorSelection, DoctorTask};
@@ -42,24 +42,11 @@ impl DoctorReport {
 }
 
 pub fn inspect(path: &Path, selector: Option<&str>) -> Result<DoctorReport> {
-    // Asked before anything else needs Git, so that a missing or too old Git
-    // is a reported check instead of the failure of the first Git command.
+    // Git is looked for, not run: the diagnosis reads the repository in
+    // the process, and Git, which only pushes, fetches and reads remotes,
+    // has its version checked before it runs.
     let located = which::which("git").ok();
-    let version = located.as_ref().map(|_| {
-        let cwd = if path.is_dir() { path } else { Path::new(".") };
-        git_version(cwd)
-    });
-    let repository_runtime = runtime_check(located.as_deref(), version);
-    if repository_runtime.status != "ok" {
-        return Ok(DoctorReport {
-            status: "error".to_owned(),
-            repo: path.display().to_string(),
-            cli_version: env!("CARGO_PKG_VERSION").to_owned(),
-            checks: vec![repository_runtime],
-            tasks: Vec::new(),
-            storage: None,
-        });
-    }
+    let repository_runtime = runtime_check(located.as_deref());
     let repo = GitRepo::discover(path)?;
     let mut checks = vec![repository_runtime];
     let mut storage = None;
@@ -438,17 +425,14 @@ fn retired_scopes(repo: &GitRepo, tasks: &[DoctorTask], all: bool) -> Result<Vec
             collect_retired_receipt(&receipt, &mut retired, 0)?;
         }
     }
-    let history = repo.manifest_history()?;
-    let mut records = history.split(|byte| *byte == 0);
+    // Every change to a task manifest in the history of every ref.
+    let history = repo.logged_commits(crate::git::Changed::Named(".workspace-mgr-task.toml"))?;
+    let records = history
+        .iter()
+        .flat_map(|logged| logged.changes.iter().zip(&logged.paths));
     let mut seen = BTreeSet::new();
     let mut historical = Vec::new();
-    while let Some(header) = records.next() {
-        let header = String::from_utf8_lossy(header);
-        let fields = header.split_whitespace().collect::<Vec<_>>();
-        if fields.len() != 5 || !fields[0].starts_with(':') {
-            continue;
-        }
-        let Some(path) = records.next() else { break };
+    for (change, path) in records {
         let path = std::str::from_utf8(path)
             .map_err(|_| crate::error::Error::message("historical task path is not UTF-8"))?;
         if !Path::new(path)
@@ -459,7 +443,7 @@ fn retired_scopes(repo: &GitRepo, tasks: &[DoctorTask], all: bool) -> Result<Vec
         {
             continue;
         }
-        let blob = fields[3];
+        let blob = change.new_oid.as_str();
         if blob.bytes().all(|byte| byte == b'0') || !seen.insert((blob.to_owned(), path.to_owned()))
         {
             continue;
@@ -589,27 +573,25 @@ fn cli_version_check(
     })
 }
 
-/// The `repository-runtime` check: where Git is and whether its version is
-/// one this program can use. `version` is absent when Git was not found.
-fn runtime_check(located: Option<&Path>, version: Option<Result<(u32, u32, u32)>>) -> DoctorCheck {
-    let (status, detail) = match (located, version) {
-        (Some(path), Some(Ok(found))) if found >= MINIMUM_GIT => (
+/// The `repository-runtime` check: where the Git is that pushes, fetches
+/// and reads remotes. It is not run here; its version is checked before it
+/// runs.
+fn runtime_check(located: Option<&Path>) -> DoctorCheck {
+    let needed = git_version_text(MINIMUM_GIT);
+    let (status, detail) = match located {
+        Some(path) => (
             "ok",
-            format!("{} (Git {})", path.display(), git_version_text(found)),
-        ),
-        (Some(path), Some(Ok(found))) => (
-            "error",
             format!(
-                "{}: Git {} is older than the required {}",
-                path.display(),
-                git_version_text(found),
-                git_version_text(MINIMUM_GIT)
+                "{} (pushes, fetches and remote reads need Git {needed} or newer)",
+                path.display()
             ),
         ),
-        (None, _) | (_, None | Some(Err(Error::MissingCommand(_)))) => {
-            ("error", "not found on PATH".to_owned())
-        }
-        (Some(_), Some(Err(error))) => ("error", error.to_string()),
+        None => (
+            "error",
+            format!(
+                "not found on PATH; pushes, fetches and remote reads need Git {needed} or newer"
+            ),
+        ),
     };
     DoctorCheck {
         name: "repository-runtime".to_owned(),
@@ -695,46 +677,26 @@ mod tests {
     }
 
     #[test]
-    fn runtime_check_reports_where_git_is_and_whether_it_is_new_enough() {
-        let git = Path::new("/usr/bin/git");
-        let check = |located, version| {
-            let check = runtime_check(located, version);
+    fn runtime_check_reports_where_git_is_without_running_it() {
+        let check = |located| {
+            let check = runtime_check(located);
             assert_eq!(check.name, "repository-runtime");
             (check.status, check.detail)
         };
         assert_eq!(
-            check(Some(git), Some(Ok((2, 54, 0)))),
-            ("ok".to_owned(), "/usr/bin/git (Git 2.54.0)".to_owned())
-        );
-        assert_eq!(
-            check(Some(git), Some(Ok(MINIMUM_GIT))),
-            ("ok".to_owned(), "/usr/bin/git (Git 2.36.0)".to_owned())
-        );
-        assert_eq!(
-            check(Some(git), Some(Ok((2, 35, 9)))),
+            check(Some(Path::new("/usr/bin/git"))),
             (
-                "error".to_owned(),
-                "/usr/bin/git: Git 2.35.9 is older than the required 2.36.0".to_owned()
+                "ok".to_owned(),
+                "/usr/bin/git (pushes, fetches and remote reads need Git 2.36.0 or newer)"
+                    .to_owned()
             )
         );
-        for (located, version) in [
-            (None, None),
-            (Some(git), None),
-            (Some(git), Some(Err(Error::MissingCommand("git".into())))),
-        ] {
-            assert_eq!(
-                check(located, version),
-                ("error".to_owned(), "not found on PATH".to_owned())
-            );
-        }
         assert_eq!(
-            check(
-                Some(git),
-                Some(Err(Error::message("could not read the Git version")))
-            ),
+            check(None),
             (
                 "error".to_owned(),
-                "could not read the Git version".to_owned()
+                "not found on PATH; pushes, fetches and remote reads need Git 2.36.0 or newer"
+                    .to_owned()
             )
         );
     }

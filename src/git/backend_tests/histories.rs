@@ -23,19 +23,19 @@ fn history(repo: &GitRepo, expect: Expect, tip: &str, base: &str, keep: Changed<
     agree(repo, expect, |repo| repo.history_commits(tip, base, keep))
 }
 
-type Files<'a> = &'a [(&'a str, &'static str, usize)];
+pub(super) type Files<'a> = &'a [(&'a str, &'static str, usize)];
 
 /// A history built commit by commit, each under a short name and with the
 /// files given.
-struct Story<'a> {
-    repo: &'a GitRepo,
-    store: Store<'a>,
-    label: &'static str,
+pub(super) struct Story<'a> {
+    pub(super) repo: &'a GitRepo,
+    pub(super) store: Store<'a>,
+    pub(super) label: &'static str,
     ids: BTreeMap<String, String>,
 }
 
 impl<'a> Story<'a> {
-    fn new(repo: &'a GitRepo, label: &'static str) -> Self {
+    pub(super) fn new(repo: &'a GitRepo, label: &'static str) -> Self {
         Self {
             repo,
             store: Store::new(repo),
@@ -58,7 +58,13 @@ impl<'a> Story<'a> {
 
     /// A commit with the parents given by their ids, stored as it is:
     /// `git commit-tree` drops a parent that is named twice.
-    fn odd(&mut self, name: &str, parents: &[String], time: i64, files: Files<'_>) -> String {
+    pub(super) fn odd(
+        &mut self,
+        name: &str,
+        parents: &[String],
+        time: i64,
+        files: Files<'_>,
+    ) -> String {
         let tree = self.store.tree(&Node::of(files));
         let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
         let message = format!("{} {name}", self.label);
@@ -68,15 +74,21 @@ impl<'a> Story<'a> {
         id
     }
 
-    fn add(&mut self, name: &str, parents: &[&str], time: i64, files: Files<'_>) -> String {
+    pub(super) fn add(
+        &mut self,
+        name: &str,
+        parents: &[&str],
+        time: i64,
+        files: Files<'_>,
+    ) -> String {
         self.node(name, parents, time, &Node::of(files))
     }
 
-    fn id(&self, name: &str) -> &str {
+    pub(super) fn id(&self, name: &str) -> &str {
         &self.ids[name]
     }
 
-    fn name(&self, id: &str) -> &str {
+    pub(super) fn name(&self, id: &str) -> &str {
         let found = self.ids.iter().find(|(_, known)| *known == id);
         found.unwrap_or_else(|| panic!("{}: {id}", self.label)).0
     }
@@ -469,8 +481,8 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
 
         // A submodule that comes and one that goes. `git log` hides both
         // when a `.gitmodules` file of the work tree says `ignore = all`;
-        // the program reads the trees and neither that file nor the
-        // index.
+        // the program reads neither that file nor the index, and refuses
+        // where it finds one.
         let mut links = Story::new(&repo, "links");
         links.add("r", &[], 0, &[("a.dvc", "100644", 0)]);
         let with = [("a.dvc", "100644", 0), ("s.dvc", "160000", 0)];
@@ -483,8 +495,8 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
         let ignored = "[submodule \"s\"]\n\tpath = s.dvc\n\turl = /nowhere\n\tignore = all\n";
         fs::write(&modules, ignored).unwrap();
         fs::write(repo.root.join(".git/index"), "garbage").unwrap();
-        let shown = history(&repo, hidden, tip, base, POINTERS).unwrap();
-        assert_eq!(links.told(&shown), ["c1:A s.dvc", "c2:D s.dvc"], "{format}");
+        let refused = history(&repo, Expect::Unsupported, tip, base, POINTERS);
+        assert!(refused.is_err(), "{format}");
         fs::remove_file(&modules).unwrap();
         fs::remove_file(repo.root.join(".git/index")).unwrap();
 

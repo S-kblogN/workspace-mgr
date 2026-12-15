@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use super::super::library::{IgnoredFiles, StatusRequest, Untracked, UntrackedFiles};
 use super::super::{
-    Changed, ConfigForm, DecidingRule, Expected, GitRepo, ListedObject, ObjectSize, RefEntry, Role,
-    StagedEntry, Start, TreeChange, TreeEntry, TreeRecord, Worktree, deciding_rules, ignore_query,
-    invalid_remote_name, is_oid, pathspec_batches, refuse_unsafe_remote_name,
+    Changed, ConfigForm, DecidingRule, Expected, GitRepo, ListedObject, LoggedCommit, ObjectSize,
+    RefEntry, Role, StagedEntry, Start, TreeChange, TreeEntry, TreeRecord, Worktree,
+    deciding_rules, ignore_query, invalid_remote_name, is_oid, pathspec_batches,
+    refuse_unsafe_remote_name,
 };
 use super::index_writes::{Decoded, decoded};
 use super::worktrees::Step;
@@ -185,6 +186,12 @@ pub(crate) trait Queries {
 
     /// `git worktree add`, `remove` or `prune` as `step` names it.
     fn worktree(&self, step: Step<'_>) -> Result<()>;
+    /// `git log --all --raw --no-renames -- <keep>`.
+    fn logged_commits(&self, keep: Changed<'_>) -> Result<Vec<LoggedCommit>>;
+    /// `git --literal-pathspecs log --all -1 -- <path>` shows a commit.
+    fn ever_recorded(&self, path: &str) -> Result<bool>;
+    /// `git diff --name-only <baseline> <current>`.
+    fn changed_path_lines(&self, baseline: &str, current: &str) -> Result<String>;
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
         Ok(self
@@ -682,6 +689,18 @@ impl Queries for GitRepo {
             Step::Remove(path) => GitRepo::remove_worktree(self, &Step::placed(path, self)),
             Step::Prune => GitRepo::prune_worktrees(self),
         }
+    }
+
+    fn logged_commits(&self, keep: Changed<'_>) -> Result<Vec<LoggedCommit>> {
+        GitRepo::logged_commits(self, keep)
+    }
+
+    fn ever_recorded(&self, path: &str) -> Result<bool> {
+        GitRepo::ever_recorded(self, path)
+    }
+
+    fn changed_path_lines(&self, baseline: &str, current: &str) -> Result<String> {
+        GitRepo::changed_path_lines(self, baseline, current)
     }
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
@@ -1311,6 +1330,45 @@ impl Queries for Oracle<'_> {
         }
     }
 
+    fn logged_commits(&self, keep: Changed<'_>) -> Result<Vec<LoggedCommit>> {
+        let mut args = [
+            "log",
+            "--all",
+            "--no-color",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--format=%H",
+            "--",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        args.extend(pathspecs(keep));
+        let output = self.0.run_bytes(args, None)?;
+        parse_logged(&output.stdout)
+    }
+
+    fn ever_recorded(&self, path: &str) -> Result<bool> {
+        let args = [
+            "--literal-pathspecs",
+            "log",
+            "--all",
+            "-1",
+            "--format=%H",
+            "--",
+            path,
+        ];
+        Ok(!self.0.run(args)?.stdout.trim().is_empty())
+    }
+
+    fn changed_path_lines(&self, baseline: &str, current: &str) -> Result<String> {
+        let output = self
+            .0
+            .run_bytes(["diff", "--name-only", baseline, current], None)?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     fn status(
         &self,
         index: Option<&Path>,
@@ -1377,6 +1435,7 @@ fn pathspecs(keep: Changed<'_>) -> Vec<String> {
         Changed::All => Vec::new(),
         Changed::Ending(suffixes) => suffixes.iter().map(|suffix| format!("*{suffix}")).collect(),
         Changed::Named(name) => vec![format!(":(glob)**/{name}")],
+        Changed::Literal(path) => vec![format!(":(literal){path}")],
     }
 }
 
@@ -2368,6 +2427,53 @@ fn parse_raw_groups(output: &str) -> Result<Vec<(String, Vec<TreeChange>)>> {
             Some((_, changes)) => changes.push(change),
             None => commits.push((String::new(), vec![change])),
         }
+    }
+    Ok(commits)
+}
+
+/// Parses `git log --format=%H --raw -z` output: a commit's id, then its
+/// records, each a head and a path.
+fn parse_logged(output: &[u8]) -> Result<Vec<LoggedCommit>> {
+    let mut tokens = output.split(|byte| *byte == 0);
+    let mut commits: Vec<LoggedCommit> = Vec::new();
+    while let Some(token) = tokens.next() {
+        let start = token
+            .iter()
+            .position(|byte| *byte != b'\n')
+            .unwrap_or(token.len());
+        let token = &token[start..];
+        let Some(meta) = token.strip_prefix(b":") else {
+            if !token.is_empty() {
+                commits.push(LoggedCommit {
+                    commit: String::from_utf8_lossy(token).into_owned(),
+                    changes: Vec::new(),
+                    paths: Vec::new(),
+                });
+            }
+            continue;
+        };
+        let meta = String::from_utf8_lossy(meta);
+        let fields = meta.split(' ').collect::<Vec<_>>();
+        let [old_mode, new_mode, old_oid, new_oid, status] = fields.as_slice() else {
+            return Err(Error::message(format!(
+                "unexpected Git change record {meta:?}"
+            )));
+        };
+        let path = tokens
+            .next()
+            .ok_or_else(|| Error::message("Git change record is missing its path"))?;
+        let Some(logged) = commits.last_mut() else {
+            return Err(Error::message("a Git change record before any commit"));
+        };
+        logged.changes.push(TreeChange {
+            old_mode: (*old_mode).to_owned(),
+            new_mode: (*new_mode).to_owned(),
+            old_oid: (*old_oid).to_owned(),
+            new_oid: (*new_oid).to_owned(),
+            status: status.chars().next().unwrap_or('M'),
+            path: String::from_utf8_lossy(path).into_owned(),
+        });
+        logged.paths.push(path.to_vec());
     }
     Ok(commits)
 }
