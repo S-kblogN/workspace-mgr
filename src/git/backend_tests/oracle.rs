@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::super::{
-    Changed, ConfigForm, DecidingRule, Expected, GitRepo, ListedObject, StagedEntry, Start,
-    TreeChange, TreeEntry, TreeRecord, Worktree, command_detail, deciding_rules, ignore_query,
-    invalid_remote_name, is_oid, pathspec_batches, refuse_unsafe_remote_name, skipped_ref_warning,
+    Changed, ConfigForm, DecidingRule, Expected, GitRepo, ListedObject, ObjectSize, RefEntry, Role,
+    StagedEntry, Start, TreeChange, TreeEntry, TreeRecord, Worktree, deciding_rules, ignore_query,
+    invalid_remote_name, is_oid, pathspec_batches, refuse_unsafe_remote_name,
 };
 use crate::error::{Error, Result};
 use crate::process::{CommandOutput, run_bytes, run_unchecked};
@@ -93,6 +93,14 @@ pub(crate) trait Queries {
         literal: bool,
     ) -> Result<Vec<StagedEntry>>;
     fn worktrees(&self) -> Result<Vec<Worktree>>;
+    fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>>;
+    fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>>;
+    fn commit_message(&self, oid: &str) -> Result<String>;
+    /// The identity of `role` dated now; `None` where `git` gives none.
+    fn identity(&self, role: Role) -> Result<Option<String>>;
+    fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String>;
+    fn delete_ref(&self, name: &str, expected: &str) -> Result<()>;
+    fn remote_names(&self) -> Result<Vec<String>>;
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
         Ok(self
@@ -412,6 +420,34 @@ impl Queries for GitRepo {
 
     fn worktrees(&self) -> Result<Vec<Worktree>> {
         GitRepo::worktrees(self)
+    }
+
+    fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>> {
+        GitRepo::object_sizes(self, oids)
+    }
+
+    fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
+        GitRepo::refs_under(self, prefix, peel_tags)
+    }
+
+    fn commit_message(&self, oid: &str) -> Result<String> {
+        GitRepo::commit_message(self, oid)
+    }
+
+    fn identity(&self, role: Role) -> Result<Option<String>> {
+        Ok(GitRepo::identity(self, role)?.ok())
+    }
+
+    fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String> {
+        GitRepo::commit_tree(self, tree, parents, message)
+    }
+
+    fn delete_ref(&self, name: &str, expected: &str) -> Result<()> {
+        GitRepo::delete_ref(self, name, expected)
+    }
+
+    fn remote_names(&self) -> Result<Vec<String>> {
+        GitRepo::remote_names(self)
     }
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
@@ -757,6 +793,72 @@ impl Queries for Oracle<'_> {
                     bare: fields.contains(&"bare"),
                 })
             })
+            .collect())
+    }
+
+    fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>> {
+        self.object_sizes_git(oids)
+    }
+
+    fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
+        self.refs_under_git(prefix, peel_tags)
+    }
+
+    fn commit_message(&self, oid: &str) -> Result<String> {
+        Ok(self.0.run(["show", "-s", "--format=%B", oid])?.stdout)
+    }
+
+    fn identity(&self, role: Role) -> Result<Option<String>> {
+        let variable = match role {
+            Role::Author => "GIT_AUTHOR_IDENT",
+            Role::Committer => "GIT_COMMITTER_IDENT",
+        };
+        let output = self.0.run_unchecked(["var", variable])?;
+        if output.success() {
+            return Ok(Some(output.stdout.trim_end_matches('\n').to_owned()));
+        }
+        // Git's reasons to give no identity, as opposed to a configuration
+        // it cannot read.
+        let refusals = [
+            "empty ident name",
+            "disallowed characters",
+            "auto-detection is disabled",
+            "unable to auto-detect",
+        ];
+        match refusals
+            .iter()
+            .any(|refusal| output.stderr.contains(refusal))
+        {
+            true => Ok(None),
+            false => Err(Error::message(command_detail(
+                &output.stderr,
+                "git var failed",
+            ))),
+        }
+    }
+
+    fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String> {
+        let mut args = vec!["commit-tree", tree];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        let output = self.0.run_bytes(args, Some(message.as_bytes()))?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn delete_ref(&self, name: &str, expected: &str) -> Result<()> {
+        self.0
+            .run(["update-ref", "--no-deref", "-d", name, expected])
+            .map(drop)
+    }
+
+    fn remote_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .0
+            .run(["remote"])?
+            .stdout
+            .lines()
+            .map(str::to_owned)
             .collect())
     }
 }
@@ -1390,6 +1492,128 @@ impl Oracle<'_> {
         }
         Ok(())
     }
+}
+
+impl Oracle<'_> {
+    fn object_sizes_git(&self, oids: &[String]) -> Result<Vec<ObjectSize>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = String::new();
+        for oid in oids {
+            if !is_oid(oid) {
+                return Err(Error::message(format!("invalid Git object ID {oid:?}")));
+            }
+            input.push_str(oid);
+            input.push('\n');
+        }
+        let output = self.0.run_bytes(
+            [
+                "cat-file",
+                "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)",
+            ],
+            Some(input.as_bytes()),
+        )?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let records = text.lines().collect::<Vec<_>>();
+        if records.len() != oids.len() {
+            return Err(Error::message(
+                "Git object size batch omitted requested objects",
+            ));
+        }
+        oids.iter()
+            .zip(records)
+            .map(|(expected, line)| {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                match fields.as_slice() {
+                    [oid, kind, size, disk_size] if expected.eq_ignore_ascii_case(oid) => {
+                        let parse = |value: &str| {
+                            value.parse::<u64>().map_err(|_| {
+                                Error::message(format!("unexpected Git object size in {line:?}"))
+                            })
+                        };
+                        Ok(ObjectSize {
+                            oid: (*oid).to_owned(),
+                            kind: (*kind).to_owned(),
+                            size: parse(size)?,
+                            disk_size: parse(disk_size)?,
+                        })
+                    }
+                    [oid, "missing"] => Err(Error::message(format!(
+                        "Git object {oid} is missing locally"
+                    ))),
+                    _ => Err(Error::message(format!(
+                        "unexpected Git object size entry {line:?}"
+                    ))),
+                }
+            })
+            .collect()
+    }
+
+    fn refs_under_git(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
+        let mut format = "--format=%(refname)%00%(objectname)%00%(symref)".to_owned();
+        if peel_tags {
+            format.push_str("%00%(*objectname)");
+        }
+        let output = self.0.run_unchecked(["for-each-ref", &format, prefix])?;
+        if !output.success() {
+            return Err(Error::message(command_detail(
+                &output.stderr,
+                &format!("failed to list refs under {prefix}"),
+            )));
+        }
+        if let Some(skipped) = skipped_ref_warning(&output.stderr) {
+            return Err(Error::message(format!(
+                "failed to list refs under {prefix}: {skipped}"
+            )));
+        }
+        let expected = if peel_tags { 4 } else { 3 };
+        let optional = |field: &str| (!field.is_empty()).then(|| field.to_owned());
+        output
+            .stdout
+            .lines()
+            .map(|line| {
+                let fields = line.split('\0').collect::<Vec<_>>();
+                if fields.len() != expected || !is_oid(fields[1]) {
+                    return Err(Error::message(format!(
+                        "invalid ref listing under {prefix}"
+                    )));
+                }
+                let peeled = fields.get(3).copied().and_then(optional);
+                if peeled.as_deref().is_some_and(|oid| !is_oid(oid)) {
+                    return Err(Error::message(format!(
+                        "invalid ref listing under {prefix}"
+                    )));
+                }
+                Ok(RefEntry {
+                    name: fields[0].to_owned(),
+                    oid: fields[1].to_owned(),
+                    symbolic_target: optional(fields[2]),
+                    peeled,
+                })
+            })
+            .collect()
+    }
+}
+
+/// What `git` said on its error output, or `fallback` where it said
+/// nothing.
+fn command_detail(stderr: &str, fallback: &str) -> String {
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        fallback.to_owned()
+    } else {
+        detail.to_owned()
+    }
+}
+
+/// The line in which Git says that it left out a ref it could not use
+/// (`ignoring broken ref`, `ignoring ref with broken name`). The wording is
+/// stable because Git runs with `LC_MESSAGES=C`.
+fn skipped_ref_warning(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .find(|line| line.starts_with("warning: ignoring "))
 }
 
 /// Whether Git's refusal to find a top level says there is no repository

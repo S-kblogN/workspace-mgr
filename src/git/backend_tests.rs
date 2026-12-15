@@ -16,6 +16,7 @@ use crate::error::Result;
 pub(crate) use oracle::{Oracle, Queries};
 
 mod ancestry;
+mod commits;
 mod diffs;
 mod environment;
 mod facts;
@@ -34,8 +35,10 @@ mod oracle;
 mod paths;
 mod ranges;
 mod ref_contention;
+mod ref_listing;
 mod ref_updates;
 mod refs;
+mod sizes;
 mod trees;
 mod unsupported;
 mod urls;
@@ -111,7 +114,7 @@ pub(super) fn agree<T: PartialEq + Debug>(
 /// Whether the `git` of this machine is of the version given or a later
 /// one, for what a test knows only of some versions. What the program and
 /// `git` have to agree on does not depend on it.
-fn git_at_least(major: u32, minor: u32) -> bool {
+pub(super) fn git_at_least(major: u32, minor: u32) -> bool {
     static VERSION: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     let version = VERSION.get_or_init(|| {
         let output = std::process::Command::new("git")

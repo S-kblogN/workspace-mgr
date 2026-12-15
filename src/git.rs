@@ -337,6 +337,13 @@ pub(crate) enum ConfigForm {
     Path,
 }
 
+/// Whose identity a commit names: its author's or its committer's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Author,
+    Committer,
+}
+
 /// What a ref has to hold for an update to take place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Expected<'a> {
@@ -1107,62 +1114,20 @@ impl GitRepo {
     }
 
     /// Size and packed size of each object, one answer per requested ID in
-    /// order. A missing object is an error.
+    /// order, as `git cat-file --batch-check` gives them. A missing object
+    /// is an error.
     pub(crate) fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>> {
         if oids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut input = String::new();
         for oid in oids {
             if !is_oid(oid) {
                 return Err(Error::message(format!("invalid Git object ID {oid:?}")));
             }
-            input.push_str(oid);
-            input.push('\n');
         }
-        // This stays on the Git executable for good: the on-disk size is
-        // defined by how Git packed the object.
-        let output = self.run_bytes(
-            [
-                "cat-file",
-                "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)",
-            ],
-            Some(input.as_bytes()),
-        )?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let records = text.lines().collect::<Vec<_>>();
-        if records.len() != oids.len() {
-            return Err(Error::message(
-                "Git object size batch omitted requested objects",
-            ));
-        }
-        oids.iter()
-            .zip(records)
-            .map(|(expected, line)| {
-                let fields = line.split_whitespace().collect::<Vec<_>>();
-                match fields.as_slice() {
-                    [oid, kind, size, disk_size] if expected.eq_ignore_ascii_case(oid) => {
-                        let parse = |value: &str| {
-                            value.parse::<u64>().map_err(|_| {
-                                Error::message(format!("unexpected Git object size in {line:?}"))
-                            })
-                        };
-                        Ok(ObjectSize {
-                            oid: (*oid).to_owned(),
-                            kind: (*kind).to_owned(),
-                            size: parse(size)?,
-                            disk_size: parse(disk_size)?,
-                        })
-                    }
-                    [oid, "missing"] => Err(Error::message(format!(
-                        "Git object {oid} is missing locally"
-                    ))),
-                    _ => Err(Error::message(format!(
-                        "unexpected Git object size entry {line:?}"
-                    ))),
-                }
-            })
-            .collect()
+        // Replace refs are followed here as `git` follows them.
+        self.library(library::Purpose::Unreplaced)?
+            .object_sizes(oids)
     }
 
     /// The kind and raw body of the object stored under this ID itself,
@@ -1351,7 +1316,112 @@ impl GitRepo {
             .collect()
     }
 
+    /// The files of the work tree inside `scopes` that Git tracks in the
+    /// shared index or would add (`git ls-files --cached --others
+    /// --exclude-standard`), present on disk, sorted, without the private
+    /// state of the program. While the command keeps listings
+    /// ([`Self::keep_listings`]), Git's answer is kept for the same scopes
+    /// until a write into a work tree is announced, and only the presence
+    /// of each path is looked up again.
     pub fn visible_paths(&self, scopes: &[String]) -> Result<Vec<String>> {
+        let listed = self.listed_paths(scopes)?;
+        present_paths(
+            &self.root,
+            &listed.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
+    /// Git's answer for [`Self::visible_paths`] before the presence check:
+    /// the kept one, or a new one that is kept.
+    fn listed_paths(&self, scopes: &[String]) -> Result<std::sync::Arc<Vec<String>>> {
+        let writes = {
+            let kept = KEPT_LISTINGS.lock().expect("kept listings");
+            if kept.writing == 0
+                && let Some(found) = kept
+                    .roots
+                    .get(&self.root)
+                    .and_then(|root| root.listings.get(scopes))
+            {
+                return Ok(found.clone());
+            }
+            kept.writes
+        };
+        let listed = std::sync::Arc::new(self.list_visible_paths(scopes)?);
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        // A write announced while Git listed may have changed what it saw.
+        if kept.writing == 0
+            && kept.writes == writes
+            && let Some(root) = kept.roots.get_mut(&self.root)
+        {
+            root.listings.insert(scopes.to_vec(), listed.clone());
+        }
+        Ok(listed)
+    }
+
+    /// Whether the listings kept in this repository still hold as far as
+    /// `found` shows: `found` are paths inside `scopes` that were read from
+    /// the work tree since, such as those a staging changed, and each that
+    /// is on disk must be named by every listing kept for `scopes` or for
+    /// scopes that hold all of them. A file that appeared after such a
+    /// listing fails this; then everything kept is dropped, as after an
+    /// announced write, and the change is counted among the writes
+    /// ([`work_tree_writes`]). A listing kept for other scopes cannot be
+    /// told apart from one that misses such a file, and is dropped. With
+    /// nothing kept there is nothing to hold.
+    pub(crate) fn kept_listing_holds(&self, scopes: &[String], found: &[String]) -> Result<bool> {
+        let listings = {
+            let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+            let Some(root) = kept.roots.get_mut(&self.root) else {
+                return Ok(true);
+            };
+            // No scopes stand for the whole work tree.
+            root.listings.retain(|listed, _| {
+                listed.is_empty()
+                    || (!scopes.is_empty() && scopes.iter().all(|scope| listed.contains(scope)))
+            });
+            root.listings.values().cloned().collect::<Vec<_>>()
+        };
+        let unlisted = found
+            .iter()
+            .filter(|path| {
+                listings
+                    .iter()
+                    .any(|listed| listed.binary_search(path).is_err())
+            })
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if present_paths(&self.root, &unlisted)?.is_empty() {
+            return Ok(true);
+        }
+        KEPT_LISTINGS.lock().expect("kept listings").written();
+        Ok(false)
+    }
+
+    /// Drops the listings kept in this repository without counting a
+    /// write, so that the next listing of each set of scopes is Git's
+    /// answer of that moment, while what was staged or read before stays
+    /// as good as it was.
+    pub(crate) fn forget_listings(&self) {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        if let Some(root) = kept.roots.get_mut(&self.root) {
+            root.listings.clear();
+        }
+    }
+
+    /// Keeps the listings of [`Self::visible_paths`] in this repository
+    /// until the value returned is dropped. A command holds it while it
+    /// reads the same scopes again and again; every write it makes into the
+    /// work tree in the meantime must be announced with
+    /// [`WorkTreeWrite::start`], which drops what is kept.
+    pub(crate) fn keep_listings(&self) -> KeptListings {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        kept.roots.entry(self.root.clone()).or_default().holders += 1;
+        KeptListings {
+            root: self.root.clone(),
+        }
+    }
+
+    fn list_visible_paths(&self, scopes: &[String]) -> Result<Vec<String>> {
         let mut args = vec![
             "ls-files".to_owned(),
             "--cached".to_owned(),
@@ -1366,14 +1436,14 @@ impl GitRepo {
             args.extend(scopes.iter().cloned());
         }
         let listed = self.run(args)?.stdout;
-        let candidates = listed
+        let mut paths = listed
             .split('\0')
             .filter(|path| !path.is_empty())
             // Private state stays outside content discovery even before an
             // upgraded checkout regenerates the root ignore rules.
             .filter(|path| !Path::new(path).starts_with(crate::local_state::LOCAL_STATE_PATH))
+            .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
-        let mut paths = present_paths(&self.root, &candidates)?;
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -1471,52 +1541,19 @@ impl GitRepo {
     /// The refs below `prefix`, which matches whole path components, in
     /// Git's order. A ref that Git skips because it cannot read it fails the
     /// listing: callers treat a ref that is not listed as one that does not
-    /// exist.
-    // This runs `git`: the library takes its view of the packed refs before
-    // it walks the loose ones, so a ref packed in between would be left out.
+    /// exist. Every loose ref is read before `packed-refs`, as `git` reads
+    /// them, so that a ref packed meanwhile is not left out.
     pub(crate) fn refs_under(&self, prefix: &str, peel_tags: bool) -> Result<Vec<RefEntry>> {
-        let mut format = "--format=%(refname)%00%(objectname)%00%(symref)".to_owned();
-        if peel_tags {
-            format.push_str("%00%(*objectname)");
-        }
-        let output = self.run_unchecked(["for-each-ref", &format, prefix])?;
-        if !output.success() {
-            return Err(Error::message(command_detail(
-                &output.stderr,
-                &format!("failed to list refs under {prefix}"),
-            )));
-        }
-        if let Some(skipped) = skipped_ref_warning(&output.stderr) {
-            return Err(Error::message(format!(
-                "failed to list refs under {prefix}: {skipped}"
-            )));
-        }
-        let expected = if peel_tags { 4 } else { 3 };
-        let optional = |field: &str| (!field.is_empty()).then(|| field.to_owned());
-        output
-            .stdout
-            .lines()
-            .map(|line| {
-                let fields = line.split('\0').collect::<Vec<_>>();
-                if fields.len() != expected || !is_oid(fields[1]) {
-                    return Err(Error::message(format!(
-                        "invalid ref listing under {prefix}"
-                    )));
-                }
-                let peeled = fields.get(3).copied().and_then(optional);
-                if peeled.as_deref().is_some_and(|oid| !is_oid(oid)) {
-                    return Err(Error::message(format!(
-                        "invalid ref listing under {prefix}"
-                    )));
-                }
-                Ok(RefEntry {
-                    name: fields[0].to_owned(),
-                    oid: fields[1].to_owned(),
-                    symbolic_target: optional(fields[2]),
-                    peeled,
-                })
-            })
-            .collect()
+        self.library(library::Purpose::Replaced)?
+            .refs_under(prefix, peel_tags)
+    }
+
+    /// Deletes the ref `name` where it holds `expected`, as `git update-ref
+    /// --no-deref -d <name> <expected>` does. A symbolic ref and the branch
+    /// `HEAD` names are refused.
+    pub(crate) fn delete_ref(&self, name: &str, expected: &str) -> Result<()> {
+        self.library(library::Purpose::Replaced)?
+            .delete_ref(name, expected)
     }
 
     /// Whether commit `ancestor` is reachable from commit `descendant`; a
@@ -1657,10 +1694,46 @@ impl GitRepo {
         Ok(!recorded.stdout.trim().is_empty())
     }
 
-    /// The message of a commit. Stays on `git`: `%B` follows Git's rules
-    /// for the output encoding.
+    /// The message of a commit as `git show -s --format=%B` prints it.
     pub(crate) fn commit_message(&self, oid: &str) -> Result<String> {
-        Ok(self.run(["show", "-s", "--format=%B", oid])?.stdout)
+        let message = self
+            .library(library::Purpose::Replaced)?
+            .commit_message(oid)?;
+        Ok(String::from_utf8_lossy(&message).into_owned())
+    }
+
+    /// The identity `git var GIT_AUTHOR_IDENT` or `GIT_COMMITTER_IDENT`
+    /// prints, dated now, or `git`'s reason to give none.
+    pub(crate) fn identity(&self, role: Role) -> Result<std::result::Result<String, String>> {
+        // No object is read.
+        let repo = self.library(library::Purpose::Unreplaced)?;
+        Ok(repo
+            .identity_now(role)?
+            .map(|identity| String::from_utf8_lossy(&identity).into_owned()))
+    }
+
+    /// Writes the commit `git commit-tree <tree> -p <parent>...` writes for
+    /// `message` and gives its id.
+    pub(crate) fn commit_tree(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+    ) -> Result<String> {
+        self.library(library::Purpose::Replaced)?
+            .commit_tree(tree, parents, message.as_bytes())
+    }
+
+    /// The names of the remotes, as `git remote` lists them.
+    pub(crate) fn remote_names(&self) -> Result<Vec<String>> {
+        // No object is read.
+        let repo = self.library(library::Purpose::Unreplaced)?;
+        Ok(repo
+            .facts()
+            .remote_names()
+            .into_iter()
+            .map(|name| String::from_utf8_lossy(&name).into_owned())
+            .collect())
     }
 
     /// For each path, in order, the rule that decides it in this checkout,
@@ -2234,6 +2307,91 @@ pub(crate) fn pathspec_batches(paths: &[String]) -> Vec<&[String]> {
     batches
 }
 
+/// The work-tree listings that commands keep ([`GitRepo::keep_listings`]),
+/// and the writes into a work tree that the program announced.
+static KEPT_LISTINGS: std::sync::Mutex<Listings> = std::sync::Mutex::new(Listings {
+    roots: BTreeMap::new(),
+    writing: 0,
+    writes: 0,
+});
+
+struct Listings {
+    roots: BTreeMap<PathBuf, KeptRoot>,
+    /// How many announced writes are under way; nothing is kept or given
+    /// from what is kept meanwhile.
+    writing: usize,
+    /// How many writes were announced in this process, each counted when
+    /// it starts and again when it ends.
+    writes: u64,
+}
+
+#[derive(Default)]
+struct KeptRoot {
+    holders: usize,
+    /// Git's answers by scopes, sorted, before the presence check.
+    listings: BTreeMap<Vec<String>, std::sync::Arc<Vec<String>>>,
+}
+
+impl Listings {
+    fn written(&mut self) {
+        self.writes += 1;
+        for root in self.roots.values_mut() {
+            root.listings.clear();
+        }
+    }
+}
+
+/// Keeps work-tree listings of a repository while it lives; see
+/// [`GitRepo::keep_listings`].
+#[must_use = "listings are kept only while this value lives"]
+pub(crate) struct KeptListings {
+    root: PathBuf,
+}
+
+impl Drop for KeptListings {
+    fn drop(&mut self) {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        if let Some(root) = kept.roots.get_mut(&self.root) {
+            root.holders -= 1;
+            if root.holders == 0 {
+                kept.roots.remove(&self.root);
+            }
+        }
+    }
+}
+
+/// A write of the program into a work tree: a file, an ignore rule or the
+/// shared index. From its start to its end no work-tree listing is kept or
+/// given from what was kept, and what was kept before is dropped, in every
+/// repository, so a listing taken afterwards sees what was written.
+#[must_use = "the write is announced as ended when this value is dropped"]
+pub(crate) struct WorkTreeWrite(());
+
+impl WorkTreeWrite {
+    pub(crate) fn start() -> Self {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        kept.writing += 1;
+        kept.written();
+        Self(())
+    }
+}
+
+impl Drop for WorkTreeWrite {
+    fn drop(&mut self) {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        kept.writing -= 1;
+        kept.written();
+    }
+}
+
+/// How many writes into a work tree the program announced so far
+/// ([`WorkTreeWrite`]), each counted when it starts and again when it
+/// ends. Two equal readings taken outside any write enclose no write of
+/// the program.
+pub(crate) fn work_tree_writes() -> u64 {
+    KEPT_LISTINGS.lock().expect("kept listings").writes
+}
+
 /// The paths below `root` that are there, in the order given: a path whose
 /// file or a directory on the way to it is missing is left out, and any
 /// other failure to look is an error. A long listing is looked at by several
@@ -2292,24 +2450,6 @@ fn present_paths(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
 
 pub(crate) fn is_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn command_detail(stderr: &str, fallback: &str) -> String {
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        fallback.to_owned()
-    } else {
-        detail.to_owned()
-    }
-}
-
-/// The line in which Git says that it left out a ref it could not use
-/// (`ignoring broken ref`, `ignoring dangling symref`, `ignoring ref with
-/// broken name`). The wording is stable because Git runs with `LC_MESSAGES=C`.
-fn skipped_ref_warning(stderr: &str) -> Option<&str> {
-    stderr
-        .lines()
-        .find(|line| line.starts_with("warning: ignoring "))
 }
 
 #[cfg(test)]
@@ -2503,6 +2643,114 @@ mod tests {
         })
         .unwrap();
         assert_eq!(visited, 1_001);
+    }
+
+    #[test]
+    fn kept_listings_are_given_again_until_a_write_is_announced() {
+        // What is kept belongs to the process: no other test may announce
+        // a write meanwhile.
+        if !twin::alone!() {
+            return;
+        }
+        let (_directory, repo) = fixture();
+        fs::write(repo.root.join("tracked"), "tracked").unwrap();
+        commit(&repo);
+        fs::create_dir(repo.root.join("scope")).unwrap();
+        fs::write(repo.root.join("scope/untracked"), "untracked").unwrap();
+        fs::write(repo.root.join("removed"), "removed").unwrap();
+        let all = Vec::new();
+        let scope = vec!["scope".to_owned()];
+        let kept = repo.keep_listings();
+        assert_eq!(
+            repo.visible_paths(&all).unwrap(),
+            ["removed", "scope/untracked", "tracked"]
+        );
+        assert_eq!(repo.visible_paths(&scope).unwrap(), ["scope/untracked"]);
+        // Unannounced, a new file is not seen; a file that is gone is.
+        fs::write(repo.root.join("scope/added"), "added").unwrap();
+        fs::remove_file(repo.root.join("removed")).unwrap();
+        assert_eq!(
+            repo.visible_paths(&all).unwrap(),
+            ["scope/untracked", "tracked"]
+        );
+        assert_eq!(repo.visible_paths(&scope).unwrap(), ["scope/untracked"]);
+        let before = work_tree_writes();
+        let write = WorkTreeWrite::start();
+        // During a write every listing is new and none is kept.
+        assert_eq!(
+            repo.visible_paths(&scope).unwrap(),
+            ["scope/added", "scope/untracked"]
+        );
+        fs::write(repo.root.join("scope/during"), "during").unwrap();
+        assert_eq!(
+            repo.visible_paths(&scope).unwrap(),
+            ["scope/added", "scope/during", "scope/untracked"]
+        );
+        drop(write);
+        assert_eq!(work_tree_writes(), before + 2);
+        assert_eq!(
+            repo.visible_paths(&all).unwrap(),
+            ["scope/added", "scope/during", "scope/untracked", "tracked"]
+        );
+        // After the write, what is listed is kept again.
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 3);
+        fs::write(repo.root.join("scope/later"), "later").unwrap();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 3);
+        // Forgotten, it is listed anew, without a write counted, and kept.
+        let writes = work_tree_writes();
+        repo.forget_listings();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 4);
+        assert_eq!(work_tree_writes(), writes);
+        fs::write(repo.root.join("scope/forgotten"), "forgotten").unwrap();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 4);
+        // Without a holder, nothing is kept.
+        drop(kept);
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 5);
+        fs::write(repo.root.join("scope/unkept"), "unkept").unwrap();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_kept_listing_without_a_file_that_appeared_is_dropped() {
+        // As above, alone in its process.
+        if !twin::alone!() {
+            return;
+        }
+        let (_directory, repo) = fixture();
+        fs::create_dir_all(repo.root.join("scope/inner")).unwrap();
+        fs::write(repo.root.join("scope/listed"), "listed").unwrap();
+        let all = Vec::new();
+        let scopes = vec!["scope".to_owned()];
+        let wider = vec!["scope".to_owned(), "scope.record".to_owned()];
+        let inner = vec!["scope/inner".to_owned()];
+        let found = vec!["scope/appeared".to_owned(), "scope/listed".to_owned()];
+        // With nothing kept there is nothing to hold.
+        assert!(repo.kept_listing_holds(&scopes, &found).unwrap());
+        let _kept = repo.keep_listings();
+        assert_eq!(repo.visible_paths(&wider).unwrap(), ["scope/listed"]);
+        assert!(repo.visible_paths(&inner).unwrap().is_empty());
+        fs::write(repo.root.join("scope/inner/unseen"), "unseen").unwrap();
+        // A path that is not on disk leaves the listing of wider scopes as
+        // it is; the one of narrower scopes cannot be checked and is gone.
+        assert!(repo.kept_listing_holds(&scopes, &found).unwrap());
+        assert_eq!(repo.visible_paths(&wider).unwrap(), ["scope/listed"]);
+        assert_eq!(repo.visible_paths(&inner).unwrap(), ["scope/inner/unseen"]);
+        // A file that appeared after the listing of the wider scopes, and
+        // before the first of the scopes themselves.
+        fs::write(repo.root.join("scope/appeared"), "appeared").unwrap();
+        let now = ["scope/appeared", "scope/inner/unseen", "scope/listed"];
+        assert_eq!(repo.visible_paths(&scopes).unwrap(), now);
+        let before = work_tree_writes();
+        assert!(!repo.kept_listing_holds(&scopes, &found).unwrap());
+        assert_eq!(work_tree_writes(), before + 1);
+        assert_eq!(repo.visible_paths(&wider).unwrap(), now);
+        assert_eq!(repo.visible_paths(&scopes).unwrap(), now);
+        assert!(repo.kept_listing_holds(&scopes, &found).unwrap());
+        // For the whole work tree, only a listing of the whole is checked.
+        fs::write(repo.root.join("scope/late"), "late").unwrap();
+        assert_eq!(repo.visible_paths(&scopes).unwrap(), now);
+        assert!(repo.kept_listing_holds(&all, &[]).unwrap());
+        assert_eq!(repo.visible_paths(&scopes).unwrap().len(), 4);
     }
 
     /// Runs the test `module::name` once more in a process of its own for
@@ -2968,9 +3216,17 @@ mod tests {
                         "refs/",
                         "refs/hea",
                     ] {
+                        // Before Git 2.44, `%(*objectname)` peels a tag of a
+                        // tag one level only.
+                        let compared = |mut listed: Vec<RefEntry>| {
+                            if peel_tags && !super::super::backend_tests::git_at_least(2, 44) {
+                                listed.retain(|entry| entry.name != "refs/tags/v2");
+                            }
+                            listed
+                        };
                         assert_eq!(
-                            repo.refs_under(prefix, peel_tags).unwrap(),
-                            listed(repo, prefix, peel_tags),
+                            compared(repo.refs_under(prefix, peel_tags).unwrap()),
+                            compared(listed(repo, prefix, peel_tags)),
                             "{prefix}"
                         );
                     }
@@ -3001,13 +3257,9 @@ mod tests {
                     ("refs/tags/v2", &fixture.v2)
                 );
                 assert_eq!(tags[0].peeled.as_ref(), Some(&fixture.second));
-                // Git peels a tag of a tag to the commit; releases before
-                // that change stop at the inner tag.
-                let nested = tags[1].peeled.as_ref().unwrap();
-                assert!(
-                    nested == &fixture.second || nested == &fixture.v1,
-                    "{nested}"
-                );
+                // A tag of a tag is peeled to the commit, as Git 2.44 and
+                // later peel it.
+                assert_eq!(tags[1].peeled.as_ref(), Some(&fixture.second));
                 assert!(
                     repo.refs_under("refs/tags", false)
                         .unwrap()
@@ -5805,6 +6057,9 @@ mod tests {
             "\"log\"",
             "\"check-ignore\"",
             "\"check-attr\"",
+            "\"commit-tree\"",
+            "\"update-ref\"",
+            "\"var\"",
         ];
 
         /// The commands that read from a remote. They all stay on `git`;
@@ -5819,12 +6074,6 @@ mod tests {
                 "native_engine.rs",
                 "\"fetch\"",
                 "Self::Fetch { pointers } => (\"fetch\", pointers.clone())",
-            ),
-            // Reads a private index, not the object store.
-            (
-                "storage.rs",
-                "\"rev-parse\"",
-                "[\"rev-parse\", &format!(\":{}\", entry.path)]",
             ),
         ];
 
@@ -6028,12 +6277,14 @@ mod tests {
                 files.len()
             );
             let library = directory.join("git/library.rs");
+            let parts = directory.join("git/library");
             let facts = directory.join("git/facts.rs");
             assert!(files.contains(&library) && files.contains(&facts));
             let named = concat!("gix", "::");
             let found: Vec<_> = files
                 .iter()
                 .filter(|path| **path != library && **path != facts)
+                .filter(|path| !path.starts_with(&parts))
                 .filter(|path| fs::read_to_string(path).unwrap().contains(named))
                 .collect();
             assert!(found.is_empty(), "{named} outside {library:?}: {found:?}");
@@ -6045,14 +6296,19 @@ mod tests {
         /// wrote.
         #[test]
         fn the_git_library_keeps_no_repository() {
-            let library = concat!(env!("CARGO_MANIFEST_DIR"), "/src/git/library.rs");
-            let source = fs::read_to_string(library).unwrap();
-            for kept in [
-                concat!("ThreadSafe", "Repository"),
-                concat!("into", "_sync"),
-                concat!("thread", "_local!"),
-            ] {
-                assert!(!source.contains(kept), "{kept} in {library}");
+            let directory = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/git"));
+            let mut files = vec![directory.join("library.rs")];
+            sources(&directory.join("library"), &mut files);
+            assert!(files.len() > 3, "{files:?}");
+            for library in files {
+                let source = fs::read_to_string(&library).unwrap();
+                for kept in [
+                    concat!("ThreadSafe", "Repository"),
+                    concat!("into", "_sync"),
+                    concat!("thread", "_local!"),
+                ] {
+                    assert!(!source.contains(kept), "{kept} in {library:?}");
+                }
             }
         }
 
@@ -6127,6 +6383,7 @@ mod tests {
                 [
                     "src/storage.rs:2: \"cat-file\"",
                     "src/storage.rs:4: \"worktree\" \"list\"",
+                    "src/storage.rs:8: \"rev-parse\"",
                     "src/storage.rs:12: \"merge-base\"",
                     "src/storage.rs:27: \"show\"",
                     "src/storage.rs:39: \"for-each-ref\"",

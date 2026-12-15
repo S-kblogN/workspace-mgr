@@ -510,10 +510,11 @@ pub(crate) fn is_content_addressed_checkout(repo: &crate::git::GitRepo) -> Resul
         path: path.clone(),
         source,
     })?;
-    let listing = repo.run(["ls-files", "--stage", "--", ".workspace-mgr.toml"])?;
+    let listing = repo.staged_entries_literally(None, &[".workspace-mgr.toml".to_owned()])?;
     let public_path = repo.root.join(".workspace-mgr.toml");
-    let public_route = (listing.stdout.starts_with("100644 ")
-        || listing.stdout.starts_with("100755 "))
+    let public_route = listing
+        .first()
+        .is_some_and(|entry| entry.mode == "100644" || entry.mode == "100755")
         && !public_path.is_symlink()
         && public_path.is_file()
         && crate::config::Config::load_compatible(repo)

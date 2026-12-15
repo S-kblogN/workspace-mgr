@@ -222,6 +222,9 @@ pub fn prepare(
     let mut completed = Vec::new();
     let mut proof_client = None;
     let receipts = receipts(repo, scopes)?;
+    // Receipts and storage metadata are rewritten below, between listings
+    // of the destinations.
+    let _write = (!receipts.is_empty()).then(crate::git::WorkTreeWrite::start);
     let mut progress = crate::progress::Progress::new("archive storage tasks", receipts.len());
     for (path, mut receipt) in receipts {
         progress.tick(completed.len());

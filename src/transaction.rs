@@ -185,6 +185,12 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         GitRepo::discover(&options.start)?
     };
     let _repository_lock = RepositoryLock::acquire(&repo)?;
+    // The steps below list the same scopes of the work tree again and again.
+    // Each write into the work tree is announced (`git::WorkTreeWrite`): the
+    // storage engine announces every operation, archive preparation its
+    // rewrites of receipts and metadata, and the restorations after a
+    // refusal theirs.
+    let _listings = repo.keep_listings();
     let config = Config::load_compatible(&repo)?;
     let manifest_path = match &options.manifest {
         Some(path) => path.clone(),
@@ -220,9 +226,8 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         )?),
     };
     if options.operation == Operation::Publish && !options.dry_run {
-        for identity_name in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
-            let identity = repo.run_unchecked(["var", identity_name])?;
-            if !identity.success() {
+        for role in [crate::git::Role::Author, crate::git::Role::Committer] {
+            if repo.identity(role)?.is_err() {
                 return Err(Error::message(
                     "publication author and committer names and emails must be configured before publish",
                 ));
@@ -348,20 +353,23 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
     let initial_outputs = storage_metadata::output_paths(&repo, &initial_pointers)?;
     let placement_preview = storage::apply_automatic(&repo, &config, &scopes, &base_oid, true)?;
     let preview_automatic_s3 = placement_preview.automatic_s3().to_vec();
-    let preview_index = state_dir.join("preview-index");
-    if preview_index.exists() {
-        fs::remove_file(&preview_index).at(&preview_index)?;
-    }
-    repo.run_with_index(&preview_index, ["read-tree", &base_oid], None, true)?;
-    remove_output_paths_from_index(&repo, &preview_index, local_only.iter())?;
-    stage_scopes(&repo, &config, &base_oid, &preview_index, &scopes)?;
-    remove_stored_outputs_from_index(&repo, &preview_index, &initial_outputs)?;
-    remove_output_paths_from_index(&repo, &preview_index, preview_automatic_s3.iter())?;
-    remove_output_paths_from_index(&repo, &preview_index, local_only.iter())?;
     // The preview runs first, so a publication this build cannot declare is
     // refused before anything is placed or uploaded.
-    reconcile_repository_requirement(&repo, &preview_index, &requirement_inputs)?;
-    let preview_paths = changed_paths(&repo, &preview_index, &base_oid)?;
+    let mut preview = stage_private_index(
+        &repo,
+        &config,
+        &scopes,
+        &requirement_inputs,
+        state_dir.join("preview-index"),
+        IndexRecipe::new(
+            &local_only,
+            initial_outputs
+                .values()
+                .flatten()
+                .chain(&preview_automatic_s3),
+        ),
+        None,
+    )?;
     let preview_policy = PrivateIndexPolicy {
         task: &task,
         published_task_path: published_task_path.as_deref(),
@@ -373,17 +381,10 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         // Decided once the gate has measured, below.
         withheld_records_are_content: false,
     };
-    validate_private_index(
-        &repo,
-        &preview_index,
-        &base_oid,
-        &scopes,
-        &preview_paths,
-        &preview_policy,
-    )?;
+    validate_private_index(&repo, &mut preview, &scopes, &preview_policy)?;
     // Decided on the preview, before any placement change or upload, so `plan`
     // and `publish` refuse the same machine-local ignore rule at the same point.
-    let preview_ignored = check_untracked_ignore_sources(&repo, &preview_index, &scopes, &task)?;
+    let preview_ignored = check_untracked_ignore_sources(&repo, &preview.path, &scopes, &task)?;
     let mut lock_names = initial_pointers
         .iter()
         .map(|path| format!("pointer:{path}"))
@@ -406,11 +407,7 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
     }
     // Nothing has been placed, committed, or uploaded yet: this is the last
     // point where a publication can be refused without leaving local changes.
-    let projected_tree_oid = repo
-        .run_with_index(&preview_index, ["write-tree"], None, true)?
-        .stdout
-        .trim()
-        .to_owned();
+    let projected_tree_oid = preview.tree(&repo)?;
     let usage_inputs = UsageInputs {
         state_dir: &state_dir,
         remote_base_oid: &remote_base_oid,
@@ -436,15 +433,16 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
     // records to this point.
     let withheld_records_are_content = !usage.report().approval_required();
     if withheld_records_are_content
-        && preview_paths
+        && preview
+            .paths
             .iter()
             .any(|path| records_local_retention(path, &local_only))
     {
         check_task_documentation(
             &repo,
-            &preview_index,
+            &preview.path,
             &base_oid,
-            &preview_paths,
+            &preview.paths,
             &PrivateIndexPolicy {
                 // The preview already asked the storage engine.
                 uncommitted: &[],
@@ -460,6 +458,12 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
     let placement = if dry_run {
         placement_preview
     } else {
+        // Placement decides on the work tree as it is now: a large file that
+        // another process wrote since the preview is placed with the others,
+        // not taken into Git by a staging after a placement that missed it.
+        // What the preview staged stays as good as it was, so this counts as
+        // no write.
+        repo.forget_listings();
         storage::apply_automatic(&repo, &config, &scopes, &base_oid, false)?
     };
     let automatic_s3 = placement.automatic_s3().to_vec();
@@ -476,27 +480,20 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         .filter(|pointer| !archived_pointers.contains(*pointer))
         .cloned()
         .collect::<Vec<_>>();
+    let mut preflight = None;
     if !dry_run {
         let preflight_outputs = storage_metadata::output_paths(&repo, &pointers)?;
-        let preflight_index = state_dir.join("preflight-index");
-        if preflight_index.exists() {
-            fs::remove_file(&preflight_index).at(&preflight_index)?;
-        }
-        repo.run_with_index(&preflight_index, ["read-tree", &base_oid], None, true)?;
-        remove_output_paths_from_index(&repo, &preflight_index, local_only.iter())?;
-        stage_scopes(&repo, &config, &base_oid, &preflight_index, &scopes)?;
-        remove_stored_outputs_from_index(&repo, &preflight_index, &preflight_outputs)?;
-        remove_output_paths_from_index(&repo, &preflight_index, local_only.iter())?;
-        reconcile_repository_requirement(&repo, &preflight_index, &requirement_inputs)?;
-        let preflight_paths = changed_paths(&repo, &preflight_index, &base_oid)?;
-        validate_private_index(
+        let mut staged = stage_private_index(
             &repo,
-            &preflight_index,
-            &base_oid,
+            &config,
             &scopes,
-            &preflight_paths,
-            &publication_policy,
+            &requirement_inputs,
+            state_dir.join("preflight-index"),
+            IndexRecipe::new(&local_only, preflight_outputs.values().flatten()),
+            Some(&preview),
         )?;
+        validate_private_index(&repo, &mut staged, &scopes, &publication_policy)?;
+        preflight = Some(staged);
     }
     // The metadata as the storage engine finds it, so that a refusal before
     // the upload leaves the worktree as the publication found it.
@@ -522,19 +519,27 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         )?;
     }
     let mut s3 = reconciled?;
+    // What the preview staged, for the ignored paths of the report below.
+    let previewed = preview.clone();
     if !dry_run {
-        stage_scopes(&repo, &config, &base_oid, &preview_index, &scopes)?;
-        remove_stored_outputs_from_index(
-            &repo,
-            &preview_index,
-            &storage_metadata::output_paths(&repo, &pointers)?,
-        )?;
-        remove_output_paths_from_index(&repo, &preview_index, local_only.iter())?;
-        let committed_tree = repo
-            .run_with_index(&preview_index, ["write-tree"], None, true)?
-            .stdout
-            .trim()
-            .to_owned();
+        let committed = IndexRecipe::new(
+            &local_only,
+            storage_metadata::output_paths(&repo, &pointers)?
+                .values()
+                .flatten(),
+        );
+        // Staging the scopes again over the preview and removing the same
+        // paths gives what the preview holds, unless something was written
+        // since or the scopes hold the configuration, which the requirement
+        // reconciliation may have staged otherwise than the work tree has it.
+        let committed_tree = if !requirement_inputs.config_in_scope
+            && preview.unwritten_since()
+            && preview.recipe == committed
+        {
+            projected_tree_oid.clone()
+        } else {
+            preview.restage(&repo, &config, &scopes, &committed)?
+        };
         // Background writers may have changed outputs since the preview and
         // the gate; the committed metadata is exactly what the upload would
         // send, so both judge it again before anything is uploaded.
@@ -616,34 +621,30 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         "archive": archive_receipts,
     });
 
-    let index = state_dir.join("index");
-    if index.exists() {
-        fs::remove_file(&index).at(&index)?;
-    }
-    repo.run_with_index(&index, ["read-tree", &base_oid], None, true)?;
-    remove_output_paths_from_index(&repo, &index, local_only.iter())?;
-    stage_scopes(&repo, &config, &base_oid, &index, &scopes)?;
-    remove_stored_outputs_from_index(&repo, &index, &s3.outputs)?;
-    remove_output_paths_from_index(&repo, &index, automatic_s3.iter())?;
-    remove_output_paths_from_index(&repo, &index, local_only.iter())?;
-    let requirement = reconcile_repository_requirement(&repo, &index, &requirement_inputs)?;
-    let paths = changed_paths(&repo, &index, &base_oid)?;
-    validate_private_index(
+    let mut index = stage_private_index(
         &repo,
-        &index,
-        &base_oid,
+        &config,
         &scopes,
-        &paths,
-        &publication_policy,
+        &requirement_inputs,
+        state_dir.join("index"),
+        IndexRecipe::new(
+            &local_only,
+            s3.outputs.values().flatten().chain(&automatic_s3),
+        ),
+        Some(preflight.as_ref().unwrap_or(&preview)),
     )?;
+    let requirement = index.requirement.clone();
+    let paths = index.paths.clone();
+    validate_private_index(&repo, &mut index, &scopes, &publication_policy)?;
     // A plan applies no placement and writes nothing, so its final index is
     // built from the same inputs as the preview and the ignore listing taken
     // there is still the listing now. A publication may have written pointers
-    // and their ignore rules since, so it pays for a second walk.
-    let (ignored_entries, ignored_paths) = if dry_run {
+    // and their ignore rules since, so it pays for a second walk unless its
+    // index holds what the preview held.
+    let (ignored_entries, ignored_paths) = if dry_run || index.holds_what(&previewed) {
         summarize_ignored(preview_ignored)
     } else {
-        count_ignored(&repo, &index, &scopes)?
+        count_ignored(&repo, &index.path, &scopes)?
     };
     let mut warnings = Vec::new();
     if let Some(task_path) = deliverable_task_path(&task) {
@@ -657,7 +658,7 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
             touched.dedup();
         }
         if changes_task_content(task_path, &touched, &automatic_s3) {
-            let projection = TaskProjection::resolve(&repo, &index, task_path)?;
+            let projection = TaskProjection::resolve(&repo, &index.path, task_path)?;
             warnings.extend(
                 documentation_warning(
                     task_path,
@@ -670,15 +671,11 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         }
         if changes_task_content(task_path, &paths, &automatic_s3) {
             let (files, bytes) =
-                bulk_publication_volume(&repo, &index, &base_oid, task_path, &automatic_s3)?;
+                bulk_publication_volume(&repo, &index.path, &base_oid, task_path, &automatic_s3)?;
             warnings.extend(bulk_publication_warning(files, bytes));
         }
     }
-    let tree_oid = repo
-        .run_with_index(&index, ["write-tree"], None, true)?
-        .stdout
-        .trim()
-        .to_owned();
+    let tree_oid = index.tree(&repo)?;
     let storage_dirty = storage_report
         .get("s3")
         .and_then(|value| value.get("dirty_files"))
@@ -773,16 +770,7 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
             .map(|requirement| requirement.trailer(&base_location)),
         usage.approval(),
     );
-    let commit_oid = repo
-        .run_with_index(
-            &index,
-            ["commit-tree", &tree_oid, "-p", &base_oid],
-            Some(&commit_message),
-            true,
-        )?
-        .stdout
-        .trim()
-        .to_owned();
+    let commit_oid = repo.commit_tree(&tree_oid, &[&base_oid], &commit_message)?;
     let mut purge_candidates =
         s3_purge::candidates_between(&repo, &config, &base_oid, &commit_oid, &scopes)?;
     purge_candidates.extend(archive_migration::purge_candidates(&archive_receipts)?);
@@ -866,15 +854,157 @@ struct PrivateIndexPolicy<'a> {
     withheld_records_are_content: bool,
 }
 
+/// What a private index of a transaction holds apart from the base commit
+/// and the scopes, which every index of the transaction shares: the paths
+/// taken out of it, each with everything below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IndexRecipe {
+    /// Removed before the scopes are staged.
+    before: BTreeSet<String>,
+    /// Removed after the scopes are staged.
+    after: BTreeSet<String>,
+}
+
+impl IndexRecipe {
+    /// Local-only content is removed before and after the scopes are
+    /// staged, `removed` after them.
+    fn new<'a>(
+        local_only: &BTreeSet<String>,
+        removed: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        let mut after = removed.into_iter().cloned().collect::<BTreeSet<_>>();
+        after.extend(local_only.iter().cloned());
+        Self {
+            before: local_only.clone(),
+            after,
+        }
+    }
+}
+
+/// A private index of the transaction and what was read from it.
+#[derive(Debug, Clone)]
+struct PrivateIndex {
+    path: PathBuf,
+    base: String,
+    recipe: IndexRecipe,
+    /// [`crate::git::work_tree_writes`] while the scopes were staged;
+    /// `None` when a write was announced meanwhile, or once the file
+    /// changed afterwards.
+    writes: Option<u64>,
+    /// What the requirement reconciliation reported.
+    requirement: Option<RepositoryRequirement>,
+    /// The paths where it differs from the base commit, sorted.
+    paths: Vec<String>,
+    /// Whether `git diff --cached --check` passed.
+    checked: bool,
+    tree: Option<String>,
+}
+
+impl PrivateIndex {
+    /// Whether no write into the work tree was announced since the scopes
+    /// were staged into this index, which has not changed since.
+    fn unwritten_since(&self) -> bool {
+        self.writes == Some(crate::git::work_tree_writes())
+    }
+
+    /// Whether this index holds what `other` held when it was staged: both
+    /// follow one recipe from one base over a work tree that nothing was
+    /// written into in between, as a copy does.
+    fn holds_what(&self, other: &PrivateIndex) -> bool {
+        self.writes.is_some()
+            && self.writes == other.writes
+            && self.base == other.base
+            && self.recipe == other.recipe
+    }
+
+    fn tree(&mut self, repo: &GitRepo) -> Result<String> {
+        if let Some(tree) = &self.tree {
+            return Ok(tree.clone());
+        }
+        let tree = repo
+            .run_with_index(&self.path, ["write-tree"], None, true)?
+            .stdout
+            .trim()
+            .to_owned();
+        self.tree = Some(tree.clone());
+        Ok(tree)
+    }
+
+    /// Stages the scopes into this index again, removes what `recipe` says
+    /// after staging, and writes its tree. The requirement is not reconciled
+    /// again, and the index no longer holds what was read from it before.
+    fn restage(
+        &mut self,
+        repo: &GitRepo,
+        config: &Config,
+        scopes: &[String],
+        recipe: &IndexRecipe,
+    ) -> Result<String> {
+        self.writes = None;
+        self.paths.clear();
+        self.checked = false;
+        self.tree = None;
+        stage_scopes(repo, config, &self.base, &self.path, scopes)?;
+        remove_output_paths_from_index(repo, &self.path, recipe.after.iter())?;
+        self.tree(repo)
+    }
+}
+
+/// Stages a private index at `path`: the base commit, without what `recipe`
+/// removes before and after the scopes are staged, with the requirement
+/// reconciled. When `earlier` has the same base and recipe and no write into
+/// the work tree was announced since its scopes were staged, it holds the
+/// same and is copied instead, with what was read from it.
+fn stage_private_index(
+    repo: &GitRepo,
+    config: &Config,
+    scopes: &[String],
+    requirement_inputs: &RequirementInputs<'_>,
+    path: PathBuf,
+    recipe: IndexRecipe,
+    earlier: Option<&PrivateIndex>,
+) -> Result<PrivateIndex> {
+    if path.exists() {
+        fs::remove_file(&path).at(&path)?;
+    }
+    let base = requirement_inputs.base_oid;
+    if let Some(earlier) = earlier.filter(|earlier| {
+        earlier.base == base && earlier.recipe == recipe && earlier.unwritten_since()
+    }) {
+        fs::copy(&earlier.path, &path).at(&path)?;
+        return Ok(PrivateIndex {
+            path,
+            ..earlier.clone()
+        });
+    }
+    let writes = crate::git::work_tree_writes();
+    repo.run_with_index(&path, ["read-tree", base], None, true)?;
+    remove_output_paths_from_index(repo, &path, recipe.before.iter())?;
+    stage_scopes(repo, config, base, &path, scopes)?;
+    remove_output_paths_from_index(repo, &path, recipe.after.iter())?;
+    let writes = (crate::git::work_tree_writes() == writes).then_some(writes);
+    let requirement = reconcile_repository_requirement(repo, &path, requirement_inputs)?;
+    let paths = changed_paths(repo, &path, base)?;
+    Ok(PrivateIndex {
+        path,
+        base: base.to_owned(),
+        recipe,
+        writes,
+        requirement,
+        paths,
+        checked: false,
+        tree: None,
+    })
+}
+
 fn validate_private_index(
     repo: &GitRepo,
-    index: &Path,
-    base_oid: &str,
+    index: &mut PrivateIndex,
     scopes: &[String],
-    paths: &[String],
     policy: &PrivateIndexPolicy<'_>,
 ) -> Result<()> {
-    let escaped: Vec<String> = paths
+    let escaped: Vec<String> = index
+        .paths
         .iter()
         .filter(|path| !allowed(path, scopes))
         // Outside the scopes, only the requirement reconciliation stages the
@@ -888,16 +1018,33 @@ fn validate_private_index(
             escaped.join(", ")
         )));
     }
-    check_staged_entry_modes(repo, index, paths, policy)?;
-    check_storage_import_projection(repo, index, base_oid)?;
-    check_large_files(repo, scopes, base_oid, policy)?;
-    repo.run_with_index(
-        index,
-        ["diff", "--cached", "--check", base_oid, "--"],
-        None,
-        true,
-    )?;
-    check_task_documentation(repo, index, base_oid, paths, policy)?;
+    // The checks below read the work-tree listing the command keeps; a file
+    // that the staging found and the listing does not name appeared after
+    // the listing, which is then taken again, and this index is not copied
+    // for a later step.
+    let staged = index
+        .paths
+        .iter()
+        .filter(|path| allowed(path, scopes))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !repo.kept_listing_holds(scopes, &staged)? {
+        index.writes = None;
+    }
+    check_staged_entry_modes(repo, &index.path, &index.paths, policy)?;
+    check_storage_import_projection(repo, &index.path, &index.base)?;
+    check_large_files(repo, scopes, &index.base, policy)?;
+    // The check reads only the index and the base commit.
+    if !index.checked {
+        repo.run_with_index(
+            &index.path,
+            ["diff", "--cached", "--check", &index.base, "--"],
+            None,
+            true,
+        )?;
+        index.checked = true;
+    }
+    check_task_documentation(repo, &index.path, &index.base, &index.paths, policy)?;
     Ok(())
 }
 
@@ -1640,6 +1787,7 @@ fn restore_metadata(
     original: &[(String, Vec<u8>)],
     committed: &[String],
 ) -> Result<()> {
+    let _write = crate::git::WorkTreeWrite::start();
     for (pointer, content) in original
         .iter()
         .filter(|(pointer, _)| committed.contains(pointer))
@@ -2487,7 +2635,11 @@ fn reconcile_from_fork_point(
                     Some(floor.clone())
                 }
                 _ => {
-                    stage_config_entry(repo, index, &entry.mode, &entry.oid)?;
+                    if staged
+                        .is_none_or(|staged| staged.mode != entry.mode || staged.oid != entry.oid)
+                    {
+                        stage_config_entry(repo, index, &entry.mode, &entry.oid)?;
+                    }
                     fork_declared
                 }
             }
