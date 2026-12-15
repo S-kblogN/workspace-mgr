@@ -1308,9 +1308,9 @@ rewrites a receipt. Without a write, a file that another process changes
 after the preview was staged is published as the preview held it, and the
 change stays in the work tree for a later publication; a large file that
 appears after the preview was staged and before the placement of step 6 is
-placed with the others, since that placement lists the work tree anew. A `.workspace-mgr.toml` reconciled
-only for publication stays in the published tree; it does not overwrite the
-shared checkout's file.
+placed with the others, since that placement lists the work tree anew. A
+`.workspace-mgr.toml` reconciled only for publication stays in the published
+tree; it does not overwrite the shared checkout's file.
 
 The Git commit is the publication point for the combined transaction. A later
 Git error may leave an unreferenced S3 object version, but a published Git
@@ -1318,12 +1318,13 @@ revision must never reference missing S3 content. Publication never switches or
 rewrites the shared checkout's working files.
 
 The usage re-checks in steps 6 and 9 guard against content that changes while
-publication runs, which a fresh staging takes in. A refusal there leaves local placement and S3 metadata
-applied, like any other failure after placement. A refusal in step 9 may also
-leave an unreferenced uploaded S3 version, which counts as projected usage
-until a later publication succeeds. `plan` and `publish --dry-run` stop after
-the preview and never run the re-checks; `plan` reports the measurement without
-refusing, while `publish --dry-run` refuses where step 5 would.
+publication runs, which a fresh staging takes in. A refusal there leaves local
+placement and S3 metadata applied, like any other failure after placement. A
+refusal in step 9 may also leave an unreferenced uploaded S3 version, which
+counts as projected usage until a later publication succeeds. `plan` and
+`publish --dry-run` stop after the preview and never run the re-checks; `plan`
+reports the measurement without refusing, while `publish --dry-run` refuses
+where step 5 would.
 
 ## Cloud-usage measurement
 

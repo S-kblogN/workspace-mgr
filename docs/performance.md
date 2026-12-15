@@ -717,36 +717,46 @@ writes of the private indexes (`read-tree`, `add`, `update-index`,
 
 ### Local commands, 0.8.23 and 0.8.24
 
-The same script and fixture compared the build of 0.8.23 with the build of
-0.8.24, five times each in turn, on the same machine (Apple M4, macOS
-27.2.1, Git 2.54.0). The system's file indexing ran meanwhile, busy with
-the copies of the fixture, so both builds ran slower than in the table
-above; the table gives the medians.
+The same script and fixture compared the build of 0.8.23 (with the network
+time limits of 0.8.22 merged in) with the build of 0.8.24, five times each
+in turn, on the same machine (Apple M4, macOS 27.2.1, Git 2.54.0). The
+system's file indexing ran meanwhile, busy with the copies of the fixture;
+the table gives the medians.
 
 | Command | 0.8.23 | 0.8.24 | `git` processes |
 | --- | --- | --- | --- |
-| `refresh`, nothing to bring | 306 ms | 276 ms | 5 → 5 |
-| `task list` | 43 ms | 40 ms | 0 → 0 |
-| `task status` | 56 ms | 56 ms | 2 → 2 |
-| `task create` | 94 ms | 97 ms | 3 → 3 |
-| `plan`, 50 new files | 789 ms | 456 ms | 34 → 14 |
-| `publish`, 50 new files | 1,398 ms | 667 ms | 56 → 20 |
-| `refresh`, 1,200 changed files | 696 ms | 683 ms | 10 → 10 |
+| `refresh`, nothing to bring | 289 ms | 288 ms | 5 → 5 |
+| `task list` | 42 ms | 41 ms | 0 → 0 |
+| `task status` | 54 ms | 55 ms | 2 → 2 |
+| `task create` | 115 ms | 117 ms | 3 → 3 |
+| `plan`, 50 new files | 814 ms | 503 ms | 34 → 14 |
+| `publish`, 50 new files | 1,215 ms | 687 ms | 56 → 22 |
+| `refresh`, 1,200 changed files | 686 ms | 804 ms | 10 → 10 |
 
 Only `plan` and `publish` changed; the other rows differ by the noise of
-the machine. Of the 36 processes that `publish` no longer starts, 21 are
-listings of the work tree (`git ls-files --cached --others`, 23 runs
-before, 2 now: one for the scopes and one for the scopes with the storage
-records beside them), and 15 are the writes and reads of the private
-indexes that the copies of the preview index make needless: 2 `read-tree`,
-3 `add`, 3 `update-index`, 2 `write-tree`, 2 comparisons with the base
-(`diff --cached --name-only`), 2 whitespace checks (`diff --cached
---check`) and 1 `status --ignored`. Time inside `git`, as Git's trace
-counts it, went from 637 ms to 282 ms; what remains is the one staging of
-the scopes (`read-tree`, `add`, `write-tree`), the transfers with the
-remote (`fetch`, `push`, `ls-remote`), the two listings and the checks of
-the staged index. A publication that places, uploads or restores content
-lists the work tree again and stages its later indexes afresh after each
-such write, as 0.8.23 did, and saves only between its writes. The release
-binary grew from 13,905,920 to 13,922,384 bytes
-(0.1%).
+the machine. `refresh` with 1,200 changed files starts the same ten
+processes with the same arguments in both builds, and three more runs of
+it alone gave 659 against 743 ms, 661 against 754 ms with the builds in
+the other order, and 706 against 658 ms in a run that timed each process,
+which took as long in both.
+
+Of the 34 processes that `publish` no longer starts, 19 are listings of
+the work tree (`git ls-files --cached --others`, 23 runs before, 4 now:
+the scopes, and the scopes with the storage records beside them, when the
+publication starts and again before its placement), and 15 are writes
+and reads of the private indexes: 14 that the copies of the preview index
+make needless (2 `read-tree`, 3 `add`, 2 `update-index`, 2 `write-tree`,
+2 comparisons with the base, `diff --cached --name-only`, 2 whitespace
+checks, `diff --cached --check`, and 1 `status --ignored`), and the
+`update-index` of the preview's configuration entry, which the
+reconciliation no longer writes when the index holds it. `plan` does no
+placement and lists the work tree twice. Time inside `git`, as Git's
+trace counts it, went from 542 ms to 291 ms for `publish` and from 333 ms
+to 190 ms for `plan`; what remains is the one staging of the scopes
+(`read-tree`, `add`, `write-tree`), the transfers with the remote
+(`fetch`, `push`, `ls-remote`), the listings and the checks of the staged
+index. A publication whose scopes hold storage metadata calls the storage
+engine, and every call counts as a write: it lists the work tree again
+after each and stages its indexes afresh as 0.8.23 did, so it saves only
+the listings between the calls. The release binary grew from 13,905,760
+to 13,939,040 bytes (0.2%).

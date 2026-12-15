@@ -6,15 +6,15 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 ## [0.8.24] - 2026-12-14
 
 `plan` and `publish` start fewer `git` processes. A publication lists the
-work tree of its scopes once and keeps Git's answer until it writes into
-the work tree, and when it wrote nothing in between it stages one private
-index where it staged three, copying it for the later steps. On the
-synthetic workspace of 0.8.23 (200 tasks, 38,804 tracked files; macOS on
-Apple Silicon, Git 2.54.0, the median of five runs taken in turn with
-0.8.23), `publish` of 50 new files took 0.67 s instead of 1.40 s and
-started 20 `git` processes instead of 56, and `plan` took 0.46 s instead
-of 0.79 s with 14 processes instead of 34. `docs/performance.md` lists the
-measurements.
+work tree of its scopes when it starts, and `publish` once more before its
+placement, and keeps Git's answer until it writes into the work tree; when
+it wrote nothing in between, it stages one private index where it staged
+three and copies it for the later steps. On the synthetic workspace of
+0.8.23 (200 tasks, 38,804 tracked files; macOS on Apple Silicon, Git
+2.54.0, the median of five runs taken in turn with 0.8.23), `publish` of
+50 new files took 0.69 s instead of 1.21 s and started 22 `git` processes
+instead of 56, and `plan` took 0.50 s instead of 0.81 s with 14 processes
+instead of 34. `docs/performance.md` lists the measurements.
 
 ### Changed
 
