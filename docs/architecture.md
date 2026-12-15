@@ -551,7 +551,13 @@ How they work:
   stand, a name the index holds is passed over, a directory a rule ignores
   is not entered unless ignored paths are asked for, a directory that
   holds a repository of its own stands for itself, and the pathspecs
-  decide what is entered and what is shown. Under `core.ignoreCase` a
+  decide what is entered and what is shown. The walk starts at the
+  leading directories that the pathspecs that do not exclude share, found
+  from the first pathspec as Git 2.55 and earlier find them: where that
+  one excludes, the walk starts at the top, and a listing of ignored
+  directories (`--others --ignored --directory`) may then name one that
+  no pathspec names, as `git` lists it. Git 2.56 finds them from the
+  first pathspec that does not exclude. Under `core.ignoreCase` a
   name is found in the index in any case; under `core.precomposeUnicode`
   names are read in their composed form. `visible_paths` lists the files
   of the index and those the walk adds, `ignores_untracked` asks whether
@@ -980,10 +986,11 @@ and left:
   the branch header or the colors that settings may add to `git status
   --short`.
 - `add_all` matches each path of the work tree with each pathspec as it is
-  written. `git add` first cuts the part that the pathspecs that do not
-  exclude share from each path, and from each exclusion as well, so that
-  an exclusion outside that part can drop a path it does not name, or be
-  read past its end; the program does not do that.
+  written. `git add` before 2.56 first cuts the part that the pathspecs
+  that do not exclude share from each path, and from each exclusion as
+  well, so that an exclusion outside that part can drop a path it does not
+  name, or be read past its end; the program does not do that, and Git
+  2.56 matches every exclusion with the whole path.
 - The untracked cache and the file system monitor (`core.untrackedCache`,
   `core.fsmonitor`) are neither read nor written: the work tree is walked
   and its files are looked at each time, with the answer Git gives with

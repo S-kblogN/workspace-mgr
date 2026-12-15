@@ -363,10 +363,10 @@ fn scopes_are_added_as_git_adds_them() {
     }
 }
 
-/// `git` cuts what the pathspecs that do not exclude share from every
-/// path of the work tree and from every exclusion, so that an exclusion
-/// that does not share it names other paths; the program matches each
-/// path with each pathspec as it is written.
+/// `git` before 2.56 cuts what the pathspecs that do not exclude share
+/// from every path of the work tree and from every exclusion, so that an
+/// exclusion that does not share it names other paths; the program matches
+/// each path with each pathspec as it is written, as Git 2.56 does.
 #[test]
 fn exclusions_name_what_they_are_written_for() {
     if !alone!() {
@@ -393,13 +393,15 @@ fn exclusions_name_what_they_are_written_for() {
     let program = program.unwrap().entries;
     assert!(holds(&program, "projects/e-mgr/local/f"), "{program:?}");
     assert!(holds(&program, "projects/x/g"), "{program:?}");
-    // `git` drops the path its cut exclusion `e-mgr/[l]ocal/**` names.
+    // `git` before 2.56 drops the path its cut exclusion `e-mgr/[l]ocal/**`
+    // names.
     let (git, _) = Oracle(&repo)
         .add_all(Path::new(PRIVATE), &pathspecs)
         .unwrap();
     let git = git.unwrap().entries;
+    let kept = git_at_least(2, 56);
     assert!(
-        !holds(&git, "projects/e-mgr/local/f") && holds(&git, "projects/x/g"),
+        holds(&git, "projects/e-mgr/local/f") == kept && holds(&git, "projects/x/g"),
         "{git:?}"
     );
 }
