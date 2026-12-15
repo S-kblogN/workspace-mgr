@@ -1297,8 +1297,11 @@ type Changed<'a> = super::Changed<'a>;
 /// kept path, and never into a submodule or a blob.
 struct Comparison<'a> {
     repo: &'a Repo,
-    keep: Changed<'a>,
+    keep: Keep,
     trees: HashMap<gix::ObjectId, Rc<Vec<Entry>>>,
+    /// The entries of the trees kept, which are let go of all at once past
+    /// [`KEPT_ENTRIES`].
+    kept_entries: usize,
     zero: String,
     records: Vec<super::TreeChange>,
     /// The path of each record as stored, which the record gives lossily.
@@ -1308,22 +1311,46 @@ struct Comparison<'a> {
     quick: bool,
 }
 
+/// The entries of trees a [`Comparison`] keeps at most: a walk of a long
+/// history compares each commit with the one before, so the trees of a
+/// few commits are what it reads again.
+const KEPT_ENTRIES: usize = 1 << 18;
+
+/// What a [`Comparison`] keeps: [`Changed`] with its texts as `git` reads
+/// them from its command line, composed under `core.precomposeUnicode`.
+#[derive(Debug)]
+enum Keep {
+    All,
+    Ending(Vec<String>),
+    Named(String),
+    Literal(String),
+}
+
 impl<'a> Comparison<'a> {
     /// `keep` is matched as text. A word with a character that `git`
     /// reads as a pattern or as pathspec magic is refused: what it would
     /// select is not what the text says.
-    fn new(repo: &'a Repo, keep: Changed<'a>) -> Result<Self> {
+    fn new(repo: &'a Repo, keep: Changed<'_>) -> Result<Self> {
         let word = |text: &str| {
             !text.is_empty() && !text.starts_with(':') && !text.contains(['*', '?', '[', '\\', '/'])
         };
-        let plain = match keep {
-            Changed::All => true,
-            Changed::Ending(suffixes) => suffixes.iter().all(|suffix| word(suffix)),
+        let one = |text: &str| -> Result<String> {
+            Ok(repo.arguments(&[text])?.pop().expect("one argument"))
+        };
+        let keep = match keep {
+            Changed::All => Keep::All,
+            Changed::Ending(suffixes) => Keep::Ending(repo.arguments(suffixes)?),
+            Changed::Named(name) => Keep::Named(one(name)?),
+            Changed::Literal(path) => Keep::Literal(one(path)?),
+        };
+        let plain = match &keep {
+            Keep::All => true,
+            Keep::Ending(suffixes) => suffixes.iter().all(|suffix| word(suffix)),
             // `git` reads a dot or two of them as a directory.
-            Changed::Named(name) => word(name) && !matches!(name, "." | ".."),
+            Keep::Named(name) => word(name) && !matches!(name.as_str(), "." | ".."),
             // `git` makes a path of a pathspec before it reads it literally;
             // a slash at its end is kept.
-            Changed::Literal(path) => {
+            Keep::Literal(path) => {
                 let (core, _) = literal_path(path);
                 !core.is_empty() && clean_path(core)
             }
@@ -1335,6 +1362,7 @@ impl<'a> Comparison<'a> {
             repo,
             keep,
             trees: HashMap::new(),
+            kept_entries: 0,
             zero: "0".repeat(repo.hex_length()),
             records: Vec::new(),
             paths: Vec::new(),
@@ -1345,12 +1373,12 @@ impl<'a> Comparison<'a> {
     /// Whether a directory, given with its slash, may hold a path `keep`
     /// selects: `git` reads no other.
     fn descends(&self, directory: &[u8]) -> bool {
-        match self.keep {
-            Changed::Literal(path) => {
+        match &self.keep {
+            Keep::Literal(path) => {
                 let path = [literal_path(path).0.as_bytes(), b"/"].concat();
                 path.starts_with(directory) || directory.starts_with(&path)
             }
-            Changed::All | Changed::Ending(_) | Changed::Named(_) => true,
+            Keep::All | Keep::Ending(_) | Keep::Named(_) => true,
         }
     }
 
@@ -1371,15 +1399,15 @@ impl<'a> Comparison<'a> {
                 .and_then(|rest| rest.strip_prefix(name))
                 .is_some_and(|rest| rest.starts_with(b"/"))
         };
-        match self.keep {
-            Changed::All => true,
-            Changed::Ending(suffixes) => {
+        match &self.keep {
+            Keep::All => true,
+            Keep::Ending(suffixes) => {
                 suffixes.is_empty()
                     || suffixes.iter().any(|suffix| {
                         path.ends_with(suffix.as_bytes()) || below(path, b"*", suffix.as_bytes())
                     })
             }
-            Changed::Named(name) => {
+            Keep::Named(name) => {
                 let name = name.as_bytes();
                 path == name
                     || path
@@ -1389,7 +1417,7 @@ impl<'a> Comparison<'a> {
             }
             // A path with a slash at its end selects no file of its own
             // path but a submodule.
-            Changed::Literal(kept) => {
+            Keep::Literal(kept) => {
                 let (core, directory) = literal_path(kept);
                 match path.strip_prefix(core.as_bytes()) {
                     Some([]) => !directory || kind == EntryKind::Commit,
@@ -1408,6 +1436,11 @@ impl<'a> Comparison<'a> {
             return Ok(Rc::clone(entries));
         }
         let entries = Rc::new(self.repo.tree(tree)?);
+        if self.kept_entries + entries.len() > KEPT_ENTRIES {
+            self.trees.clear();
+            self.kept_entries = 0;
+        }
+        self.kept_entries += entries.len();
         self.trees.insert(tree, Rc::clone(&entries));
         Ok(entries)
     }
@@ -2750,7 +2783,9 @@ impl Repo {
         let Some(file) = self.read_index(&path)? else {
             return Ok(Vec::new());
         };
-        let mut search = pathspec_search(&self.root, pathspecs, literal)?;
+        // Composed as `git ls-files` reads its command line.
+        let pathspecs = self.arguments(pathspecs)?;
+        let mut search = pathspec_search(&self.root, &pathspecs, literal)?;
         let mut selected = |path: &[u8], is_dir: bool| match search.as_mut() {
             None => true,
             Some(search) => search

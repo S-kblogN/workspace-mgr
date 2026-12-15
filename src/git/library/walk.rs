@@ -825,17 +825,23 @@ impl Repo {
     /// `pathspecs` as `git` parses them from its command line at the root,
     /// composed under `core.precomposeUnicode`.
     pub(super) fn pathspec(&self, pathspecs: &[String]) -> Result<Pathspec> {
-        if !self.precomposes()? {
-            return Pathspec::parse(pathspecs, &self.root);
+        Pathspec::parse(&self.arguments(pathspecs)?, &self.root)
+    }
+
+    /// `texts` as `git` reads them from its command line
+    /// (`precompose_argv_prefix`): composed under `core.precomposeUnicode`.
+    pub(super) fn arguments<T: AsRef<str>>(&self, texts: &[T]) -> Result<Vec<String>> {
+        let ascii = texts.iter().all(|text| text.as_ref().is_ascii());
+        if ascii || !self.precomposes()? {
+            return Ok(texts.iter().map(|text| text.as_ref().to_owned()).collect());
         }
-        let composed = pathspecs
+        texts
             .iter()
-            .map(|element| {
-                let bytes = precomposed(element.as_bytes().to_vec())?;
+            .map(|text| {
+                let bytes = precomposed(text.as_ref().as_bytes().to_vec())?;
                 Ok(String::from_utf8(bytes).expect("composed text"))
             })
-            .collect::<Result<Vec<String>>>()?;
-        Pathspec::parse(&composed, &self.root)
+            .collect()
     }
 
     /// Whether `git` composes the names it reads, which it does on macOS

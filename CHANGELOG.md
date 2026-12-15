@@ -35,6 +35,11 @@ publication exceeds it, whose move waits for a decision.
 - A literal path with a slash at its end selects a directory or a
   submodule and what is below it, and no file of that name, as Git
   selects it.
+- Under `core.precomposeUnicode`, which `git init` sets on macOS, the
+  paths that select a history, the changes of two trees and the entries
+  of an index are composed before they are matched, as Git composes its
+  command line. A walk of a long history keeps the trees it parsed within
+  a bound.
 - Refused as unsupported setups: `git log --all` from a linked checkout,
   where Git also reads the refs of that checkout, and `log.follow` where
   `git log` would follow the renames of the path it is asked about. The

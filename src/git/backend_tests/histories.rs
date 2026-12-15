@@ -879,3 +879,58 @@ fn random_histories_agree_in_sha256() {
         random_histories("sha256");
     }
 }
+
+/// Under `core.precomposeUnicode`, which `git init` sets on macOS, `git`
+/// composes the paths of its command line before it matches them, and so
+/// does the program: a decomposed path finds the composed one that the
+/// history and the index hold. Elsewhere neither composes.
+#[test]
+fn decomposed_paths_are_composed_as_git_composes_them() {
+    if !alone!() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(&directory.path().canonicalize().unwrap(), format);
+        git(&repo, ["config", "core.precomposeUnicode", "true"]);
+        let composed = "d/\u{fc}n\u{ef}.txt";
+        let decomposed = "d/u\u{308}n\u{ef}.txt";
+        fs::create_dir_all(repo.root.join("d")).unwrap();
+        fs::write(repo.root.join(composed), "one\n").unwrap();
+        fs::write(repo.root.join("d/\u{fc}.dvc"), "pointer\n").unwrap();
+        git(&repo, ["add", "-A"]);
+        git(&repo, ["commit", "-q", "-m", "one"]);
+        let first = git(&repo, ["rev-parse", "HEAD"]);
+        fs::write(repo.root.join(composed), "two\n").unwrap();
+        fs::write(repo.root.join("d/\u{fc}.dvc"), "pointer two\n").unwrap();
+        git(&repo, ["commit", "-q", "-am", "two"]);
+        let second = git(&repo, ["rev-parse", "HEAD"]);
+        let composes = cfg!(target_os = "macos");
+
+        let found = agree(&repo, Expect::Same, |side| side.ever_recorded(decomposed)).unwrap();
+        assert_eq!(found, composes, "{format}");
+        let kept = [
+            Changed::Literal(decomposed),
+            Changed::Named("u\u{308}n\u{ef}.txt"),
+            Changed::Ending(&["u\u{308}.dvc"]),
+        ];
+        for keep in kept {
+            let logged = agree(&repo, Expect::Same, |side| side.logged_commits(keep)).unwrap();
+            assert_eq!(!logged.is_empty(), composes, "{format} {keep:?}");
+            let changes = agree(&repo, Expect::Same, |side| {
+                side.tree_changes(&first, &second, keep)
+            })
+            .unwrap();
+            assert_eq!(changes.len(), usize::from(composes), "{format} {keep:?}");
+            history(&repo, Expect::Same, &second, &first, keep).unwrap();
+        }
+        for literal in [false, true] {
+            let pathspecs = [decomposed.to_owned()];
+            let listed = agree(&repo, Expect::Same, |side| {
+                side.staged_entries(None, &pathspecs, literal)
+            })
+            .unwrap();
+            assert_eq!(listed.len(), usize::from(composes), "{format}");
+        }
+    }
+}

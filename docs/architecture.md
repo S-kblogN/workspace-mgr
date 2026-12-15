@@ -362,6 +362,10 @@ How they work:
   `log.showRoot` is false. `ever_recorded` ends at the first commit shown;
   where `log.follow` makes `git log` follow its path, a commit is shown
   only with records of its own, which is all the first one depends on.
+  The paths that select are composed under `core.precomposeUnicode`, as
+  `git` composes its command line, and so are those of the comparisons of
+  two trees and of the listings of an index. The trees a walk has parsed
+  are kept for the next commit, up to 262,144 entries in all.
 - `changed_path_lines` gives what `git diff --name-only <old> <new>`
   prints: the paths of the changes between the two trees, renames and
   copies found as `added_paths` finds them under `diff.renames` and
