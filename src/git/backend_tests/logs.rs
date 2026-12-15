@@ -20,6 +20,17 @@ const POINTERS: Changed<'static> = Changed::Ending(&[".dvc"]);
 
 type Answer<T> = std::result::Result<T, String>;
 
+/// What `git log` is held to under `log.follow` with a single pathspec of
+/// `glob` magic, as `Changed::Named` is: Git 2.44 and later do not follow
+/// it, as the program does not; earlier releases stop there on an internal
+/// error (`BUG: tree-diff.c: unsupported magic`), and are not asked.
+fn glob_under_follow() -> Expect {
+    match git_at_least(2, 44) {
+        true => Expect::Same,
+        false => Expect::Own,
+    }
+}
+
 fn logged(repo: &GitRepo, expect: Expect, keep: Changed<'_>) -> Answer<Vec<LoggedCommit>> {
     agree(repo, expect, |repo| repo.logged_commits(keep))
 }
@@ -68,7 +79,12 @@ impl Story<'_> {
     /// What the program and `git` show of every ref, each commit as
     /// `<name>:<status> <path>,..`.
     fn log_of(&self, keep: Changed<'_>) -> Vec<String> {
-        let found = logged(self.repo, Expect::Same, keep);
+        self.log_as(Expect::Same, keep)
+    }
+
+    /// [`Story::log_of`], with what the program is held to next to `git`.
+    fn log_as(&self, expect: Expect, keep: Changed<'_>) -> Vec<String> {
+        let found = logged(self.repo, expect, keep);
         let found = found.unwrap_or_else(|error| panic!("{}: {error}", self.label));
         let told = |commit: &LoggedCommit| {
             let record =
@@ -377,7 +393,7 @@ fn settings(format: &str) {
     // commit then.
     git(&repo, ["config", "log.follow", "true"]);
     assert_eq!(
-        story.log_of(Changed::Named("h.dvc")),
+        story.log_as(glob_under_follow(), Changed::Named("h.dvc")),
         ["c:M h.dvc", "moved:A h.dvc"]
     );
     assert_eq!(story.log_of(Changed::Ending(&[".dvc", ".txt"])), shown);
@@ -784,9 +800,11 @@ fn random_log(format: &'static str, index: usize, seed: u64, tally: &Tally) {
     let mut walked = None;
     for keep in [Changed::All, POINTERS, named, Changed::Literal(&literal)] {
         let follows = follow && matches!(keep, Changed::Ending(_) | Changed::Literal(_));
-        let expect = match follows {
-            true => Expect::Unsupported,
-            false => Expect::Same,
+        let glob = follow && matches!(keep, Changed::Named(_));
+        let expect = match (follows, glob) {
+            (true, _) => Expect::Unsupported,
+            (false, true) => glob_under_follow(),
+            (false, false) => Expect::Same,
         };
         add(&tally.queries, 1);
         let found = logged(&repo, expect, keep);
@@ -796,6 +814,14 @@ fn random_log(format: &'static str, index: usize, seed: u64, tally: &Tally) {
             continue;
         }
         let found = found.unwrap_or_else(|error| panic!("{at}: {keep:?}: {error}"));
+        if expect == Expect::Own {
+            // `git` is asked without `log.follow`, which does not change
+            // what Git 2.44 and later show for such a pathspec.
+            git(&repo, ["config", "--unset", "log.follow"]);
+            let unfollowed = logged(&repo, Expect::Same, keep);
+            git(&repo, ["config", "log.follow", "true"]);
+            assert_eq!(Ok(&found), unfollowed.as_ref(), "{at}: {keep:?}");
+        }
         add(&tally.shown, found.len());
         let merges = found.iter().filter(|commit| {
             let at = dag.ids.iter().position(|id| *id == commit.commit);

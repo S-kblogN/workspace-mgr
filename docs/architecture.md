@@ -362,6 +362,9 @@ How they work:
   `log.showRoot` is false. `ever_recorded` ends at the first commit shown;
   where `log.follow` makes `git log` follow its path, a commit is shown
   only with records of its own, which is all the first one depends on.
+  Git 2.44 and later do not follow a single pathspec of `glob` magic,
+  such as the `**/` selection of the doctor, and neither does the
+  program; earlier releases stop there on an internal error.
   The paths that select are composed under `core.precomposeUnicode`, as
   `git` composes its command line, and so are those of the comparisons of
   two trees and of the listings of an index. The trees a walk has parsed
