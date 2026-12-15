@@ -653,7 +653,7 @@ pub(crate) fn ensure_review_head(
         return Ok(());
     }
     let reference = format!("refs/pull/{}/head", proof.number);
-    let observed = repo.remote_refs(None, remote, &[&reference])?;
+    let observed = repo.remote_refs(remote, &[&reference])?;
     let rows = observed
         .lines()
         .filter(|row| !row.is_empty())

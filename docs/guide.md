@@ -795,13 +795,12 @@ refresh to finish the durable queue. Group progress is printed to stderr.
 and `storage.purge.already_absent` lists queued versions that were already
 gone. A fetch or ref listing that cannot reach the Git remote during cleanup
 is repeated up to three times. A ref listing that has not finished after 60
-seconds, or a fetch that has not finished after 10 minutes, is stopped and
-counts as such a failure, and stderr says that cleanup is waiting for the
-remote once an answer takes more than 10 seconds. A remote that never answers
-therefore holds a question for a little over 4 minutes (ref listing) or 40
-minutes (fetch). The check of a retained archive destination's binding, in
-cleanup and in the archive command, is stopped after 60 seconds and not
-repeated. These limits include any
+seconds, or a fetch during which Git has reported no progress for 60 seconds,
+is stopped and counts as such a failure, and stderr says that cleanup is
+waiting for the remote once an answer takes more than 10 seconds. A remote
+that never answers therefore holds a question for a little over 4 minutes. The
+check of a retained archive destination's binding, in cleanup and in the
+archive command, is not repeated. These limits include any
 credential prompt, so use an SSH agent, keychain or credential helper; a
 helper of a stopped Git command, such as `ssh`, may stay until its own
 timeout. Cleanup never recreates a missing archive
@@ -1035,6 +1034,14 @@ missing content. Retrying `publish` is safe. Once Git publication succeeds,
 object paths removed by a delete, move, rename, untrack, or S3-to-Git transition are
 permanently purged, including all older versions at those paths. Current remote
 branches and tags defer deletion until the last live reference disappears.
+
+A Git remote that stops answering does not hold a command. A ref listing that
+has not finished after 60 seconds, or a fetch during which Git has reported no
+progress for 60 seconds, is stopped, and the command fails with status 2 and
+says that the remote did not answer in time; a large fetch that keeps
+receiving is not stopped. `refresh`, `plan`, and `publish` change nothing
+before their first read from the remote, so run the command again once the
+remote can be reached.
 
 A cloud-usage refusal at the start of `publish` leaves task content and remotes
 unchanged; it only records the pending decision in private state. `publish`

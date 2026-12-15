@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::time::Duration;
+
 use crate::error::{Error, IoContext, Result};
-use crate::process::{ByteOutput, CommandOutput, run_bytes, run_with, run_within, stream};
+use crate::process::{Bound, ByteOutput, CommandOutput, run_bytes, run_with, run_within, stream};
 
 #[cfg(test)]
 mod backend_tests;
@@ -55,6 +57,138 @@ pub(crate) fn no_shared_branch(remote: &str, shared: &str, request: &str) -> Err
         ),
         unanswered: false,
     }
+}
+
+/// How long a ref listing (`git ls-remote`) may take. A listing takes a
+/// few seconds; a connection that hangs is otherwise given up on only when
+/// the operating system gives up on it, and a peer that accepts and says
+/// nothing is waited for as long as it keeps the connection.
+const LISTING_LIMIT: Duration = Duration::from_secs(60);
+/// How long a fetch may go without Git reporting progress. A fetch that has
+/// much to transfer can run for many minutes, and one that is stopped
+/// starts again from nothing, so a fetch has no limit on its whole length:
+/// it is stopped once it has reported nothing for this long, whether its
+/// remote went silent before the transfer or inside it.
+const FETCH_QUIET_LIMIT: Duration = Duration::from_secs(60);
+
+/// Test builds may shorten the limits of the reads from a remote, to this
+/// many milliseconds, for tests of the compiled program; they can never
+/// lengthen them. Release builds ignore it.
+pub const NETWORK_LIMIT_OVERRIDE_ENV: &str = "WORKSPACE_MGR_TEST_GIT_NETWORK_LIMIT_MS";
+
+#[cfg(test)]
+thread_local! {
+    /// (listing limit, fetch limit) of the reads from a remote this thread
+    /// makes, where a test shortened them.
+    static TEST_NETWORK_LIMITS: std::cell::Cell<Option<(Duration, Duration)>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+/// Shortens, for the reads from a remote this thread makes, the limit of a
+/// ref listing and the time a fetch may go without progress.
+#[cfg(test)]
+pub(crate) fn set_network_limits(listing: Duration, fetch: Duration) {
+    TEST_NETWORK_LIMITS.set(Some((listing, fetch)));
+}
+
+/// Gives this thread's reads from a remote the limits of a real run again.
+#[cfg(test)]
+pub(crate) fn reset_network_limits() {
+    TEST_NETWORK_LIMITS.set(None);
+}
+
+fn network_limits() -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(limits) = TEST_NETWORK_LIMITS.get() {
+        return limits;
+    }
+    limits_from_override(std::env::var(NETWORK_LIMIT_OVERRIDE_ENV).ok().as_deref())
+}
+
+fn limits_from_override(value: Option<&str>) -> (Duration, Duration) {
+    #[cfg(feature = "test-storage")]
+    if let Some(lowered) = value.and_then(|value| value.trim().parse::<u64>().ok()) {
+        let lowered = Duration::from_millis(lowered);
+        return (LISTING_LIMIT.min(lowered), FETCH_QUIET_LIMIT.min(lowered));
+    }
+    #[cfg(not(feature = "test-storage"))]
+    let _ = value;
+    (LISTING_LIMIT, FETCH_QUIET_LIMIT)
+}
+
+/// What ends a ref listing that has not finished: [`LISTING_LIMIT`] on its
+/// whole length.
+pub(crate) fn listing_bound() -> Bound {
+    Bound::Total(network_limits().0)
+}
+
+/// What ends a fetch that has not finished: [`FETCH_QUIET_LIMIT`] without
+/// progress.
+pub(crate) fn fetch_bound() -> Bound {
+    Bound::Quiet(network_limits().1)
+}
+
+/// A failed or stopped fetch, without the lines in which Git lists the refs
+/// it created, updated, deleted or found current: a first fetch of many
+/// refs lists thousands, and none of them says why the fetch failed. A ref
+/// Git could not update (`!`) stays listed, and so does every other line. A
+/// detail of nothing but such lines is kept whole.
+fn without_updated_refs(error: Error) -> Error {
+    let trimmed = |detail: String| {
+        let kept = detail
+            .lines()
+            .filter(|line| !updated_ref(line))
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            detail
+        } else {
+            kept.join("\n")
+        }
+    };
+    match error {
+        Error::Command {
+            command,
+            code,
+            detail,
+        } => Error::Command {
+            command,
+            code,
+            detail: trimmed(detail),
+        },
+        Error::Stopped {
+            command,
+            bound,
+            detail,
+        } => Error::Stopped {
+            command,
+            bound,
+            detail: trimmed(detail),
+        },
+        Error::Unfinished {
+            command,
+            status,
+            detail,
+        } => Error::Unfinished {
+            command,
+            status,
+            detail: trimmed(detail),
+        },
+        other => other,
+    }
+}
+
+/// A line in which `git fetch` reports a ref: ` <flag> <summary> <from> ->
+/// <to>`, where the flag of a ref it created, updated, deleted or found
+/// current is one of ` +-t*=`. The flag `!` of a ref it could not update is
+/// not one of them.
+fn updated_ref(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    bytes.len() > 3
+        && bytes[0] == b' '
+        && matches!(bytes[1], b' ' | b'+' | b'-' | b't' | b'*' | b'=')
+        && bytes[2] == b' '
+        && line.contains(" -> ")
 }
 
 /// Whether `git ls-remote` lists the ref `name` for `pattern`: Git matches
@@ -736,18 +870,57 @@ impl GitRepo {
         run_with("git", full, &self.root, &BTreeMap::new(), None, true)
     }
 
-    /// Like [`Self::run`] for a command that talks to a remote: it is stopped
-    /// when it has not finished within `limit`, and the failure names only
-    /// the Git subcommand, the first argument.
-    pub fn run_within<I, S>(&self, limit: std::time::Duration, args: I) -> Result<CommandOutput>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut full = vec!["-C".to_owned(), self.root.to_string_lossy().into_owned()];
-        full.extend(args.into_iter().map(|arg| arg.as_ref().to_owned()));
-        let name = format!("git {}", full.get(2).map_or("", String::as_str));
-        run_within("git", &full, &self.root, limit, name.trim_end())
+    /// Runs `git <options> <subcommand> <args>`, a read from a remote, until
+    /// `bound` stops it. The failure names only the Git subcommand: the
+    /// arguments may hold a URL.
+    fn ask_remote(
+        &self,
+        bound: Bound,
+        options: &[&str],
+        subcommand: &str,
+        args: &[&str],
+    ) -> Result<ByteOutput> {
+        let root = self.root.to_string_lossy();
+        let mut full = vec!["-C", root.as_ref()];
+        full.extend_from_slice(options);
+        full.push(subcommand);
+        full.extend_from_slice(args);
+        let name = format!("git {subcommand}");
+        run_within("git", &full, &self.root, bound, &name)
+    }
+
+    /// `git ls-remote <args>`, stopped when it has not finished within
+    /// [`listing_bound`].
+    fn list_remote(&self, args: &[&str]) -> Result<ByteOutput> {
+        self.ask_remote(listing_bound(), &[], "ls-remote", args)
+    }
+
+    /// `git fetch <args>`, stopped when it has reported no progress for
+    /// [`fetch_bound`]. Git is asked to report its progress, and the
+    /// remote's, even though nobody reads it: that is how a fetch that
+    /// transfers a lot is told from one whose remote stopped answering.
+    /// `--quiet` would leave a fetch nothing to report while its pack
+    /// arrives, and so would a pack of fewer objects than
+    /// `fetch.unpackLimit`: Git unpacks such a pack into loose objects and
+    /// says nothing on a pipe until it has all of it, however large it is.
+    /// With that limit at 1 for this command, every pack is kept as a pack,
+    /// as Git keeps a larger one, and reported as it arrives. The setting
+    /// also reaches the `fetch-pack` that `git-remote-http` runs for the
+    /// protocols before version 2, which `--keep` does not. It decides how a
+    /// fetched pack is stored and nothing else: no setting of the transport
+    /// or of the credentials is set or changed. A failure leaves out the
+    /// lines that list the refs Git updated ([`without_updated_refs`]).
+    fn fetch_from(&self, args: &[&str]) -> Result<()> {
+        let mut fetch = vec!["--progress"];
+        fetch.extend_from_slice(args);
+        self.ask_remote(
+            fetch_bound(),
+            &["-c", "fetch.unpackLimit=1"],
+            "fetch",
+            &fetch,
+        )
+        .map(drop)
+        .map_err(without_updated_refs)
     }
 
     pub fn run_unchecked<I, S>(&self, args: I) -> Result<CommandOutput>
@@ -1646,32 +1819,13 @@ impl GitRepo {
             .to_owned())
     }
 
+    /// Fetches `branch` of `remote` into `refs/remotes/<remote>/<branch>`
+    /// and gives where it is. Stopped when Git has reported no progress for
+    /// [`fetch_bound`]. Stays on `git`, as every read from a remote does.
     pub fn fetch_branch(&self, remote: &str, branch: &str) -> Result<String> {
-        self.fetch_branch_within(None, remote, branch)
-    }
-
-    /// [`Self::fetch_branch`], stopped when a `limit` is given and the fetch
-    /// has not finished within it.
-    pub fn fetch_branch_within(
-        &self,
-        limit: Option<std::time::Duration>,
-        remote: &str,
-        branch: &str,
-    ) -> Result<String> {
         let remote_ref = format!("refs/remotes/{remote}/{branch}");
         let refspec = format!("+refs/heads/{branch}:{remote_ref}");
-        let fetch = [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            remote,
-            &refspec,
-        ];
-        match limit {
-            Some(limit) => self.run_within(limit, fetch)?,
-            None => self.run(fetch)?,
-        };
+        self.fetch_from(&["--no-tags", "--no-write-fetch-head", remote, &refspec])?;
         self.optional_oid(&remote_ref)?
             .ok_or_else(|| Error::message(format!("fetch did not create {remote_ref}")))
     }
@@ -1700,7 +1854,8 @@ impl GitRepo {
 
     /// Makes the commit `oid` that `remote`'s `branch` pointed to available
     /// locally without updating any ref, fetching the branch only when the
-    /// object is missing.
+    /// object is missing; the fetch is bounded as [`Self::fetch_objects`]
+    /// is.
     pub fn fetch_branch_objects(&self, remote: &str, branch: &str, oid: &str) -> Result<()> {
         if self.has_commit(oid)? {
             return Ok(());
@@ -1715,49 +1870,30 @@ impl GitRepo {
     }
 
     /// Fetches what `reference` names on `remote` and writes no ref and no
-    /// `FETCH_HEAD`. Stays on `git`, as every command that talks to a remote
-    /// does.
+    /// `FETCH_HEAD`. Stopped when Git has reported no progress for
+    /// [`fetch_bound`]. Stays on `git`, as every command that talks to a
+    /// remote does.
     pub(crate) fn fetch_objects(&self, remote: &str, reference: &str) -> Result<()> {
-        self.run([
-            "fetch",
-            "--quiet",
+        self.fetch_from(&[
             "--no-tags",
             "--no-write-fetch-head",
             "--refmap=",
             remote,
             reference,
-        ])?;
-        Ok(())
+        ])
     }
 
     /// Makes the local refs that `refspecs` name an exact copy of what
     /// `remote` has: a ref the remote no longer has is deleted. Stopped when
-    /// a `limit` is given and the fetch has not finished within it. Stays on
-    /// `git`.
-    pub(crate) fn fetch_mirror(
-        &self,
-        limit: Option<std::time::Duration>,
-        remote: &str,
-        refspecs: &[&str],
-    ) -> Result<()> {
-        let mut fetch = vec![
-            "fetch",
-            "--quiet",
-            "--prune",
-            "--no-tags",
-            "--no-write-fetch-head",
-            remote,
-        ];
+    /// Git has reported no progress for [`fetch_bound`]. Stays on `git`.
+    pub(crate) fn fetch_mirror(&self, remote: &str, refspecs: &[&str]) -> Result<()> {
+        let mut fetch = vec!["--prune", "--no-tags", "--no-write-fetch-head", remote];
         fetch.extend_from_slice(refspecs);
-        match limit {
-            Some(limit) => self.run_within(limit, fetch)?,
-            None => self.run(fetch)?,
-        };
-        Ok(())
+        self.fetch_from(&fetch)
     }
 
     fn remote_refs_args<'a>(remote: &'a str, patterns: &[&'a str]) -> Vec<&'a str> {
-        let mut args = vec!["ls-remote", "--refs", "--", remote];
+        let mut args = vec!["--refs", "--", remote];
         args.extend_from_slice(patterns);
         args
     }
@@ -1765,27 +1901,18 @@ impl GitRepo {
     /// The refs of `remote` that match `patterns`, as `git ls-remote --refs`
     /// prints them: no `HEAD`, no peeled tags, and nothing when none
     /// matches. Git also lists a ref that merely ends in a pattern, so the
-    /// caller checks the names. Stopped when a `limit` is given and the
-    /// remote has not answered within it. Stays on `git`.
-    pub(crate) fn remote_refs(
-        &self,
-        limit: Option<std::time::Duration>,
-        remote: &str,
-        patterns: &[&str],
-    ) -> Result<String> {
-        let args = Self::remote_refs_args(remote, patterns);
-        let output = match limit {
-            Some(limit) => self.run_within(limit, args)?,
-            None => self.run(args)?,
-        };
-        Ok(output.stdout)
+    /// caller checks the names. Stopped when it has not finished within
+    /// [`listing_bound`], as every listing is. Stays on `git`.
+    pub(crate) fn remote_refs(&self, remote: &str, patterns: &[&str]) -> Result<String> {
+        self.remote_refs_bytes(remote, patterns)
+            .map(|listing| String::from_utf8_lossy(&listing).into_owned())
     }
 
     /// [`Self::remote_refs`] as the bytes `git` writes, for a caller that
     /// compares the whole answer. Stays on `git`.
     pub(crate) fn remote_refs_bytes(&self, remote: &str, patterns: &[&str]) -> Result<Vec<u8>> {
         Ok(self
-            .run_bytes(Self::remote_refs_args(remote, patterns), None)?
+            .list_remote(&Self::remote_refs_args(remote, patterns))?
             .stdout)
     }
 
@@ -1802,11 +1929,10 @@ impl GitRepo {
     /// alone and a ref elsewhere (`refs/original/`, `refs/pull/`) is never a
     /// row. Git lists every ref whose name ends in a pattern: a row listed
     /// only because its name ends in the shared branch's is left out, and
-    /// every other row is the caller's to check. Stopped when a `limit` is
-    /// given and the remote has not answered within it. Stays on `git`.
+    /// every other row is the caller's to check. Stopped when it has not
+    /// finished within [`listing_bound`]. Stays on `git`.
     pub(crate) fn remote_refs_with_shared(
         &self,
-        limit: Option<std::time::Duration>,
         remote: &str,
         shared: &str,
         patterns: &[&str],
@@ -1824,7 +1950,7 @@ impl GitRepo {
                 )));
             }
         }
-        let mut args = vec!["ls-remote", "--heads"];
+        let mut args = vec!["--heads"];
         if patterns
             .iter()
             .any(|pattern| pattern.starts_with("refs/tags/"))
@@ -1833,13 +1959,11 @@ impl GitRepo {
         }
         args.extend(["--refs", "--", remote, branch.as_str()]);
         args.extend_from_slice(patterns);
-        let output = match limit {
-            Some(limit) => self.run_within(limit, args)?,
-            None => self.run(args)?,
-        };
+        let output = self.list_remote(&args)?;
+        let listing = String::from_utf8_lossy(&output.stdout);
         let mut tip = None;
         let mut rows = String::new();
-        for line in output.stdout.split_inclusive('\n') {
+        for line in listing.split_inclusive('\n') {
             match line.trim_end_matches('\n').split_once('\t') {
                 Some((oid, name)) if name == branch => {
                     if !is_oid(oid) || tip.replace(oid.to_owned()).is_some() {
@@ -1871,18 +1995,22 @@ impl GitRepo {
             .map(move |line| line.split_once('\t').ok_or_else(|| Error::message(invalid)))
     }
 
-    /// Every branch of `remote` as `git ls-remote --heads` prints it. Stays
-    /// on `git`.
+    /// Every branch of `remote` as `git ls-remote --heads` prints it.
+    /// Stopped when it has not finished within [`listing_bound`]. Stays on
+    /// `git`.
     pub(crate) fn remote_heads(&self, remote: &str) -> Result<String> {
         // `--branches` is unknown to the oldest Git that is supported.
-        Ok(self.run(["ls-remote", "--heads", remote])?.stdout)
+        let output = self.list_remote(&["--heads", remote])?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// The branch the `HEAD` of `remote` names, `None` when the remote does
-    /// not say: it is empty, or its `HEAD` is detached. Stays on `git`.
+    /// not say: it is empty, or its `HEAD` is detached. Stopped when it has
+    /// not finished within [`listing_bound`]. Stays on `git`.
     pub(crate) fn remote_default_branch(&self, remote: &str) -> Result<Option<String>> {
-        let output = self.run(["ls-remote", "--symref", remote, "HEAD"])?;
-        Ok(output.stdout.lines().find_map(|line| {
+        let output = self.list_remote(&["--symref", remote, "HEAD"])?;
+        let listing = String::from_utf8_lossy(&output.stdout);
+        Ok(listing.lines().find_map(|line| {
             line.strip_prefix("ref: refs/heads/")
                 .and_then(|rest| rest.strip_suffix("\tHEAD"))
                 .map(ToOwned::to_owned)
@@ -1892,7 +2020,8 @@ impl GitRepo {
     /// Where `branch` of `remote` is, `None` when the remote has no such
     /// branch. The same listing asks for the shared branch `shared`, and an
     /// answer without it is an error, never "no such branch" (see
-    /// [`Self::remote_refs_with_shared`]). Stays on `git`.
+    /// [`Self::remote_refs_with_shared`]), and the listing is bounded as
+    /// that one is. Stays on `git`.
     pub fn remote_branch_oid(
         &self,
         remote: &str,
@@ -1900,7 +2029,7 @@ impl GitRepo {
         shared: &str,
     ) -> Result<Option<String>> {
         let reference = format!("refs/heads/{branch}");
-        let listing = self.remote_refs_with_shared(None, remote, shared, &[&reference])?;
+        let listing = self.remote_refs_with_shared(remote, shared, &[&reference])?;
         let mut found = None;
         for row in Self::ref_rows(&listing.rows, "invalid remote branch listing") {
             // Git also lists a branch whose name merely ends in this one's.
@@ -5013,11 +5142,8 @@ mod tests {
     mod network {
         use super::super::twin::alone;
         use super::*;
-        use std::time::Duration;
 
         const FORMATS: [&str; 2] = ["sha1", "sha256"];
-        /// More than any answer of a local remote takes on a loaded machine.
-        const AMPLE: Duration = Duration::from_secs(120);
         const REMOTES: [&str; 4] = ["origin", "empty", "missing", "nowhere"];
 
         /// A reader with three remotes: `origin`, filled by a writer,
@@ -5171,12 +5297,7 @@ mod tests {
                             outcome(repo.run(dashed.clone()).map(|output| output.stdout));
                         failed_to_read(remote, &expected);
                         assert_eq!(
-                            outcome(repo.remote_refs(None, remote, patterns)),
-                            expected,
-                            "{case}"
-                        );
-                        assert_eq!(
-                            outcome(repo.remote_refs(Some(AMPLE), remote, patterns)),
+                            outcome(repo.remote_refs(remote, patterns)),
                             expected,
                             "{case}"
                         );
@@ -5191,28 +5312,23 @@ mod tests {
                 }
                 let main = &stage.main;
                 let v1 = format!("{main}\trefs/tags/v1\n");
+                assert_eq!(repo.remote_refs("origin", &["refs/tags/v1"]).unwrap(), v1);
                 assert_eq!(
-                    repo.remote_refs(None, "origin", &["refs/tags/v1"]).unwrap(),
-                    v1
-                );
-                assert_eq!(
-                    repo.remote_refs(None, "origin", &["refs/heads/absent"])
-                        .unwrap(),
+                    repo.remote_refs("origin", &["refs/heads/absent"]).unwrap(),
                     ""
                 );
                 assert_eq!(
-                    repo.remote_refs(None, "origin", &["refs/heads/main"])
-                        .unwrap(),
+                    repo.remote_refs("origin", &["refs/heads/main"]).unwrap(),
                     format!("{main}\trefs/heads/main\n{main}\trefs/heads/x/refs/heads/main\n")
                 );
-                let tags = repo.remote_refs(None, "origin", &["refs/tags/*"]).unwrap();
+                let tags = repo.remote_refs("origin", &["refs/tags/*"]).unwrap();
                 let tags = GitRepo::ref_rows(&tags, "invalid")
                     .collect::<Result<Vec<_>>>()
                     .unwrap();
                 assert_eq!(tags.len(), 2, "{tags:?}");
                 assert_eq!(tags[0], (main.as_str(), "refs/tags/v1"));
                 assert_eq!(tags[1].1, "refs/tags/v2");
-                assert_eq!(repo.remote_refs(None, "empty", &[]).unwrap(), "");
+                assert_eq!(repo.remote_refs("empty", &[]).unwrap(), "");
             }
         }
 
@@ -5421,41 +5537,39 @@ mod tests {
                 return;
             }
             for format in FORMATS {
-                for limit in [None, Some(AMPLE)] {
-                    let case = format!("{format} {limit:?}");
-                    let stage = Stage::new(format);
-                    let repo = &stage.repo;
-                    let origin = stage.origin();
-                    repo.fetch_mirror(limit, "origin", &MIRROR).unwrap();
-                    let copied = mirrored(repo, "refs/mirror");
-                    assert_eq!(copied, mirrored(&origin, "refs"), "{case}");
-                    assert_eq!(copied.lines().count(), 4, "{case}: {copied}");
-                    // Git also updates the tracking refs of the branches,
-                    // as the fetch refspec of the remote has it.
-                    assert_eq!(stage.refs().lines().count(), 6, "{case}");
-                    stage.wrote_no_fetch_head();
+                let case = format;
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                let origin = stage.origin();
+                repo.fetch_mirror("origin", &MIRROR).unwrap();
+                let copied = mirrored(repo, "refs/mirror");
+                assert_eq!(copied, mirrored(&origin, "refs"), "{case}");
+                assert_eq!(copied.lines().count(), 4, "{case}: {copied}");
+                // Git also updates the tracking refs of the branches, as the
+                // fetch refspec of the remote has it.
+                assert_eq!(stage.refs().lines().count(), 6, "{case}");
+                stage.wrote_no_fetch_head();
 
-                    origin.run(["update-ref", "-d", "refs/tags/v2"]).unwrap();
-                    origin
-                        .run(["update-ref", "-d", "refs/heads/x/refs/heads/main"])
-                        .unwrap();
-                    repo.fetch_mirror(limit, "origin", &MIRROR).unwrap();
-                    let copied = mirrored(repo, "refs/mirror");
-                    assert_eq!(copied, mirrored(&origin, "refs"), "{case}");
-                    assert_eq!(
-                        copied,
-                        format!("{0} heads/main\n{0} tags/v1\n", stage.main),
-                        "{case}"
-                    );
+                origin.run(["update-ref", "-d", "refs/tags/v2"]).unwrap();
+                origin
+                    .run(["update-ref", "-d", "refs/heads/x/refs/heads/main"])
+                    .unwrap();
+                repo.fetch_mirror("origin", &MIRROR).unwrap();
+                let copied = mirrored(repo, "refs/mirror");
+                assert_eq!(copied, mirrored(&origin, "refs"), "{case}");
+                assert_eq!(
+                    copied,
+                    format!("{0} heads/main\n{0} tags/v1\n", stage.main),
+                    "{case}"
+                );
 
-                    // A pattern that matches nothing on a remote that has
-                    // refs is no failure.
-                    let before = stage.refs();
-                    let notes = ["+refs/notes/*:refs/mirror-notes/*"];
-                    repo.fetch_mirror(limit, "origin", &notes).unwrap();
-                    assert_eq!(stage.refs(), before, "{case}");
-                    stage.wrote_no_fetch_head();
-                }
+                // A pattern that matches nothing on a remote that has refs
+                // is no failure.
+                let before = stage.refs();
+                let notes = ["+refs/notes/*:refs/mirror-notes/*"];
+                repo.fetch_mirror("origin", &notes).unwrap();
+                assert_eq!(stage.refs(), before, "{case}");
+                stage.wrote_no_fetch_head();
             }
         }
 
@@ -5465,40 +5579,38 @@ mod tests {
                 return;
             }
             for format in FORMATS {
-                for limit in [None, Some(AMPLE)] {
-                    let stage = Stage::new(format);
-                    let repo = &stage.repo;
-                    repo.fetch_mirror(limit, "origin", &MIRROR).unwrap();
-                    let filled = mirrored(repo, "refs/mirror");
-                    assert_eq!(filled.lines().count(), 4);
-                    for remote in ["missing", "nowhere"] {
-                        let old = repo.run(
-                            [
-                                "fetch",
-                                "--quiet",
-                                "--prune",
-                                "--no-tags",
-                                "--no-write-fetch-head",
-                                remote,
-                            ]
-                            .into_iter()
-                            .chain(MIRROR),
-                        );
-                        let expected = outcome(old.map(drop));
-                        failed_to_read(remote, &expected);
-                        assert!(expected.is_err());
-                        assert_eq!(
-                            outcome(repo.fetch_mirror(limit, remote, &MIRROR)),
-                            expected,
-                            "{format} {limit:?} {remote}"
-                        );
-                        assert_eq!(mirrored(repo, "refs/mirror"), filled);
-                    }
-                    // A remote that answers without a ref leaves no copy.
-                    repo.fetch_mirror(limit, "empty", &MIRROR).unwrap();
-                    assert_eq!(mirrored(repo, "refs/mirror"), "", "{format} {limit:?}");
-                    stage.wrote_no_fetch_head();
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                repo.fetch_mirror("origin", &MIRROR).unwrap();
+                let filled = mirrored(repo, "refs/mirror");
+                assert_eq!(filled.lines().count(), 4);
+                for remote in ["missing", "nowhere"] {
+                    let old = repo.run(
+                        [
+                            "fetch",
+                            "--quiet",
+                            "--prune",
+                            "--no-tags",
+                            "--no-write-fetch-head",
+                            remote,
+                        ]
+                        .into_iter()
+                        .chain(MIRROR),
+                    );
+                    let expected = outcome(old.map(drop));
+                    failed_to_read(remote, &expected);
+                    assert!(expected.is_err());
+                    assert_eq!(
+                        outcome(repo.fetch_mirror(remote, &MIRROR)),
+                        expected,
+                        "{format} {remote}"
+                    );
+                    assert_eq!(mirrored(repo, "refs/mirror"), filled);
                 }
+                // A remote that answers without a ref leaves no copy.
+                repo.fetch_mirror("empty", &MIRROR).unwrap();
+                assert_eq!(mirrored(repo, "refs/mirror"), "", "{format}");
+                stage.wrote_no_fetch_head();
             }
         }
 
@@ -5535,29 +5647,32 @@ mod tests {
         }
 
         #[test]
-        fn a_remote_that_never_answers_is_stopped_at_the_limit() {
+        fn a_remote_that_never_answers_is_stopped_at_the_bound() {
             if !alone!() {
                 return;
             }
             let short = Duration::from_millis(1500);
             let stage = Stage::new("sha1");
             let repo = &stage.repo;
-            repo.fetch_mirror(None, "origin", &MIRROR).unwrap();
+            repo.fetch_mirror("origin", &MIRROR).unwrap();
             let filled = stage.refs();
             let pids = hang(&stage);
-            let listing = repo.remote_refs(Some(short), "origin", &["refs/heads/main"]);
-            let fetch = repo.fetch_mirror(Some(short), "origin", &MIRROR);
+            set_network_limits(short, short);
+            let listing = repo.remote_refs("origin", &["refs/heads/main"]);
+            let fetch = repo.fetch_mirror("origin", &MIRROR);
             let started = end(&pids);
             match listing {
-                Err(Error::Stopped {
-                    command, seconds, ..
-                }) => assert_eq!((command.as_str(), seconds), ("git ls-remote", 1)),
+                Err(Error::Stopped { command, bound, .. }) => assert_eq!(
+                    (command.as_str(), bound),
+                    ("git ls-remote", Bound::Total(short))
+                ),
                 other => panic!("{other:?}"),
             }
             match fetch {
-                Err(Error::Stopped {
-                    command, seconds, ..
-                }) => assert_eq!((command.as_str(), seconds), ("git fetch", 1)),
+                Err(Error::Stopped { command, bound, .. }) => assert_eq!(
+                    (command.as_str(), bound),
+                    ("git fetch", Bound::Quiet(short))
+                ),
                 other => panic!("{other:?}"),
             }
             // A stand-in that a loaded machine had not started yet never is.
@@ -5565,6 +5680,97 @@ mod tests {
             assert_eq!(stage.refs(), filled);
             stage.wrote_no_fetch_head();
         }
+    }
+
+    /// A failed or stopped fetch shows what went wrong without the list of
+    /// the refs it did update, and a ref it could not update stays named,
+    /// so that a locked local ref is still told apart.
+    #[test]
+    fn a_failed_fetch_leaves_out_the_refs_it_updated() {
+        let lock = "error: cannot lock ref 'refs/remotes/origin/x': Unable to create '/r/.git/refs/remotes/origin/x.lock': File exists.";
+        let rejected = " ! [new branch]      x          -> origin/x  (unable to update local ref)";
+        let said = [
+            "remote: Enumerating objects: 3, done.",
+            "From /r/remote",
+            " * [new branch]      main       -> origin/main",
+            "   1234567..89abcde  next       -> origin/next",
+            " + 1234567...89abcde topic      -> origin/topic  (forced update)",
+            " - [deleted]         (none)     -> origin/gone",
+            " t [tag update]      v1         -> v1",
+            " = [up to date]      stable     -> origin/stable",
+            lock,
+            rejected,
+            "error: some local refs could not be updated",
+        ]
+        .join("\n");
+        let left = [
+            "remote: Enumerating objects: 3, done.",
+            "From /r/remote",
+            lock,
+            rejected,
+            "error: some local refs could not be updated",
+        ]
+        .join("\n");
+        let failed = without_updated_refs(Error::Command {
+            command: "git".to_owned(),
+            code: 1,
+            detail: said.clone(),
+        });
+        assert!(failed.is_local_ref_lock(), "{failed:?}");
+        assert!(
+            matches!(&failed, Error::Command { detail, .. } if *detail == left),
+            "{failed:?}"
+        );
+        let stopped = without_updated_refs(Error::Stopped {
+            command: "git fetch".to_owned(),
+            bound: Bound::Quiet(Duration::from_secs(60)),
+            detail: said,
+        });
+        assert!(
+            matches!(&stopped, Error::Stopped { detail, .. } if *detail == left),
+            "{stopped:?}"
+        );
+        let only = " * [new branch]      main       -> origin/main".to_owned();
+        let whole = without_updated_refs(Error::Unfinished {
+            command: "git fetch".to_owned(),
+            status: "exit status: 0".to_owned(),
+            detail: only.clone(),
+        });
+        assert!(
+            matches!(&whole, Error::Unfinished { detail, .. } if *detail == only),
+            "{whole:?}"
+        );
+    }
+
+    /// A test build may shorten the limits of the reads from a remote for a
+    /// test of the compiled program, never lengthen them.
+    #[cfg(feature = "test-storage")]
+    #[test]
+    fn a_test_build_may_shorten_the_network_limits_only() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            limits_from_override(None),
+            (LISTING_LIMIT, FETCH_QUIET_LIMIT)
+        );
+        assert_eq!(limits_from_override(Some("1500")), (ms(1500), ms(1500)));
+        assert_eq!(limits_from_override(Some(" 250\n")), (ms(250), ms(250)));
+        assert_eq!(
+            limits_from_override(Some("3600000")),
+            (LISTING_LIMIT, FETCH_QUIET_LIMIT)
+        );
+        assert_eq!(
+            limits_from_override(Some("soon")),
+            (LISTING_LIMIT, FETCH_QUIET_LIMIT)
+        );
+    }
+
+    #[cfg(not(feature = "test-storage"))]
+    #[test]
+    fn production_build_ignores_git_network_limit_override() {
+        assert_eq!(
+            limits_from_override(Some("1")),
+            (Duration::from_secs(60), Duration::from_secs(60))
+        );
     }
 
     /// Worker threads share one `GitRepo` and clone it freely.

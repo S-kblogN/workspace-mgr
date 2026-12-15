@@ -1,8 +1,10 @@
 //! Remotes that fail, for tests: listeners on 127.0.0.1 that live in the
 //! test process, and scripts that stand in for `ssh`, a credential helper or
 //! `git upload-pack`. Nothing here leaves the machine, looks a name up or
-//! starts a server program. The file names nothing of this crate, so that a
-//! test of the compiled binary can include it as well.
+//! starts a server program; one listener runs `git http-backend` for each
+//! request, as a web server runs it, and it ends with the request. The file
+//! names nothing of this crate, so that a test of the compiled binary can
+//! include it as well.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -178,6 +180,118 @@ impl Listener {
         (listener, listings)
     }
 
+    /// Serves the bare repository `repository` as `/x.git` over Git's smart
+    /// HTTP protocol, through `git http-backend`, and hands each answer on
+    /// `piece` bytes at a time, one piece every `pause`.
+    pub fn smart(repository: &Path, piece: usize, pause: Duration) -> Self {
+        let root = repository.parent().unwrap().to_path_buf();
+        let name = repository.file_name().unwrap().to_owned();
+        Self::start(move |mut stream| {
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let head = loop {
+                if let Some(end) = request.windows(4).position(|four| four == b"\r\n\r\n") {
+                    break end;
+                }
+                match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&chunk[..read]),
+                    _ => return false,
+                }
+            };
+            let text = String::from_utf8_lossy(&request[..head]).into_owned();
+            let mut lines = text.split("\r\n");
+            let mut start = lines.next().unwrap_or_default().split(' ');
+            let method = start.next().unwrap_or_default().to_owned();
+            let target = start.next().unwrap_or_default().to_owned();
+            let headers = lines
+                .filter_map(|line| line.split_once(':'))
+                .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_owned()))
+                .collect::<Vec<_>>();
+            let header = |key: &str| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.clone())
+            };
+            let length = header("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = request[head + 4..].to_vec();
+            while body.len() < length {
+                match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => body.extend_from_slice(&chunk[..read]),
+                    _ => return false,
+                }
+            }
+            let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+            let Some(file) = path.strip_prefix("/x.git/") else {
+                return false;
+            };
+            let mut backend = std::process::Command::new("git");
+            backend
+                .arg("http-backend")
+                .env("GIT_PROJECT_ROOT", &root)
+                .env("GIT_HTTP_EXPORT_ALL", "1")
+                .env("PATH_INFO", format!("/{}/{file}", name.to_string_lossy()))
+                .env("REQUEST_METHOD", &method)
+                .env("QUERY_STRING", query)
+                .env("CONTENT_LENGTH", body.len().to_string())
+                .env("REMOTE_ADDR", "127.0.0.1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            for (key, variable) in [
+                ("content-type", "CONTENT_TYPE"),
+                ("content-encoding", "HTTP_CONTENT_ENCODING"),
+                ("git-protocol", "GIT_PROTOCOL"),
+            ] {
+                if let Some(value) = header(key) {
+                    backend.env(variable, value);
+                }
+            }
+            let Ok(mut child) = backend.spawn() else {
+                return false;
+            };
+            if let Some(mut input) = child.stdin.take() {
+                let _ = input.write_all(&body);
+            }
+            let mut answer = Vec::new();
+            if let Some(mut output) = child.stdout.take() {
+                let _ = output.read_to_end(&mut answer);
+            }
+            let _ = child.wait();
+            // The backend speaks CGI: header lines, a blank line, the body.
+            let Some(split) = answer.windows(4).position(|four| four == b"\r\n\r\n") else {
+                return false;
+            };
+            let cgi = String::from_utf8_lossy(&answer[..split]).into_owned();
+            let mut status = "200 OK".to_owned();
+            let mut response = String::new();
+            for line in cgi.split("\r\n") {
+                match line.split_once(':') {
+                    Some((key, value)) if key.eq_ignore_ascii_case("status") => {
+                        status = value.trim().to_owned();
+                    }
+                    _ => {
+                        response.push_str(line);
+                        response.push_str("\r\n");
+                    }
+                }
+            }
+            let head = format!("HTTP/1.0 {status}\r\n{response}Connection: close\r\n\r\n");
+            if stream.write_all(head.as_bytes()).is_err() {
+                return false;
+            }
+            for part in answer[split + 4..].chunks(piece) {
+                if stream.write_all(part).is_err() {
+                    return false;
+                }
+                std::thread::sleep(pause);
+            }
+            true
+        })
+    }
+
     /// How many clients were served: connections for the plain listeners,
     /// requests for [`Self::http`].
     pub fn served(&self) -> usize {
@@ -288,6 +402,18 @@ pub fn cut_upload_pack(dir: &Path, bytes: usize, pid: &Path) -> PathBuf {
         quoted(pid)
     );
     stand_in(dir, "cut-upload-pack", &body)
+}
+
+/// A stand-in for `git upload-pack` that passes its answer on in pieces of
+/// at most `piece` bytes and pauses `pause` seconds after each, so that a
+/// transfer takes long while bytes keep arriving. Each piece is one read,
+/// which hands on whatever has arrived, so the short answers of the protocol
+/// are not held back.
+pub fn slow_upload_pack(dir: &Path, piece: usize, pause: &str) -> PathBuf {
+    let body = format!(
+        "git upload-pack \"$@\" | {{\n  while :; do\n    said=$(dd bs={piece} count=1 2>&1 >&3)\n    case \"$said\" in 0+0*) exit 0 ;; esac\n    sleep {pause}\n  done\n}} 3>&1"
+    );
+    stand_in(dir, "slow-upload-pack", &body)
 }
 
 /// Waits until a stand-in has written `pids`; false when it has not within

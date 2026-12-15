@@ -99,9 +99,12 @@ versions follow one at a time. One storage client, one bucket-versioning check
 and one fetch of the shared branch serve the whole run, and groups that need
 the Git remote's refs at the same moment share one answer that was requested
 after each of them asked. A fetch or ref listing that cannot reach the remote
-is repeated up to three times; a ref listing is stopped after 60 seconds and a
-fetch after 10 minutes (`GIT_LISTING_LIMIT`, `GIT_FETCH_LIMIT`), so a remote
-that never answers holds a question for a little over 4 or 40 minutes.
+is repeated up to three times; a ref listing is stopped when it has not
+finished after 60 seconds and a fetch once Git has reported no progress for 60
+seconds (`LISTING_LIMIT`, `FETCH_QUIET_LIMIT` in `src/git.rs`, the limits of
+every read from a remote), so a remote that never answers holds a question for
+a little over 4 minutes, while a large fetch that keeps receiving runs to its
+end.
 
 Cleanup saves each confirmed source-prefix group atomically as it finishes,
 keeping generic and receipt aliases of the same physical version together.
