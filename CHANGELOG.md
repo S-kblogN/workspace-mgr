@@ -71,6 +71,20 @@ start `git`.
   of archives read (`git ls-files --stage`, `git rev-parse :<path>`) are
   read in the process. A message stored or printed in another encoding
   than UTF-8 is refused.
+- Writing an object that is stored already freshens it as Git does: the
+  pack it is found in is given the time of now, unless it is a cruft pack,
+  else its loose file, and where neither can be freshened the object is
+  written anew, so that a collection that runs meanwhile does not prune an
+  object a new commit names.
+
+### Fixed
+
+- The sizes of objects on disk pass over a pack that a repack removed
+  since the packs were listed, and list the packs anew before an object is
+  called missing, as Git does.
+- A ref deletion that failed reads `packed-refs` anew before it takes the
+  ref for gone, which a `git pack-refs` within the same second of a coarse
+  clock could otherwise make it believe.
 
 ## [0.8.24] - 2026-12-14
 

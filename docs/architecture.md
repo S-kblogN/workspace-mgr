@@ -346,8 +346,14 @@ How they work:
   for which only the library saw a change is tried again, five times at
   most.
 - `write_blob` and `hash_object -w` write a loose object through a
-  temporary file and a rename and read it back; an object that is stored
-  already is not written again, and its loose file is freshened.
+  temporary file and a rename and read it back, and so does every other
+  write of an object. An object that is stored already is freshened as
+  Git freshens it (`freshen_packed_object`, `freshen_loose_object`) and
+  not written again: the pack it is found in first is given the time of
+  now, once, unless it is a cruft pack; else the loose file of the first
+  object directory that has one. Where neither can be freshened it is
+  written anew, loose, as Git writes it, so that a prune that has begun
+  does not take it.
 - `refs_under` lists the refs below a prefix as `git for-each-ref` does,
   in its safe order: every loose ref is read before `packed-refs`, which
   is read anew afterwards, so a ref that `git pack-refs` packs meanwhile
@@ -661,7 +667,23 @@ and left:
   name and the host. A `TZ` written as a rule and not as a zone name is
   read by the `jiff` library.
 - `hash_object` does not run Git's checks on the shape of a tree, commit or
-  tag it is given, and an object in a pack is not freshened.
+  tag it is given. An object is freshened by setting the times of its file
+  as its owner sets them, where Git also may through its right to write:
+  the pack or loose file of another account is not freshened, and the
+  object is written anew.
+- Nothing the program writes is synced to disk under `core.fsync`,
+  `core.fsyncObjectFiles` or `core.fsyncMethod`; the library has no such
+  step. Git's default syncs none of the files the program writes (loose
+  objects, refs, `packed-refs`, indexes) either, but a repository set to
+  sync them (`committed`, `added`, `all`) gets less from the program than
+  from Git after a crash of the system.
+- An interrupt (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`) while a ref,
+  `packed-refs` or an index is written leaves its `.lock` file behind,
+  which Git removes of its own on such a signal: Git and the program
+  refuse to write that file until the lock file is removed by hand. A
+  loose object being written leaves its temporary `.tmp*` file in
+  `objects`, which `git prune` does not remove. Each window is the few
+  milliseconds of one write; the program installs no handler of signals.
 - `remote_urls` prints bytes of a URL that are not UTF-8 as the Unicode
   replacement character. `config_read` gives the last value of a key with
   several values where `git config --bool` would fail, and refuses a path

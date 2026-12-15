@@ -111,6 +111,9 @@ pub(super) struct Repo {
     /// The commits at which a shallow history ends, once they were asked
     /// for.
     shallow: OnceCell<HashSet<gix::ObjectId>>,
+    /// The object directories as objects written are freshened in them,
+    /// once listed.
+    freshening: std::cell::RefCell<Option<Vec<sizes::Store>>>,
 }
 
 /// The extensions of a repository these queries read rightly.
@@ -166,6 +169,7 @@ impl Repo {
             reopened: OnceCell::new(),
             facts: OnceCell::new(),
             shallow: OnceCell::new(),
+            freshening: std::cell::RefCell::new(None),
         };
         repo.is_supported(as_is)?;
         whitespace::configured(repo.facts())?;
@@ -377,28 +381,14 @@ impl Repo {
 
     /// Stores the bytes as a loose object, as `git hash-object -w` does,
     /// and gives the id. An object that is stored already is not written
-    /// again; its loose file is given the time of now, which keeps it from
-    /// a prune that has begun.
+    /// again where it can be freshened as `git` freshens it, which keeps it
+    /// from a prune that has begun ([`Self::freshened`]); where it cannot,
+    /// it is written anew, as `git` writes it.
     pub(super) fn write_object(&self, kind: &str, bytes: &[u8]) -> Result<String> {
         let kind = self.hashable(kind, bytes)?;
         let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes).lib()?;
         let hex = id.to_hex().to_string();
-        if self.header(id)?.is_some() {
-            let store = self.inner.objects.store_ref();
-            let mut stores = vec![store.path().to_path_buf()];
-            stores.extend(store.alternate_db_paths().unwrap_or_default());
-            for objects in stores {
-                if let Ok(file) = std::fs::File::open(objects.join(&hex[..2]).join(&hex[2..])) {
-                    let now = std::time::SystemTime::now();
-                    let times = std::fs::FileTimes::new()
-                        .set_accessed(now)
-                        .set_modified(now);
-                    // The file is read-only; where its times cannot be
-                    // set the object is stored all the same.
-                    let _ = file.set_times(times);
-                    break;
-                }
-            }
+        if self.header(id)?.is_some() && self.freshened(&id) {
             return Ok(hex);
         }
         // A collection that runs meanwhile removes a directory it finds
