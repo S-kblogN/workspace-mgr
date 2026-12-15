@@ -301,6 +301,26 @@ fn a_path_longer_than_the_system_takes_is_refused() {
         error.contains("longer from the root of the file system"),
         "{error}"
     );
+
+    // Where a leading directory short enough to look at is missing, or is
+    // a file, the path is as absent as `git` finds it.
+    git(
+        &repo,
+        [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{long}"),
+        ],
+    );
+    let leading = root.join("a".repeat(150));
+    fs::remove_dir_all(&leading).unwrap();
+    let status = agree(&repo, Expect::Same, |side| side.status(None, request, &[])).unwrap();
+    assert_eq!(String::from_utf8(status).unwrap(), format!("AD {long}\n"));
+    fs::write(&leading, "a file\n").unwrap();
+    let status = agree(&repo, Expect::Same, |side| side.status(None, request, &[])).unwrap();
+    let status = String::from_utf8(status).unwrap();
+    assert!(status.starts_with(&format!("AD {long}\n")), "{status}");
 }
 
 /// A ref file that is a symbolic link to a name below `refs/`, as

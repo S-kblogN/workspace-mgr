@@ -726,6 +726,13 @@ not run instead.
   holds as a symbolic link or one in the work tree that is no file; and
   the patterns refused in an ignore file (see above). Refused where
   attributes are read.
+- A path of the work tree that is longer from the root of the file system
+  than the system takes (1,024 bytes on macOS, 4,096 elsewhere) while it
+  is shorter from the root of the work tree, from which `git` reaches it:
+  refused where the file may be there, so for a file to be written and
+  wherever the leading directories that can be looked at exist; one
+  below a missing directory, or below a file, is as absent as `git` finds
+  it.
 - A sparse checkout (`core.sparseCheckout`) where the work tree is walked,
   compared, staged or given a new linked checkout, and a sparse index
   where the work tree is compared.

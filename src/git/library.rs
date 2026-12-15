@@ -2905,22 +2905,56 @@ const PATH_MAX: usize = 1024;
 #[cfg(not(target_os = "macos"))]
 const PATH_MAX: usize = 4096;
 
-/// `relative`, a path of the work tree, below `root`. Refused where the
-/// whole path is longer than the system takes (`ENAMETOOLONG`) while
-/// `relative` is not: `git` names the path from the root of the work tree
-/// and reads what the program could not, which would take it for absent.
+/// `relative`, a path of the work tree, below `root`, to be looked at or
+/// read. Where the whole path is longer than the system takes
+/// (`ENAMETOOLONG`) while `relative` is not, `git`, which names the path
+/// from the root of the work tree, reaches what the program cannot: the
+/// path is refused, unless a leading directory short enough to look at is
+/// missing or is a file. Then the path is as absent as that makes it, and
+/// what is given instead is a short path that is so in the same way.
 fn in_tree(root: &Path, relative: &[u8]) -> Result<PathBuf> {
     let path = root.join(byte_path(relative)?);
-    if path.as_os_str().len() >= PATH_MAX && relative.len() < PATH_MAX {
-        return unsupported(format!(
-            "a path of the work tree longer from the root of the file system than the system \
-             takes ({} bytes, {PATH_MAX} at most), which `git` reads from the root of the work \
-             tree: {}",
-            path.as_os_str().len(),
-            String::from_utf8_lossy(relative)
-        ));
+    if path.as_os_str().len() < PATH_MAX || relative.len() >= PATH_MAX {
+        return Ok(path);
     }
-    Ok(path)
+    for (at, byte) in relative.iter().enumerate() {
+        if *byte != b'/' {
+            continue;
+        }
+        let leading = root.join(byte_path(&relative[..at])?);
+        // Room for the `/.` of a file that stands where a directory would.
+        if leading.as_os_str().len() + 2 >= PATH_MAX {
+            break;
+        }
+        match leading.symlink_metadata() {
+            Ok(found) if found.is_dir() => {}
+            // `ENOTDIR`, as below a file.
+            Ok(found) if found.is_file() => return Ok(leading.join(".")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(leading),
+            _ => break,
+        }
+    }
+    too_long(&path, relative)
+}
+
+/// [`in_tree`] for a path to be written, whose leading directories may be
+/// made: refused whenever the whole path is longer than the system takes
+/// while `relative` is not.
+fn written_in_tree(root: &Path, relative: &[u8]) -> Result<PathBuf> {
+    let path = root.join(byte_path(relative)?);
+    if path.as_os_str().len() < PATH_MAX || relative.len() >= PATH_MAX {
+        return Ok(path);
+    }
+    too_long(&path, relative)
+}
+
+fn too_long(path: &Path, relative: &[u8]) -> Result<PathBuf> {
+    unsupported(format!(
+        "a path of the work tree longer from the root of the file system than the system takes \
+         ({} bytes, {PATH_MAX} at most), which `git` reaches from the root of the work tree: {}",
+        path.as_os_str().len(),
+        String::from_utf8_lossy(relative)
+    ))
 }
 
 #[cfg(unix)]
