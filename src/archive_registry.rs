@@ -52,7 +52,7 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
 /// stays.
 fn remote_oid(repo: &GitRepo, git: &GitConfig, reference: &str) -> Result<Option<String>> {
     validate_remote(repo, &git.remote)?;
-    let listing = repo.remote_refs_with_shared(None, &git.remote, &git.branch, &[reference])?;
+    let listing = repo.remote_refs_with_shared(&git.remote, &git.branch, &[reference])?;
     let mut found = None;
     for row in GitRepo::ref_rows(&listing.rows, "invalid archive coordination ref response") {
         let (oid, name) = row?;

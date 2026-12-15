@@ -34,6 +34,20 @@ The [user guide](guide.md) explains how the commands form one workflow.
   `task path` or `task list --paths`. Use global `--format json` or set
   `WORKSPACE_MGR_FORMAT=json` for stable structured output.
 - Errors exit with status 2 and start with `workspace-mgr:`.
+- Every read from the Git remote has a time limit. A ref listing that has not
+  finished after 60 seconds, or a fetch during which Git has reported no
+  progress for 60 seconds, is stopped, and the error says `git ls-remote was
+  stopped after 60 s without finishing` or `git fetch was stopped after 60 s
+  without progress`, what Git wrote to its error output, and `The Git
+  remote did not answer in time; retry when it can be reached.` A large
+  fetch that keeps receiving is not stopped. `refresh`, `plan`, and
+  `publish` change nothing before their first read, so they can simply be
+  run again. The cleanup under `refresh` repeats its reads itself (see
+  [`workspace-mgr refresh`](#workspace-mgr-refresh)). A fetch sets
+  `fetch.unpackLimit` to 1 for itself, so that Git reports its progress and
+  keeps every pack it receives as a pack; the user's transport, proxy, and
+  credential settings apply as before, and a credential, passphrase, or
+  host-key prompt counts toward the limits.
 - The offline discovery commands `task list`, `task path`, and `task show`,
   help output, and argument errors skip the update check. Other invocations,
   including `--version`, perform a best-effort cached update check. A newer
@@ -1613,15 +1627,14 @@ requires every row to equal the verified ones, reads the registry again, has
 the Git remote confirm the binding and the shared branch, and finally lists
 the source prefix. A fetch or ref listing that cannot reach the Git remote is
 repeated up to three times with backoff. A ref listing that has not finished
-after 60 seconds, or a fetch that has not finished after 10 minutes, is
-stopped and counts as such a failure, so a remote that never answers holds a
-question for four attempts and about 9 seconds of backoff: a little over 4
-minutes for a ref listing, a little over 40 minutes for a fetch. Once an
-answer takes more than 10 seconds, a line on stderr says that cleanup is
-waiting for the Git remote. The ref listing that checks the binding of a
-retained archive destination, in cleanup and in the archive command, is
-stopped after 60 seconds too, and is the exception: it is asked once and its
-failure is not repeated.
+after 60 seconds, or a fetch during which Git has reported no progress for 60
+seconds, is stopped and counts as such a failure, so a remote that never
+answers holds a question for four attempts and about 9 seconds of backoff: a
+little over 4 minutes. Once an answer takes more than 10 seconds, a line on
+stderr says that cleanup is waiting for the Git remote. The ref listing that
+checks the binding of a retained archive destination, in cleanup and in the
+archive command, is the exception: it is asked once and its failure is not
+repeated.
 
 A stopped Git command is asked to end and killed 2 seconds later if it is
 still running; nothing it wrote is used. The limit includes any credential,

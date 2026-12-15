@@ -1560,11 +1560,7 @@ pub(crate) fn verify_retained_destination_binding(
     let expected = crate::archive_git_control::object_ids(&repo.root, &body, false)?;
     let reference = crate::archive_registry::binding_ref(receipt)?;
     let observed = repo
-        .remote_refs(
-            Some(crate::purge_run::listing_limit()),
-            remote,
-            &[&reference],
-        )
+        .remote_refs(remote, &[&reference])
         .map_err(Error::remote_unreachable)?;
     if observed != format!("{}\t{reference}\n", expected.commit)
         && observed != format!("{}\t{reference}\n", expected.legacy_blob)
@@ -1649,7 +1645,7 @@ fn fetch_current_remote_tips(repo: &GitRepo, remote: &str, branch: &str) -> Resu
     );
     let heads = format!("+refs/heads/*:{namespace}/heads/*");
     let tags = format!("+refs/tags/*:{namespace}/tags/*");
-    repo.fetch_mirror(None, remote, &[&heads, &tags])?;
+    repo.fetch_mirror(remote, &[&heads, &tags])?;
     let mirrored = repo.refs_under(&namespace, true)?;
     let shared = format!("{namespace}/heads/{branch}");
     if !mirrored.iter().any(|entry| entry.name == shared) {

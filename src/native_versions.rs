@@ -771,7 +771,6 @@ fn destination_binding_snapshot(
     // An answer without the shared branch would show no claim at all.
     let shared = crate::config::Config::load(repo)?.git.branch;
     let observed = repo.remote_refs_with_shared(
-        None,
         remote,
         &shared,
         &["refs/tags/workspace-mgr/archive-registry/*"],
@@ -825,19 +824,16 @@ fn bound_destination_receipts(
         crate::hex::encode_lower(Sha256::digest(fetch.stdout.as_bytes()))
     );
     let refspec = format!("+refs/tags/workspace-mgr/archive-registry/*:{namespace}/*");
-    let fetch_claims = |limit| repo.fetch_mirror(limit, remote, &[&refspec]);
+    let fetch_claims = || repo.fetch_mirror(remote, &[&refspec]);
     let list_claims = || repo.refs_under(&namespace, false);
     // Groups of one run discover the claims at the same time. Their fetches
     // write the same local refs, and Git fails a fetch that finds a ref
     // locked by another instead of waiting for it.
     let listing = match run {
-        // A cleanup run stops a fetch that hangs and repeats it.
-        Some(run) => run.protection_refs(
-            || fetch_claims(Some(crate::purge_run::fetch_limit())),
-            list_claims,
-        )?,
+        // A cleanup run repeats a fetch that failed or was stopped.
+        Some(run) => run.protection_refs(fetch_claims, list_claims)?,
         None => {
-            fetch_claims(None)?;
+            fetch_claims()?;
             list_claims()?
         }
     };

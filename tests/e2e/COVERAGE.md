@@ -51,8 +51,9 @@ all against listeners on 127.0.0.1 and stand-in scripts for `ssh`.
 a refused port, a peer that closes, answers with something else or says
 nothing, HTTP answers 401 (with and without a credential helper), 403, 404,
 500, an HTML page and a damaged listing, a path that does not exist, and a
-failing or hanging `ssh`, and pins the class each gives, the time limits, and
-the state a stopped fetch leaves. Tests of the callers in `purge_run.rs`,
+failing or hanging `ssh`, and pins the class each gives, the time limits, a
+fetch that keeps receiving past a shorter limit, and the state a stopped fetch
+leaves. Tests of the callers in `purge_run.rs`,
 `s3_purge.rs`, `native_versions_tests.rs`, `native_archive_tests.rs`,
 `branch_cleanup.rs`, `archive.rs`, `archive_registry.rs`,
 `archive_reservation.rs`, `discard.rs` and `task_rename_tests.rs` pin what
@@ -68,15 +69,16 @@ answer that is no pkt-line, HTTP 404, 401 without a credential helper, 500,
 an HTML page, an https peer that closes, an `ssh` that refuses the key, an
 `ssh` that refuses the host key, and a path that does not exist) end with
 exit status 2 and Git's own sentence and leave the checkout and the remote
-unchanged, and `refresh` alone waits for a silent remote without a time
-limit. HTTP 403, a credential helper whose password is refused, a damaged
+unchanged, and against a silent remote all three are stopped at the time
+limit, which a test build lowers to 2 seconds, and change nothing. HTTP 403,
+a credential helper whose password is refused, a damaged
 listing and a hanging `ssh` are run at the helpers only. Pinned nowhere: a
 certificate that is not trusted, a name that does not resolve, a connection
 attempt that is never answered, a real `ssh` or `sshd`, a real credential
-helper or keychain, a proxy, a failure after a push has begun, and the time
-limits of a cleanup run at the level of the binary (they are 60 and 600
-seconds and can be shortened only inside the crate, where `src/purge_run.rs`
-tests them).
+helper or keychain, a proxy, a failure after a push has begun, a remote that
+answers so slowly that it reaches a limit without stalling, and the repeats of
+a cleanup run at the level of the binary (`src/purge_run.rs` tests them inside
+the crate).
 
 ## Deliberate external boundaries
 

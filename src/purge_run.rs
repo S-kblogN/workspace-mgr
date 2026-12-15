@@ -19,60 +19,35 @@ use sha2::{Digest, Sha256};
 use crate::archive_git_control::ControlOids;
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::git::GitRepo;
+use crate::git::{GitRepo, fetch_bound, listing_bound};
 use crate::hex::encode_lower;
 use crate::native_s3::S3Client;
+use crate::process::Bound;
 
 /// Every archive registry binding is a tag below this namespace.
 pub(crate) const BINDING_NAMESPACE: &str = "refs/tags/workspace-mgr/archive-registry/";
 /// Repeats of a Git network call (fetch, ls-remote) that Git could not
-/// complete. Failing to reach the remote says nothing about its refs.
+/// complete or that was stopped at its bound. Failing to reach the remote
+/// says nothing about its refs. Each attempt is bounded as every read from
+/// a remote is (`GitRepo::remote_refs_with_shared`, `GitRepo::fetch_branch`):
+/// while it waits, every group that needs the same answer waits too.
 const GIT_NETWORK_RETRIES: usize = 3;
-/// How long one ref listing may take before it is stopped. A listing of a
-/// cleanup run takes a few seconds; a connection that hangs otherwise returns
-/// only when the operating system gives up on it, while every group that
-/// needs the same answer waits.
-const GIT_LISTING_LIMIT: Duration = Duration::from_secs(60);
-/// How long one fetch may take before it is stopped. A fetch that has much to
-/// transfer can run for minutes, and one that is stopped starts again from
-/// nothing, so its limit only ends a connection that hangs.
-const GIT_FETCH_LIMIT: Duration = Duration::from_secs(600);
 /// How long a question to the remote may go unanswered before the run says
 /// that it is waiting.
 const GIT_NETWORK_NOTICE: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 thread_local! {
-    /// (listing limit, fetch limit, notice) for the network calls this
-    /// thread makes.
-    static TEST_NETWORK_TIMES: std::cell::Cell<(Duration, Duration, Duration)> = const {
-        std::cell::Cell::new((GIT_LISTING_LIMIT, GIT_FETCH_LIMIT, GIT_NETWORK_NOTICE))
+    /// The notice time of the network calls this thread makes.
+    static TEST_NETWORK_NOTICE: std::cell::Cell<Duration> = const {
+        std::cell::Cell::new(GIT_NETWORK_NOTICE)
     };
-}
-
-/// The time limit of one ref listing (`git ls-remote`) of cleanup, and of
-/// the one that confirms the binding of a retained archive destination.
-pub(crate) fn listing_limit() -> Duration {
-    if cfg!(test) {
-        #[cfg(test)]
-        return TEST_NETWORK_TIMES.get().0;
-    }
-    GIT_LISTING_LIMIT
-}
-
-/// The time limit of one fetch of a cleanup run.
-pub(crate) fn fetch_limit() -> Duration {
-    if cfg!(test) {
-        #[cfg(test)]
-        return TEST_NETWORK_TIMES.get().1;
-    }
-    GIT_FETCH_LIMIT
 }
 
 fn network_notice() -> Duration {
     if cfg!(test) {
         #[cfg(test)]
-        return TEST_NETWORK_TIMES.get().2;
+        return TEST_NETWORK_NOTICE.get();
     }
     GIT_NETWORK_NOTICE
 }
@@ -200,19 +175,18 @@ impl PurgeRun {
     }
 
     /// One question to the remote, `question` being what the run is waiting
-    /// for and `limit` the time `call` gives one attempt. A call that Git
-    /// could not complete, that was stopped at its time limit, or whose
-    /// output did not end is repeated, and so is a listing answered without
-    /// the shared branch ([`crate::git::no_shared_branch`]). A fetch that
-    /// could not lock a local ref is not: the remote answered, and the lock
-    /// is still there when the fetch is repeated. The question is asked
-    /// under a lock of the run, so the groups that wait for the lock wait
-    /// for this answer too: one line, once per question, says so when it
-    /// takes long.
+    /// for and `bound` what stops one attempt of `call`. A call that Git
+    /// could not complete, that was stopped at its bound, or whose output did
+    /// not end is repeated, and so is a listing answered without the shared
+    /// branch ([`crate::git::no_shared_branch`]). A fetch that could not
+    /// lock a local ref is not: the remote answered, and the lock is still
+    /// there when the fetch is repeated. The question is asked under a lock
+    /// of the run, so the groups that wait for the lock wait for this answer
+    /// too: one line, once per question, says so when it takes long.
     fn network<T>(
         &self,
         question: &str,
-        limit: Duration,
+        bound: Bound,
         mut call: impl FnMut() -> Result<T>,
     ) -> Result<T> {
         let notice = network_notice();
@@ -222,10 +196,9 @@ impl PurgeRun {
                 if waiting.recv_timeout(notice) == Err(RecvTimeoutError::Timeout) {
                     self.notices.fetch_add(1, Ordering::SeqCst);
                     eprintln!(
-                        "workspace-mgr: S3 cleanup: still waiting for Git remote {:?} to answer {question} after {} s; an attempt is stopped after {} s and repeated up to {GIT_NETWORK_RETRIES} times",
+                        "workspace-mgr: S3 cleanup: still waiting for Git remote {:?} to answer {question} after {} s; an attempt is stopped {bound} and repeated up to {GIT_NETWORK_RETRIES} times",
                         self.remote,
                         notice.as_secs(),
-                        limit.as_secs(),
                     );
                 }
             });
@@ -260,8 +233,8 @@ impl PurgeRun {
     /// them, one caller at a time. Every caller still gets its own fetch and
     /// listing; only two fetches that write the same local refs never run
     /// together, because Git fails the one that finds a ref locked. A fetch
-    /// that cannot reach the remote is repeated like every other network
-    /// call of the run, so `fetch` must not outlast [`fetch_limit`].
+    /// that cannot reach the remote, or that is stopped at the bound of
+    /// every fetch, is repeated like every other network call of the run.
     pub(crate) fn protection_refs<T>(
         &self,
         fetch: impl FnMut() -> Result<()>,
@@ -270,7 +243,7 @@ impl PurgeRun {
         let _one_at_a_time = lock(&self.protection);
         self.network(
             "a fetch of the archive registry bindings",
-            fetch_limit(),
+            fetch_bound(),
             fetch,
         )?;
         list()
@@ -295,9 +268,8 @@ impl PurgeRun {
         }
         let bindings = format!("{BINDING_NAMESPACE}*");
         self.listings.fetch_add(1, Ordering::SeqCst);
-        let limit = listing_limit();
-        let listing = self.network("a listing of its refs", limit, || {
-            repo.remote_refs_with_shared(Some(limit), &self.remote, &self.branch, &[&bindings])
+        let listing = self.network("a listing of its refs", listing_bound(), || {
+            repo.remote_refs_with_shared(&self.remote, &self.branch, &[&bindings])
         })?;
         let mut refs = RemoteRefs::from([(self.branch_ref(), listing.tip)]);
         for row in GitRepo::ref_rows(&listing.rows, "invalid archive coordination ref response") {
@@ -377,9 +349,8 @@ impl PurgeRun {
     }
 
     fn fetch_base(&self, repo: &GitRepo) -> Result<String> {
-        let limit = fetch_limit();
-        self.network("a fetch of the shared branch", limit, || {
-            repo.fetch_branch_within(Some(limit), &self.remote, &self.branch)
+        self.network("a fetch of the shared branch", fetch_bound(), || {
+            repo.fetch_branch(&self.remote, &self.branch)
         })
     }
 
@@ -665,32 +636,38 @@ pub(crate) mod tests {
     }
 
     /// Shortens, for the calls of this thread, the limit of a ref listing,
-    /// the limit of a fetch, and the time after which a run says that it is
-    /// waiting.
+    /// the time a fetch may go without progress, and the time after which a
+    /// run says that it is waiting.
     pub(crate) fn set_network_times(listing: Duration, fetch: Duration, notice: Duration) {
-        TEST_NETWORK_TIMES.set((listing, fetch, notice));
+        crate::git::set_network_limits(listing, fetch);
+        TEST_NETWORK_NOTICE.set(notice);
     }
 
-    /// The times no answer of a fixture remote exceeds, however loaded the
-    /// machine is.
+    /// The times of a real run, which no answer of a fixture remote
+    /// exceeds, however loaded the machine is.
     pub(crate) fn reset_network_times() {
-        set_network_times(GIT_LISTING_LIMIT, GIT_FETCH_LIMIT, GIT_NETWORK_NOTICE);
+        crate::git::reset_network_limits();
+        TEST_NETWORK_NOTICE.set(GIT_NETWORK_NOTICE);
     }
 
     /// Attempts of one question to a remote that never answers.
     pub(crate) const ATTEMPTS: usize = GIT_NETWORK_RETRIES + 1;
 
     #[test]
-    fn listings_and_fetches_have_their_own_limits() {
-        assert_eq!(listing_limit(), Duration::from_secs(60));
-        assert_eq!(fetch_limit(), Duration::from_secs(600));
+    fn a_run_says_that_it_waits_and_how_an_attempt_ends() {
+        assert_eq!(network_notice(), Duration::from_secs(10));
+        assert_eq!(
+            format!("{}", listing_bound()),
+            "after 60 s without finishing"
+        );
+        assert_eq!(format!("{}", fetch_bound()), "after 60 s without progress");
     }
 
     #[test]
     fn remote_that_never_answers_is_stopped_at_the_limit_and_fails_as_unreachable() {
         let (temp, repo, log) = fixture();
         let hung = hang_round_trips(&repo, temp.path());
-        // A fetch gets its own, longer limit.
+        // A fetch has its own bound: a silent remote reaches it later.
         set_network_times(
             Duration::from_secs(1),
             Duration::from_secs(2),
@@ -715,19 +692,7 @@ pub(crate) mod tests {
                 2,
                 Box::new(|| {
                     run.protection_refs(
-                        || {
-                            repo.run_within(
-                                fetch_limit(),
-                                [
-                                    "fetch",
-                                    "--quiet",
-                                    "--no-write-fetch-head",
-                                    "origin",
-                                    "main",
-                                ],
-                            )
-                            .map(drop)
-                        },
+                        || repo.fetch_objects("origin", "refs/heads/main"),
                         || -> Result<()> { panic!("nothing was fetched") },
                     )
                 }),
@@ -743,8 +708,20 @@ pub(crate) mod tests {
             assert!(elapsed >= Duration::from_secs(limit), "{elapsed:?}");
             assert!(error.is_transient(), "{error}");
             let error = error.to_string();
+            let without = match subcommand {
+                "fetch" => "progress",
+                _ => "finishing",
+            };
             assert!(
-                error.starts_with(&format!("git {subcommand} was stopped after {limit} s")),
+                error.starts_with(&format!(
+                    "git {subcommand} was stopped after {limit} s without {without}: "
+                )),
+                "{error}"
+            );
+            assert!(
+                error.ends_with(
+                    "The Git remote did not answer in time; retry when it can be reached."
+                ),
                 "{error}"
             );
             // Every attempt reached the remote, and the run said once per
