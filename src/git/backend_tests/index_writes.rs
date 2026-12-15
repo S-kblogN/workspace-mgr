@@ -1031,6 +1031,81 @@ pub(super) fn same_or_refused<T: PartialEq + Debug>(
     false
 }
 
+/// [`same_or_refused`] for what `git diff --cached --check` reports of the
+/// files `new` staged, held to `git` as [`checked_as_git_checks`] holds it.
+fn checked_or_refused(
+    repo: &GitRepo,
+    new: &[(&str, Vec<u8>, Vec<u8>)],
+    check: impl Fn(&dyn Queries) -> Result<String>,
+) -> bool {
+    let own = agree(repo, Expect::Own, &check);
+    if let Err(error) = &own
+        && error.contains(UNSUPPORTED)
+    {
+        eprintln!("refused: {error}");
+        return true;
+    }
+    let _ = checked_as_git_checks(repo, new, check);
+    false
+}
+
+/// What `git diff --cached --check` reports of the files `new` staged, as
+/// the program reports it, held to what the `git` of this machine reports.
+/// Git 2.56 takes a run of `<` or `>` for a conflict marker only where a
+/// space follows it, as Git writes its conflicts; earlier releases take one
+/// that any whitespace follows, a line feed among them, and so does the
+/// program. From 2.56 on, `git` is held to the program's report without
+/// such markers.
+fn checked_as_git_checks(
+    repo: &GitRepo,
+    new: &[(&str, Vec<u8>, Vec<u8>)],
+    check: impl Fn(&dyn Queries) -> Result<String>,
+) -> std::result::Result<String, String> {
+    if !git_at_least(2, 56) {
+        return agree(repo, Expect::Same, check);
+    }
+    let found = agree(repo, Expect::Own, &check);
+    let git = check(&Oracle(repo)).map_err(|error| untraced(&error.to_string()));
+    if found.is_ok() || git.is_ok() {
+        let held = found
+            .clone()
+            .map(|report| without_markers_git_passes_over(&report, new));
+        assert_eq!(
+            held,
+            git,
+            "the program, without the markers Git 2.56 passes over, and git disagree at {}",
+            repo.root.display()
+        );
+    }
+    found
+}
+
+/// `report` without the conflict markers Git 2.56 passes over: a run of `<`
+/// or `>` that a character other than a space follows.
+fn without_markers_git_passes_over(report: &str, new: &[(&str, Vec<u8>, Vec<u8>)]) -> String {
+    let passed_over = |line: &str| {
+        let Some(place) = line.strip_suffix(": leftover conflict marker\n") else {
+            return false;
+        };
+        let (path, number) = place.rsplit_once(':').unwrap();
+        let number: usize = number.parse().unwrap();
+        let (_, _, content) = new
+            .iter()
+            .find(|(_, name, _)| name.as_slice() == path.as_bytes())
+            .unwrap_or_else(|| panic!("{path} is not staged"));
+        let marker = content
+            .split_inclusive(|byte| *byte == b'\n')
+            .nth(number - 1)
+            .unwrap();
+        let after = marker.iter().position(|byte| *byte != marker[0]);
+        matches!(marker[0], b'<' | b'>') && after.is_some_and(|at| marker[at] != b' ')
+    };
+    report
+        .split_inclusive('\n')
+        .filter(|line| !passed_over(line))
+        .collect()
+}
+
 /// What `git diff --cached --check` reports: whitespace errors of every
 /// rule, conflict markers, blank lines at the end, lines without a line
 /// feed, binary files passed over, the rules of attributes and of the
@@ -1149,7 +1224,7 @@ fn whitespace_is_checked_as_git_checks_it() {
             bench.settings(&extra);
             for in_work_tree in [false, true] {
                 bench.attributes(in_work_tree.then_some(attributes));
-                if same_or_refused(&repo, check) {
+                if checked_or_refused(&repo, &new, check) {
                     refused.push((number, "check", in_work_tree));
                 }
                 if same_or_refused(&repo, added) {
@@ -1170,7 +1245,7 @@ fn whitespace_is_checked_as_git_checks_it() {
         let expected: Vec<(usize, &str, bool)> = expected.into_iter().flatten().flatten().collect();
         assert_eq!(refused, expected, "{format}");
         bench.settings(&[]);
-        let report = agree(&repo, Expect::Same, check).unwrap();
+        let report = checked_as_git_checks(&repo, &new, check).unwrap();
         for found in [
             "renamed.txt:21: trailing whitespace.",
             "conflict.txt:2: leftover conflict marker",
@@ -1505,7 +1580,7 @@ fn random_changes_are_checked_and_renamed_as_git_does() {
             let repo = &bench.repo;
             let check = |side: &dyn Queries| side.staged_check(index, &base_tree);
             let added = |side: &dyn Queries| side.added_paths(index, &base_tree);
-            refused += usize::from(same_or_refused(repo, check));
+            refused += usize::from(checked_or_refused(repo, &new, check));
             refused += usize::from(same_or_refused(repo, added));
             if agree(repo, Expect::Own, check).is_ok_and(|report| !report.is_empty()) {
                 reported += 1;
