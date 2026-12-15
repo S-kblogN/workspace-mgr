@@ -1071,14 +1071,17 @@ fn verify_reservation_within(
         return Ok(());
     }
     // Failing to reach the remote says nothing about the claim, so the read is
-    // repeated; an answer that differs from the claim is final.
+    // repeated, whether Git failed or was stopped at the limit of a listing;
+    // an answer that differs from the claim is final.
     let asked = (Instant::now(), SystemTime::now());
     CLAIM_SEEN.set(None);
     let mut unanswered = 0;
     let claim = loop {
         match repo.remote_refs_bytes(remote, &[&reference]) {
             Ok(claim) => break claim,
-            Err(Error::Command { .. }) if unanswered < CLAIM_READ_RETRIES => {
+            Err(Error::Command { .. } | Error::Stopped { .. } | Error::Unfinished { .. })
+                if unanswered < CLAIM_READ_RETRIES =>
+            {
                 unanswered += 1;
                 thread::sleep(crate::native_s3::retry_delay(
                     unanswered,

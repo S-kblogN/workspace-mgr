@@ -3,7 +3,8 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -366,18 +367,130 @@ const OUTPUT_END: Duration = Duration::from_secs(5);
 /// How long a child that was asked to end may take before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
-type Drained = mpsc::Receiver<std::io::Result<Vec<u8>>>;
+/// What ends a command that talks to a remote before it has finished, for
+/// [`run_within`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// It is stopped when it has not finished within this time.
+    Total(Duration),
+    /// It is stopped when it has written nothing, to either of its outputs,
+    /// for this long. A command that reports its progress as it works runs
+    /// for as long as it keeps reporting.
+    Quiet(Duration),
+}
 
-/// Reads a pipe to its end on a thread of its own, and hands over either
-/// everything or the read error. The thread outlives the caller when another
-/// process still holds the pipe's other end.
-fn drain(mut pipe: impl Read + Send + 'static) -> Drained {
-    let (send, receive) = mpsc::channel();
+impl Bound {
+    /// The time left before the bound is reached by a child that has done
+    /// what `activity` says.
+    fn left(self, activity: &Activity) -> Duration {
+        match self {
+            Self::Total(limit) => limit.saturating_sub(activity.started.elapsed()),
+            Self::Quiet(limit) => limit.saturating_sub(activity.quiet()),
+        }
+    }
+}
+
+/// "after 60 s without finishing", "after 60 s without progress".
+impl std::fmt::Display for Bound {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (limit, without) = match self {
+            Self::Total(limit) => (limit, "finishing"),
+            Self::Quiet(limit) => (limit, "progress"),
+        };
+        match limit.subsec_millis() {
+            0 => write!(formatter, "after {} s without {without}", limit.as_secs()),
+            _ => write!(
+                formatter,
+                "after {:.1} s without {without}",
+                limit.as_secs_f64()
+            ),
+        }
+    }
+}
+
+/// When a child last wrote to either of its outputs.
+struct Activity {
+    started: Instant,
+    /// Nanoseconds from `started` to the end of the last read that brought
+    /// bytes; 0 while nothing has come.
+    last: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: Instant::now(),
+            last: AtomicU64::new(0),
+        })
+    }
+
+    fn wrote(&self) {
+        let now = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// How long the child has written nothing.
+    fn quiet(&self) -> Duration {
+        let last = Duration::from_nanos(self.last.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+}
+
+/// One output of a child, read to its end on a thread of its own. What has
+/// arrived can be looked at before the end. The thread outlives the caller
+/// when another process still holds the pipe's other end.
+struct Collected {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    ended: mpsc::Receiver<std::io::Result<()>>,
+}
+
+fn collect(mut pipe: impl Read + Send + 'static, activity: Arc<Activity>) -> Collected {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let (send, ended) = mpsc::channel();
+    let kept = Arc::clone(&bytes);
     std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = send.send(pipe.read_to_end(&mut buffer).map(|_| buffer));
+        let mut chunk = vec![0_u8; 16 * 1024];
+        let read = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(count) => {
+                    held(&kept).extend_from_slice(&chunk[..count]);
+                    activity.wrote();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        let _ = send.send(read);
     });
-    receive
+    Collected { bytes, ended }
+}
+
+fn held(bytes: &Mutex<Vec<u8>>) -> MutexGuard<'_, Vec<u8>> {
+    // Bytes are only ever appended whole, so a panic leaves nothing half
+    // written.
+    bytes.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Collected {
+    /// The whole output once it has ended, waiting until `deadline` at
+    /// most; `None` when it has not ended by then, or its reader is gone
+    /// without saying.
+    fn ended_by(&self, deadline: Instant) -> Option<std::io::Result<Vec<u8>>> {
+        match self
+            .ended
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(Ok(())) => Some(Ok(std::mem::take(&mut *held(&self.bytes)))),
+            Ok(Err(source)) => Some(Err(source)),
+            Err(_) => None,
+        }
+    }
+
+    /// What has arrived so far.
+    fn so_far(&self) -> Vec<u8> {
+        held(&self.bytes).clone()
+    }
 }
 
 /// Ends a child that is still running, and reaps it. On Unix it is first
@@ -410,27 +523,29 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Runs a command that must exit with success within `limit`. `name` is what
-/// the failure calls it.
+/// Runs a command that talks to a remote and must exit with success before
+/// `bound` is reached. `name` is what the failure calls it.
 ///
-/// A child still running when the limit ends is stopped and reaped (see
-/// [`stop`]), and the call fails with [`Error::Stopped`] whatever the child
-/// had written or did while it ended. Standard input is inherited, so a
-/// command that asks on the terminal can be answered within the limit.
+/// A child still running when the bound is reached is stopped and reaped
+/// (see [`stop`]), and the call fails with [`Error::Stopped`] whatever the
+/// child had written or did while it ended; the failure shows what it had
+/// said on standard error. Standard input is inherited, so a command that
+/// asks on the terminal can be answered before the bound is reached.
 ///
 /// Both outputs are read on detached threads, so neither pipe can fill up,
 /// and a process the child started that survives it and keeps a pipe open
 /// (Git's `ssh`) cannot hold this call: once the child is gone, both outputs
-/// together get the rest of the limit, at most [`OUTPUT_END`], to end. Output
-/// that has not ended, or that could not be read to its end, is never
+/// together get what is left of the bound, at most [`OUTPUT_END`], to end.
+/// Output that has not ended, or that could not be read to its end, is never
 /// returned: the call fails with [`Error::Unfinished`] or the read error.
+/// What a failure quotes from standard error is [`settled`].
 pub fn run_within<I, S>(
     program: &str,
     args: I,
     cwd: &Path,
-    limit: Duration,
+    bound: Bound,
     name: &str,
-) -> Result<CommandOutput>
+) -> Result<ByteOutput>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -459,26 +574,29 @@ where
         stop(&mut child);
         return Err(Error::message("child output was not available"));
     };
-    let (stdout, stderr) = (drain(stdout), drain(stderr));
-    let started = Instant::now();
+    let activity = Activity::new();
+    let stdout = collect(stdout, Arc::clone(&activity));
+    let stderr = collect(stderr, Arc::clone(&activity));
     let mut pause = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < limit => {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(20));
-            }
             Ok(None) => {
+                let left = bound.left(&activity);
+                if !left.is_zero() {
+                    std::thread::sleep(pause.min(left));
+                    pause = (pause * 2).min(Duration::from_millis(20));
+                    continue;
+                }
                 stop(&mut child);
-                let said = match stderr.recv_timeout(OUTPUT_GRACE) {
-                    Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-                    _ => String::new(),
+                let said = match stderr.ended_by(Instant::now() + OUTPUT_GRACE) {
+                    Some(Ok(bytes)) => bytes,
+                    _ => stderr.so_far(),
                 };
                 return Err(Error::Stopped {
                     command: name.to_owned(),
-                    seconds: limit.as_secs(),
-                    detail: diagnostic(&said, "no diagnostic output"),
+                    bound,
+                    detail: diagnostic(&settled(&said), "no diagnostic output"),
                 });
             }
             Err(source) => {
@@ -490,9 +608,7 @@ where
             }
         }
     };
-    let wait = limit
-        .saturating_sub(started.elapsed())
-        .clamp(OUTPUT_GRACE, OUTPUT_END);
+    let wait = bound.left(&activity).clamp(OUTPUT_GRACE, OUTPUT_END);
     let exited = Exited {
         program,
         name,
@@ -502,7 +618,7 @@ where
     exited.answer(Instant::now() + wait, &stdout, &stderr)
 }
 
-/// A child that exited by itself within its limit.
+/// A child that exited by itself before its bound was reached.
 struct Exited<'a> {
     program: &'a str,
     name: &'a str,
@@ -516,37 +632,31 @@ impl Exited<'_> {
     fn answer(
         &self,
         deadline: Instant,
-        stdout: &Drained,
-        stderr: &Drained,
-    ) -> Result<CommandOutput> {
-        let within = |output: &Drained| {
-            output
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .ok()
-        };
-        let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+        stdout: &Collected,
+        stderr: &Collected,
+    ) -> Result<ByteOutput> {
         let unread = |source| Error::Io {
             path: self.cwd.to_path_buf(),
             source,
         };
-        let (stdout, stderr) = match (within(stdout), within(stderr)) {
-            (Some(stdout), Some(stderr)) => (stdout, stderr),
+        let (stdout, said) = match (stdout.ended_by(deadline), stderr.ended_by(deadline)) {
+            (Some(stdout), Some(said)) => (stdout, said),
             // Output that does not end is held open by a process the child
             // left behind, and is no complete answer.
-            (_, stderr) => {
-                let said = match stderr {
-                    Some(Ok(bytes)) => text(bytes),
-                    _ => String::new(),
+            (_, said) => {
+                let said = match said {
+                    Some(Ok(bytes)) => bytes,
+                    _ => stderr.so_far(),
                 };
                 return Err(Error::Unfinished {
                     command: self.name.to_owned(),
                     status: self.status.to_string(),
-                    detail: diagnostic(&said, "no diagnostic output"),
+                    detail: diagnostic(&settled(&said), "no diagnostic output"),
                 });
             }
         };
-        let stdout = text(stdout.map_err(unread)?);
-        let stderr = text(stderr.map_err(unread)?);
+        let stdout = stdout.map_err(unread)?;
+        let stderr = settled(&said.map_err(unread)?);
         let Some(code) = self.status.code() else {
             return Err(Error::Terminated {
                 command: self.name.to_owned(),
@@ -555,19 +665,47 @@ impl Exited<'_> {
             });
         };
         if code != 0 {
-            let detail = if stderr.trim().is_empty() {
-                stdout.trim()
-            } else {
-                stderr.trim()
+            let printed = String::from_utf8_lossy(&stdout);
+            let detail = match stderr.trim() {
+                "" => printed.trim(),
+                said => said,
             };
             return Err(failure(self.program, code, detail));
         }
-        Ok(CommandOutput {
+        Ok(ByteOutput {
             code,
             stdout,
             stderr,
         })
     }
+}
+
+/// What a terminal shows of `bytes` once they are written: a line that a
+/// progress meter rewrote after carriage returns keeps only its last state,
+/// and the blanks that cleared the rest of a line are dropped. `git fetch
+/// --progress` writes its meters and those of the remote that way, so that a
+/// failure reads as the lines Git left and its sentence.
+fn settled(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut shown = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, end) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        match body
+            .rsplit('\r')
+            .map(str::trim_end)
+            .find(|state| !state.is_empty())
+        {
+            Some(state) => shown.push_str(state),
+            // Nothing but cleared states: no line is left.
+            None if body.contains('\r') => continue,
+            None => {}
+        }
+        shown.push_str(end);
+    }
+    shown
 }
 
 fn diagnostic(stderr: &str, fallback: &str) -> String {
@@ -709,24 +847,24 @@ mod tests {
     fn git_children_run_with_the_pinned_locale() {
         let directory = tempfile::tempdir().unwrap();
         let arguments = ["-c", "alias.wm-env=!env", "wm-env"];
-        let streamed = run("git", arguments, directory.path()).unwrap();
+        let streamed = run("git", arguments, directory.path()).unwrap().stdout;
         let limited = run_within(
             "git",
             arguments,
             directory.path(),
-            Duration::from_secs(60),
+            Bound::Total(Duration::from_secs(60)),
             "git wm-env",
         )
         .unwrap();
+        let limited = String::from_utf8(limited.stdout).unwrap();
         for output in [streamed, limited] {
-            let lines = output.stdout.lines().collect::<Vec<_>>();
-            assert!(lines.contains(&"LC_MESSAGES=C"), "{}", output.stdout);
+            let lines = output.lines().collect::<Vec<_>>();
+            assert!(lines.contains(&"LC_MESSAGES=C"), "{output}");
             assert!(
                 !lines
                     .iter()
                     .any(|line| line.starts_with("LC_ALL=") || line.starts_with("LANGUAGE=")),
-                "{}",
-                output.stdout
+                "{output}"
             );
         }
     }
@@ -1061,7 +1199,7 @@ mod tests {
                         "trap '' TERM; echo $$ > pid; echo waiting >&2; exec sleep 40",
                     ],
                     &root,
-                    Duration::from_secs(1),
+                    Bound::Total(Duration::from_secs(1)),
                     "sh sleeping",
                 )
                 .unwrap_err()
@@ -1071,11 +1209,11 @@ mod tests {
         match &error {
             Error::Stopped {
                 command,
-                seconds,
+                bound,
                 detail,
             } => {
                 assert_eq!(command, "sh sleeping");
-                assert_eq!(*seconds, 1);
+                assert_eq!(*bound, Bound::Total(Duration::from_secs(1)));
                 assert_eq!(detail, "waiting");
             }
             other => panic!("unexpected error: {other}"),
@@ -1103,11 +1241,20 @@ mod tests {
         let started = Instant::now();
         let outcome = within_deadline({
             let root = root.clone();
-            move || run_within("sh", ["-c", script], &root, Duration::from_secs(2), "sh")
+            move || {
+                let bound = Bound::Total(Duration::from_secs(2));
+                run_within("sh", ["-c", script], &root, bound, "sh")
+            }
         });
         let elapsed = started.elapsed();
         assert!(
-            matches!(outcome, Err(Error::Stopped { seconds: 2, .. })),
+            matches!(
+                outcome,
+                Err(Error::Stopped {
+                    bound: Bound::Total(limit),
+                    ..
+                }) if limit == Duration::from_secs(2)
+            ),
             "{outcome:?}"
         );
         assert_eq!(recorded(&root.join("cleaned")), "asked");
@@ -1127,7 +1274,7 @@ mod tests {
                 "sh",
                 ["-c", "sleep 20 & echo answer; echo said >&2; exit 0"],
                 Path::new("."),
-                Duration::from_secs(3),
+                Bound::Total(Duration::from_secs(3)),
                 "sh leaving",
             )
         });
@@ -1160,22 +1307,160 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn output_of_a_finished_child_is_not_waited_for_longer_than_its_cap() {
-        // A fetch may take ten minutes; a process it leaves behind may not.
+        // A fetch may take many minutes; a process it leaves behind may not
+        // hold it for longer than a few seconds once it is done.
+        for bound in [
+            Bound::Total(Duration::from_secs(600)),
+            Bound::Quiet(Duration::from_secs(600)),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().to_path_buf();
+            let started = Instant::now();
+            let outcome = within_deadline({
+                let root = root.clone();
+                move || {
+                    run_within(
+                        "sh",
+                        ["-c", "sleep 20 & echo $! > left; exit 3"],
+                        &root,
+                        bound,
+                        "sh",
+                    )
+                }
+            });
+            let elapsed = started.elapsed();
+            let left = recorded(&root.join("left"));
+            let _ = run_unchecked("kill", [left.as_str()], Path::new("."));
+            assert!(
+                matches!(outcome, Err(Error::Unfinished { .. })),
+                "{outcome:?}"
+            );
+            assert!(elapsed < OUTPUT_END + Duration::from_secs(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_keeps_writing_runs_past_a_quiet_bound() {
+        // A line every 0.2 s for 2.4 s, where a pause of 1 s would stop it.
+        let script =
+            "n=0; while [ $n -lt 12 ]; do echo step $n >&2; sleep 0.2; n=$((n+1)); done; echo done";
         let started = Instant::now();
-        let outcome = within_deadline(|| {
+        let outcome = within_deadline(move || {
             run_within(
                 "sh",
-                ["-c", "sleep 20 & exit 3"],
+                ["-c", script],
                 Path::new("."),
-                Duration::from_secs(600),
-                "sh",
+                Bound::Quiet(Duration::from_secs(1)),
+                "sh writing",
             )
         });
-        assert!(
-            matches!(outcome, Err(Error::Unfinished { .. })),
-            "{outcome:?}"
+        let elapsed = started.elapsed();
+        let output = outcome.unwrap();
+        assert_eq!(output.stdout, b"done\n");
+        assert!(output.stderr.starts_with("step 0\n"), "{}", output.stderr);
+        assert!(elapsed >= Duration::from_millis(2400), "{elapsed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_goes_quiet_is_stopped_once_it_has_said_nothing_for_its_bound() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        // It talks for a second, then falls silent; a sleep it left behind
+        // keeps its error output open, so only what came before is shown.
+        let script = "echo $$ > pid; n=0; while [ $n -lt 5 ]; do printf 'meter %s\\r' $n >&2; sleep 0.2; n=$((n+1)); done; \
+                      printf 'meter done\\n' >&2; sleep 30 & echo $! > left; exec sleep 30";
+        let started = Instant::now();
+        let error = within_deadline({
+            let root = root.clone();
+            move || {
+                run_within(
+                    "sh",
+                    ["-c", script],
+                    &root,
+                    Bound::Quiet(Duration::from_millis(1500)),
+                    "sh talking",
+                )
+                .unwrap_err()
+            }
+        });
+        let elapsed = started.elapsed();
+        let left = recorded(&root.join("left"));
+        let _ = run_unchecked("kill", [left.as_str()], Path::new("."));
+        match &error {
+            Error::Stopped {
+                command,
+                bound,
+                detail,
+            } => {
+                assert_eq!(command, "sh talking");
+                assert_eq!(*bound, Bound::Quiet(Duration::from_millis(1500)));
+                assert_eq!(detail, "meter done");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        // A second of talk and the bound, measured from the last line.
+        assert!(elapsed >= Duration::from_millis(2500), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+        assert!(!exists(&recorded(&root.join("pid"))));
+        assert_eq!(
+            error.to_string(),
+            "sh talking was stopped after 1.5 s without progress: meter done\nThe Git remote did not answer in time; retry when it can be reached."
         );
-        assert!(started.elapsed() < OUTPUT_END + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_bound_says_how_long_and_without_what() {
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            Bound::Total(60 * second).to_string(),
+            "after 60 s without finishing"
+        );
+        assert_eq!(
+            Bound::Quiet(60 * second).to_string(),
+            "after 60 s without progress"
+        );
+        assert_eq!(
+            Bound::Quiet(Duration::from_millis(400)).to_string(),
+            "after 0.4 s without progress"
+        );
+    }
+
+    #[test]
+    fn what_a_meter_rewrote_settles_on_its_last_state() {
+        // As `git fetch --progress` writes to a pipe: the remote's meters
+        // with the blanks that clear a line, then Git's own, then a failure.
+        let written = concat!(
+            "remote: Enumerating objects: 153, done.        \n",
+            "remote: Counting objects:   0% (1/153)        \r",
+            "remote: Counting objects: 100% (153/153), done.        \n",
+            "Receiving objects:   1% (2/153)\r",
+            "remote: Total 153 (delta 0), reused 153 (delta 0)        \n",
+            "Receiving objects:  40% (62/153), 1.00 MiB | 512.00 KiB/s\r",
+            "\n",
+            "fatal: early EOF\n",
+            "fatal: index-pack failed\n",
+            "\r\r   \r\n",
+            "error: last line without an end",
+        );
+        assert_eq!(
+            settled(written.as_bytes()),
+            concat!(
+                "remote: Enumerating objects: 153, done.\n",
+                "remote: Counting objects: 100% (153/153), done.\n",
+                "remote: Total 153 (delta 0), reused 153 (delta 0)\n",
+                "Receiving objects:  40% (62/153), 1.00 MiB | 512.00 KiB/s\n",
+                "fatal: early EOF\n",
+                "fatal: index-pack failed\n",
+                "error: last line without an end",
+            )
+        );
+        // Git's own sentences are left as they are, blank lines included.
+        let locked = "fatal: Unable to create '/r/.git/packed-refs.lock': File exists.\n\nAnother git process seems to be running in this repository\n";
+        assert_eq!(settled(locked.as_bytes()), locked);
+        assert_eq!(settled(b""), "");
+        assert_eq!(settled(b"meter 50%\r"), "meter 50%");
     }
 
     /// Gives `bytes`, then fails as a pipe that could not be read.
@@ -1200,22 +1485,26 @@ mod tests {
 
         // What arrived before the failure ends on a line and reads as a
         // complete, shorter ref listing.
-        let read = drain(Broken(b"1111\trefs/heads/main\n")).recv().unwrap();
+        let drain = |pipe: Box<dyn Read + Send>| collect(pipe, Activity::new());
+        let soon = || Instant::now() + Duration::from_secs(30);
+        let broken = drain(Box::new(Broken(b"1111\trefs/heads/main\n")));
+        let read = broken.ended_by(soon()).unwrap();
         assert_eq!(read.unwrap_err().to_string(), "fixture pipe failed");
+        assert_eq!(broken.so_far(), b"1111\trefs/heads/main\n");
         let exited = Exited {
             program: "git",
             name: "git ls-remote",
             cwd: Path::new("."),
             status: ExitStatus::from_raw(0),
         };
-        let soon = || Instant::now() + Duration::from_secs(30);
-        let whole = || drain(&b"1111\trefs/heads/main\n"[..]);
-        let answer = exited.answer(soon(), &whole(), &drain(&b""[..])).unwrap();
-        assert_eq!(answer.stdout, "1111\trefs/heads/main\n");
+        let whole = || drain(Box::new(&b"1111\trefs/heads/main\n"[..]));
+        let empty = || drain(Box::new(&b""[..]));
+        let answer = exited.answer(soon(), &whole(), &empty()).unwrap();
+        assert_eq!(answer.stdout, b"1111\trefs/heads/main\n");
         for (stdout, stderr) in [
-            (drain(Broken(b"1111\trefs/heads/main\n")), drain(&b""[..])),
-            (whole(), drain(Broken(b"warning\n"))),
-            (drain(Broken(b"")), drain(Broken(b""))),
+            (drain(Box::new(Broken(b"1111\trefs/heads/main\n"))), empty()),
+            (whole(), drain(Box::new(Broken(b"warning\n")))),
+            (drain(Box::new(Broken(b""))), drain(Box::new(Broken(b"")))),
         ] {
             match exited.answer(soon(), &stdout, &stderr) {
                 Err(Error::Io { source, .. }) => {
@@ -1227,8 +1516,12 @@ mod tests {
         // A reader that is gone without a result is no answer either.
         let (gone, lost) = mpsc::channel();
         drop(gone);
+        let lost = Collected {
+            bytes: Arc::new(Mutex::new(b"1111\trefs/heads/main\n".to_vec())),
+            ended: lost,
+        };
         assert!(matches!(
-            exited.answer(soon(), &lost, &drain(&b""[..])),
+            exited.answer(soon(), &lost, &empty()),
             Err(Error::Unfinished { .. })
         ));
     }

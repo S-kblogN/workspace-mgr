@@ -246,9 +246,14 @@ Why every command that talks to a remote runs `git` is under
   ref listings (`remote_branch_oid`, `remote_refs`,
   `remote_refs_with_shared`, `remote_refs_bytes`, `remote_heads`,
   `remote_default_branch`) and fetches (`fetch_branch`,
-  `fetch_branch_objects`, `fetch_objects`, `fetch_mirror`). The scan named
-  above covers `ls-remote` and `fetch` as well. Pushes still pass their
-  argument lists at the call site and are not scanned.
+  `fetch_branch_objects`, `fetch_objects`, `fetch_mirror`). Each sets its
+  own time limit, which no caller chooses: a listing is stopped when it has
+  not finished within 60 seconds, a fetch when Git has reported nothing for
+  60 seconds (see
+  [Time limits of reads from a remote](#time-limits-of-reads-from-a-remote)).
+  The scan named above covers `ls-remote` and `fetch` as well. Pushes still
+  pass their argument lists at the call site, are not scanned and have no
+  limit.
 - A listing whose answer can decide that a ref is absent asks for the
   shared branch in the same request (`remote_refs_with_shared`, which
   lists branches and tags only, and `remote_branch_oid`, which uses it),
@@ -575,14 +580,16 @@ the archive claims), after up to three repeats, and the listing that
 checks a retained archive destination, which is asked once. The ref
 listing of a cleanup run repeats an answer without the shared branch the
 same way. The check of
-an archive reservation repeats a failed command up to three times and
-returns the last failure as it is. Every other call is made once.
+an archive reservation repeats a failed, stopped or unfinished command up
+to three times and returns the last failure as it is. Every other call is
+made once.
 
-Limits exist in four places. A ref listing of a cleanup run and the
-listing that checks a retained archive destination are stopped after 60
-seconds. Inside a cleanup run the fetch of the shared branch and the fetch
-of the archive claims are stopped after 10 minutes. Every other network
-call has no limit and waits for as long as `git` does.
+Every read has a limit since 0.8.22: a ref listing is stopped when it has
+not finished within 60 seconds, a fetch when Git has reported no progress
+for 60 seconds. Until then only the questions of a cleanup run (60 seconds
+for a listing, 10 minutes for a fetch) and the listing that checks a
+retained archive destination had one, and every other call waited for as
+long as `git` did.
 
 So the first requirement comes down to this: an error stays an error, an
 empty answer stays an empty answer, a limit ends the call, and the user
@@ -676,7 +683,9 @@ fourth for http(s).
 
 The tests of this decision pin what `git` does, and some of it is not what
 one would want. All of it stands, except the cases that 0.8.21 made
-refusals, named in the second item.
+refusals, named in the second item, and the reads without a time limit,
+which 0.8.22 bounded (see
+[Time limits of reads from a remote](#time-limits-of-reads-from-a-remote)).
 
 - **An empty HTTP answer is a remote without refs.** Over http(s), an
   answer `200` whose content type is not the smart one and whose body is
@@ -751,18 +760,11 @@ refusals, named in the second item.
   a cleanup run, and the versions only those refs name are no longer
   protected. Neither was seen with a smart server; nothing guards against
   them.
-- **Most network calls have no limit.** Only the questions of a cleanup
-  run have one: its ref listing, its fetch of the shared branch and its
-  fetch of the archive claims. The same fetches outside a run, the fetch
-  of its live branches and tags (below) and every other read from a
-  remote have none.
-  Against a peer that accepts the connection and says nothing, `refresh`
-  runs until the peer goes away
-  (`git::network_tests::without_a_limit_a_silent_peer_is_waited_for_until_it_goes_away`,
-  `refresh_waits_for_a_silent_remote_and_fails_once_it_goes_away`).
-- **The fetch of the live branches and tags of a cleanup run has neither
-  a limit nor a repeat**, unlike the two fetches beside it (read from the
-  code, `fetch_current_remote_tips`).
+- **The fetch of the live branches and tags of a cleanup run is not
+  repeated**, unlike the two fetches beside it. Since 0.8.22 it is stopped
+  at the limit of every fetch; a failed or stopped one stops the run
+  before any group, as before (read from the code,
+  `fetch_current_remote_tips`).
 - **A `git` ended by a signal is not repeated** and is not "no answer". A
   `git://` peer that closes at once ended `git ls-remote` by `SIGPIPE` in 2
   of 30 runs; otherwise it is a failed command
@@ -774,6 +776,116 @@ refusals, named in the second item.
   In 1 of 19 interrupted http fetches of the prototype it left a complete
   pack with a `.keep` file, which a later fetch did not remove. No test
   reproduces that.
+
+### Time limits of reads from a remote
+
+Since 0.8.22 a read from a remote that stops answering ends with an error
+that says so, instead of holding the command. The limit belongs to the
+helper that makes the read, one per operation: no caller chooses it or
+lifts it, and there is no switch.
+
+- **A ref listing has a total limit of 60 seconds** (`LISTING_LIMIT`,
+  `Bound::Total`): `remote_refs`, `remote_refs_bytes`,
+  `remote_refs_with_shared`, `remote_heads`, `remote_default_branch` and
+  `remote_branch_oid`. A listing is one request and one answer the size of
+  the remote's list of refs, so a minute without its end is a remote that
+  does not answer, not a large answer. `ref_rows` only parses a listing.
+- **A fetch has a stall limit of 60 seconds** (`FETCH_QUIET_LIMIT`,
+  `Bound::Quiet`): `fetch_branch`, `fetch_branch_objects`,
+  `fetch_objects` and `fetch_mirror` are stopped once Git has written
+  nothing for 60 seconds, however long they have run, so a large fetch
+  that keeps receiving is never ended for its size; a total limit would
+  end it. The fetch runs with `--progress` instead of `--quiet`, and with
+  `fetch.unpackLimit` set to 1 for the command (`git -c`). With `--quiet`
+  Git still passes on the remote's `remote:` lines while the remote counts
+  and compresses, but prints no meter while it receives the pack. A pack
+  of fewer objects than `fetch.unpackLimit` (100 unless configured) Git
+  unpacks into loose objects, and then it reports nothing on a pipe until
+  the pack is complete, however large its objects are, even with
+  `--progress`; a pack it keeps as a pack it reports about once a second
+  as it arrives. At 1 every pack is kept, as Git keeps a larger one
+  anyway. `--keep` does the same where `git fetch` makes the fetch
+  itself, but over http(s) with a protocol before version 2 the fetch is
+  made by the `fetch-pack` of `git-remote-http`, which reads the setting
+  and not the option (Git 2.54.0: over a path, and over http with
+  protocol versions 0 and 2). What Git prints goes to a pipe, never to the
+  terminal, and appears only in an error: each meter at its last state,
+  without the lines that list the refs Git updated.
+- **Stopping** sends `SIGTERM` to `git` and `SIGKILL` 2 seconds later if
+  it is still there. The error, `Error::Stopped`, reads `git fetch was
+  stopped after 60 s without progress: ` or `git ls-remote was stopped
+  after 60 s without finishing: `, then what Git wrote to its error output
+  (or `no diagnostic output`), then `The Git remote did not answer in
+  time; retry when it can be reached.` A fetch stopped while its pack
+  arrives has moved no ref and leaves at most a `tmp_pack_*` file, which
+  `git gc` removes.
+- **The classes stay apart.** A stopped read is neither a failed command
+  nor an empty answer. It becomes "the remote could not be reached", the
+  transient class, exactly where a failed command does: in a question of a
+  cleanup run and in the listing that checks a retained archive
+  destination. Everywhere else it ends the command with status 2, like any
+  other failure of the remote. A locked ref of the local repository is
+  still never transient.
+- **What is repeated** is what was repeated before:
+  - the questions of a cleanup run (its ref listing, its fetch of the
+    shared branch, its fetch of the archive claims) are asked up to three
+    more times, and stderr says that the run is waiting once an answer
+    takes more than 10 seconds; a remote that never answers holds a
+    question for a little over 4 minutes;
+  - the check of an archive reservation asks its listing up to three more
+    times when it failed, was stopped or did not end (stopped and
+    unfinished since 0.8.22) and returns the last failure as it is;
+  - the listing that checks a retained archive destination and the fetch
+    of the live branches and tags of a cleanup run are asked once;
+  - every other read is made once, by a command the user runs and can run
+    again: `refresh`, `plan`, `publish`, the `task` and `archive` commands,
+    and the cleanup of merged branches after `refresh`, whose failure is a
+    warning beside a successful refresh. A remote that never answers costs
+    such a read a minute. `refresh`, `plan` and `publish` read before they
+    change anything, and a stopped read leaves them unchanged.
+- **The user's transport and credentials are unchanged.** The limits set
+  no environment variable and no setting of the transport or of the
+  credentials: `http.lowSpeedLimit` and `http.lowSpeedTime`,
+  `core.sshCommand`, the ssh client's own timeouts, proxies and credential
+  helpers apply as before, and one of them that ends the read sooner ends
+  it as a failed command. The one setting a fetch overrides,
+  `fetch.unpackLimit`, decides only how a fetched pack is stored.
+- **What counts as silence.** A credential, passphrase or host-key prompt
+  on the terminal writes nothing to the pipe and counts towards either
+  limit, so an ssh agent, keychain or credential helper is recommended.
+  Only `git` is stopped: an `ssh` it started may stay until its own
+  timeout. A remote that computes for more than a minute without
+  reporting progress, a proxy that holds an answer back until it is
+  complete, and automatic maintenance that Git runs in the foreground
+  after a fetch (`maintenance.autoDetach` or `gc.autoDetach` set to
+  `false`) and that reports nothing for a minute are stopped like a remote
+  that stalled; in the last case the fetch itself is done, and the next
+  one finds nothing to bring. Because every fetched pack is kept, `git gc
+  --auto` repacks all packs once more than `gc.autoPackLimit` (50) have
+  gathered, about every 50 fetches that bring something, where loose
+  objects were packed only every few thousand objects; by default that
+  runs in the background.
+- **Tests.** Every helper is stopped at its limit by a `git://` peer, an
+  http and an https peer that accept and say nothing, and an `ssh` that
+  says nothing
+  (`git::network_tests::a_git_peer_that_says_nothing_is_stopped_at_the_limit`
+  and its three neighbours); before its limit a read waits
+  (`..::before_its_bound_a_silent_peer_is_waited_for_until_it_goes_away`);
+  a fetch whose remote keeps sending runs well past a limit shorter than
+  its transfer, over a path and over http with protocol version 0
+  (`..::a_fetch_that_keeps_reporting_progress_runs_past_its_limit`,
+  `..::a_fetch_over_http_that_keeps_reporting_progress_runs_past_its_limit`);
+  a failed fetch leaves out the refs it updated and still shows a locked
+  ref (`git::tests::a_failed_fetch_leaves_out_the_refs_it_updated`);
+  a fetch stopped inside a pack leaves nothing Git misreads
+  (`..::a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads`).
+  The binary's `refresh`, `plan` and `publish` are stopped at the limit
+  by a silent remote, change nothing, and work against the remote
+  afterwards (`*_is_stopped_at_the_limit_when_the_remote_falls_silent` in
+  `tests/network_failures.rs`). The tests lower both limits through
+  `WORKSPACE_MGR_TEST_GIT_NETWORK_LIMIT_MS`, which only a build with the
+  `test-storage` feature reads and which can only lower them
+  (`git::tests::production_build_ignores_git_network_limit_override`).
 
 ### What would reopen the question
 

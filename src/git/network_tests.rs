@@ -1,8 +1,9 @@
 //! What the helpers that read from a remote make of each way a remote can
 //! fail, against the listeners and stand-ins of [`super::network_faults`].
-//! Every helper stays on `git`; these tests pin the classes its callers see
-//! today: answered, answered empty, failed with Git's words, stopped at a
-//! limit.
+//! Every helper stays on `git`; these tests pin the classes its callers see:
+//! answered, answered empty, failed with Git's words, stopped at its bound.
+//! Every helper has a bound: a listing must finish within its limit, a fetch
+//! must keep reporting progress.
 //!
 //! Each test runs in a process of its own, whose Git finds no proxy, agent,
 //! askpass, credential helper, terminal prompt or configuration of whoever
@@ -16,15 +17,18 @@ use std::time::{Duration, Instant};
 
 use super::network_faults::{
     Listener, SSH_FAILURES, cut_upload_pack, end, environment, failing_ssh, hanging, quoted,
-    recorded, refused_port, wrong_password_helper,
+    recorded, refused_port, slow_upload_pack, wrong_password_helper,
 };
 use super::tests::{UNSET, rerun_apart_with};
-use super::{GitRepo, SharedListing};
+use super::{GitRepo, SharedListing, fetch_bound, listing_bound, set_network_limits};
 use crate::error::{Error, Result};
+use crate::process::Bound;
 
 const MAIN: [&str; 1] = ["refs/heads/main"];
 const MIRROR: [&str; 1] = ["+refs/heads/*:refs/test-mirror/*"];
-/// The time limit of the calls that have one.
+/// A commit this repository does not have, for `fetch_branch_objects`.
+const ABSENT: &str = "1111111111111111111111111111111111111111";
+/// The limits of the reads in the tests that shorten them.
 const LIMIT: Duration = Duration::from_millis(400);
 /// What stopping may take beyond the limit: two seconds for the child to end
 /// when asked and five for its output (`process.rs`), with room for a loaded
@@ -166,41 +170,74 @@ impl Stage {
         self.repo.run(["fsck", "--connectivity-only"]).unwrap();
     }
 
-    /// Every helper, with its answer as text.
-    fn ask(&self, remote: &str) -> Vec<(&'static str, Result<String>)> {
+    /// Every helper that reads from a remote, with the bound it is stopped
+    /// at and its call, which gives the answer as text.
+    fn helpers<'a>(&'a self, remote: &'a str) -> Vec<Helper<'a>> {
         fn shown<T: std::fmt::Debug>(result: Result<T>) -> Result<String> {
             result.map(|answer| format!("{answer:?}"))
         }
         let repo = &self.repo;
+        let (listing, fetch) = (Read::Listing, Read::Fetch);
         vec![
-            ("remote_refs", shown(repo.remote_refs(None, remote, &MAIN))),
+            (
+                "remote_refs",
+                listing,
+                Box::new(move || shown(repo.remote_refs(remote, &MAIN))),
+            ),
             (
                 "remote_refs_with_shared",
-                shown(repo.remote_refs_with_shared(None, remote, "main", &[])),
+                listing,
+                Box::new(move || shown(repo.remote_refs_with_shared(remote, "main", &[]))),
             ),
             (
                 "remote_refs_bytes",
-                shown(repo.remote_refs_bytes(remote, &MAIN)),
+                listing,
+                Box::new(move || shown(repo.remote_refs_bytes(remote, &MAIN))),
             ),
-            ("remote_heads", shown(repo.remote_heads(remote))),
+            (
+                "remote_heads",
+                listing,
+                Box::new(move || shown(repo.remote_heads(remote))),
+            ),
             (
                 "remote_default_branch",
-                shown(repo.remote_default_branch(remote)),
+                listing,
+                Box::new(move || shown(repo.remote_default_branch(remote))),
             ),
             (
                 "remote_branch_oid",
-                shown(repo.remote_branch_oid(remote, "main", "main")),
+                listing,
+                Box::new(move || shown(repo.remote_branch_oid(remote, "main", "main"))),
             ),
-            ("fetch_branch", shown(repo.fetch_branch(remote, "main"))),
+            (
+                "fetch_branch",
+                fetch,
+                Box::new(move || shown(repo.fetch_branch(remote, "main"))),
+            ),
+            (
+                "fetch_branch_objects",
+                fetch,
+                Box::new(move || shown(repo.fetch_branch_objects(remote, "main", ABSENT))),
+            ),
             (
                 "fetch_objects",
-                shown(repo.fetch_objects(remote, "refs/heads/main")),
+                fetch,
+                Box::new(move || shown(repo.fetch_objects(remote, "refs/heads/main"))),
             ),
             (
                 "fetch_mirror",
-                shown(repo.fetch_mirror(None, remote, &MIRROR)),
+                fetch,
+                Box::new(move || shown(repo.fetch_mirror(remote, &MIRROR))),
             ),
         ]
+    }
+
+    /// Every helper, with its answer as text.
+    fn ask(&self, remote: &str) -> Vec<(&'static str, Result<String>)> {
+        self.helpers(remote)
+            .into_iter()
+            .map(|(helper, _, call)| (helper, call()))
+            .collect()
     }
 
     /// Every helper fails against `remote` with Git's exit code 128 and
@@ -250,39 +287,40 @@ impl Stage {
         self.left_nothing(remote);
     }
 
-    /// Each call that takes a limit is stopped at it against `remote`,
-    /// which counts as an unreachable remote, and leaves nothing. `after`
-    /// runs when a call has returned.
+    /// Every helper is stopped at its bound against `remote`: a listing
+    /// [`LIMIT`] after it began, a fetch once it has reported nothing for
+    /// as long. Each failure counts as an unreachable remote, and nothing is
+    /// left. `after` runs when a call has returned.
     fn stops_everywhere(&self, remote: &str, or_unfinished: bool, after: impl Fn()) {
-        let repo = &self.repo;
-        let calls: [(&'static str, &dyn Fn() -> Result<()>); 4] = [
-            ("remote_refs", &|| {
-                repo.remote_refs(Some(LIMIT), remote, &MAIN).map(drop)
-            }),
-            ("remote_refs_with_shared", &|| {
-                repo.remote_refs_with_shared(Some(LIMIT), remote, "main", &[])
-                    .map(drop)
-            }),
-            ("fetch_mirror", &|| {
-                repo.fetch_mirror(Some(LIMIT), remote, &MIRROR)
-            }),
-            ("fetch_branch_within", &|| {
-                repo.fetch_branch_within(Some(LIMIT), remote, "main")
-                    .map(drop)
-            }),
-        ];
-        for (helper, call) in calls {
+        set_network_limits(LIMIT, LIMIT);
+        let helpers = self.helpers(remote);
+        assert_eq!(helpers.len(), COMMANDS);
+        for (helper, read, call) in helpers {
             let started = Instant::now();
             let result = call();
             let elapsed = started.elapsed();
             after();
             let error = match result {
-                Ok(()) => panic!("{helper} answered where the remote did not"),
+                Ok(answer) => panic!("{helper} answered {answer} where the remote did not"),
                 Err(error) => error,
             };
+            let (subcommand, bound) = match read {
+                Read::Listing => ("git ls-remote", Bound::Total(LIMIT)),
+                Read::Fetch => ("git fetch", Bound::Quiet(LIMIT)),
+            };
             match &error {
-                Error::Stopped { .. } => {}
-                Error::Unfinished { .. } if or_unfinished => {}
+                Error::Stopped {
+                    command,
+                    bound: stopped,
+                    ..
+                } => assert_eq!(
+                    (command.as_str(), *stopped),
+                    (subcommand, bound),
+                    "{helper}"
+                ),
+                Error::Unfinished { command, .. } if or_unfinished => {
+                    assert_eq!(command, subcommand, "{helper}");
+                }
                 other => panic!("{helper}: {other:?}"),
             }
             assert!(
@@ -304,8 +342,17 @@ impl Stage {
     }
 }
 
+/// What a helper reads from a remote, which decides its bound.
+#[derive(Clone, Copy)]
+enum Read {
+    Listing,
+    Fetch,
+}
+
+type Helper<'a> = (&'static str, Read, Box<dyn Fn() -> Result<String> + 'a>);
+
 /// How many Git commands [`Stage::ask`] runs, one for each helper.
-const COMMANDS: usize = 9;
+const COMMANDS: usize = 10;
 
 /// False when this Git cannot speak HTTP at all, which a test then has
 /// nothing to say about; on CI that is a failure, not a reason to skip.
@@ -607,12 +654,7 @@ fn a_healthy_remote_answers_with_the_ref_or_with_nothing() {
     for url in [path.clone(), format!("file://{path}")] {
         let remote = stage.remote(&url);
         let row = format!("{main}\trefs/heads/main\n");
-        assert_eq!(repo.remote_refs(None, &remote, &MAIN).unwrap(), row);
-        assert_eq!(
-            repo.remote_refs(Some(Duration::from_secs(120)), &remote, &MAIN)
-                .unwrap(),
-            row
-        );
+        assert_eq!(repo.remote_refs(&remote, &MAIN).unwrap(), row);
         assert_eq!(
             repo.remote_refs_bytes(&remote, &MAIN).unwrap(),
             row.as_bytes()
@@ -633,27 +675,26 @@ fn a_healthy_remote_answers_with_the_ref_or_with_nothing() {
             rows: String::new(),
         };
         assert_eq!(
-            repo.remote_refs_with_shared(None, &remote, "main", &[])
-                .unwrap(),
+            repo.remote_refs_with_shared(&remote, "main", &[]).unwrap(),
             shared
         );
         // The shared branch among the patterns as well is one row: Git
         // lists a ref once, whatever number of patterns it matches.
         assert_eq!(
-            repo.remote_refs_with_shared(Some(Duration::from_secs(120)), &remote, "main", &MAIN)
+            repo.remote_refs_with_shared(&remote, "main", &MAIN)
                 .unwrap(),
             shared
         );
 
         let absent = ["refs/heads/absent"];
-        assert_eq!(repo.remote_refs(None, &remote, &absent).unwrap(), "");
+        assert_eq!(repo.remote_refs(&remote, &absent).unwrap(), "");
         assert_eq!(repo.remote_refs_bytes(&remote, &absent).unwrap(), b"");
         assert_eq!(
             repo.remote_branch_oid(&remote, "absent", "main").unwrap(),
             None
         );
         assert_eq!(
-            repo.remote_refs_with_shared(None, &remote, "main", &absent)
+            repo.remote_refs_with_shared(&remote, "main", &absent)
                 .unwrap(),
             shared
         );
@@ -661,7 +702,7 @@ fn a_healthy_remote_answers_with_the_ref_or_with_nothing() {
         // is refused as one that holds no refs would be.
         no_shared_branch(repo.remote_branch_oid(&remote, "main", "absent"), "absent");
         no_shared_branch(
-            repo.remote_refs_with_shared(None, &remote, "absent", &MAIN),
+            repo.remote_refs_with_shared(&remote, "absent", &MAIN),
             "absent",
         );
         match repo.fetch_branch(&remote, "absent") {
@@ -674,7 +715,8 @@ fn a_healthy_remote_answers_with_the_ref_or_with_nothing() {
         repo.fetch_objects(&remote, "refs/heads/main").unwrap();
         assert_eq!(stage.refs(&format!("refs/remotes/{remote}")), "");
         assert_eq!(repo.fetch_branch(&remote, "main").unwrap(), main);
-        repo.fetch_mirror(None, &remote, &MIRROR).unwrap();
+        repo.fetch_branch_objects(&remote, "main", &main).unwrap();
+        repo.fetch_mirror(&remote, &MIRROR).unwrap();
         assert_eq!(
             stage.refs("refs/test-mirror"),
             format!("{main} commit\trefs/test-mirror/main\n")
@@ -707,25 +749,17 @@ fn a_listing_with_the_shared_branch_shows_no_ref_that_merely_ends_in_its_name() 
     let repo = &stage.repo;
     let remote = stage.remote(&path);
     // The plain listing shows each ref that ends in the name.
-    assert_eq!(
-        repo.remote_refs(None, &remote, &MAIN)
-            .unwrap()
-            .lines()
-            .count(),
-        4
-    );
+    assert_eq!(repo.remote_refs(&remote, &MAIN).unwrap().lines().count(), 4);
     let shared = SharedListing {
         tip: main.clone(),
         rows: String::new(),
     };
     assert_eq!(
-        repo.remote_refs_with_shared(None, &remote, "main", &[])
-            .unwrap(),
+        repo.remote_refs_with_shared(&remote, "main", &[]).unwrap(),
         shared
     );
     assert_eq!(
         repo.remote_refs_with_shared(
-            None,
             &remote,
             "main",
             &["refs/tags/workspace-mgr/archive-registry/*"]
@@ -756,7 +790,7 @@ fn a_listing_with_the_shared_branch_shows_no_ref_that_merely_ends_in_its_name() 
     assert!(error.contains("unexpected remote ref"), "{error}");
     // Nothing but branches and tags is asked for.
     let error = repo
-        .remote_refs_with_shared(None, &remote, "main", &["refs/original/*"])
+        .remote_refs_with_shared(&remote, "main", &["refs/original/*"])
         .unwrap_err()
         .to_string();
     assert!(error.contains("branches and tags only"), "{error}");
@@ -790,16 +824,13 @@ fn an_empty_remote_answers_a_plain_listing_with_nothing_and_fails_a_fetch_or_a_s
     let repo = &stage.repo;
     for url in [path.clone(), format!("file://{path}")] {
         let remote = stage.remote(&url);
-        assert_eq!(repo.remote_refs(None, &remote, &MAIN).unwrap(), "");
+        assert_eq!(repo.remote_refs(&remote, &MAIN).unwrap(), "");
         assert_eq!(repo.remote_refs_bytes(&remote, &MAIN).unwrap(), b"");
         assert_eq!(repo.remote_heads(&remote).unwrap(), "");
         assert_eq!(repo.remote_default_branch(&remote).unwrap(), None);
         no_shared_branch(repo.remote_branch_oid(&remote, "main", "main"), "main");
         no_shared_branch(repo.remote_branch_oid(&remote, "task", "main"), "main");
-        no_shared_branch(
-            repo.remote_refs_with_shared(None, &remote, "main", &[]),
-            "main",
-        );
+        no_shared_branch(repo.remote_refs_with_shared(&remote, "main", &[]), "main");
         for fetch in [
             repo.fetch_branch(&remote, "main").map(drop),
             repo.fetch_objects(&remote, "refs/heads/main"),
@@ -811,7 +842,7 @@ fn an_empty_remote_answers_a_plain_listing_with_nothing_and_fails_a_fetch_or_a_s
                 other => panic!("{other:?}"),
             }
         }
-        repo.fetch_mirror(None, &remote, &MIRROR).unwrap();
+        repo.fetch_mirror(&remote, &MIRROR).unwrap();
         stage.left_nothing(&remote);
     }
 }
@@ -836,12 +867,7 @@ fn an_empty_http_200_is_read_by_git_as_a_remote_without_refs() {
     let remote = stage.remote(&url("http", server.port));
     let repo = &stage.repo;
 
-    assert_eq!(repo.remote_refs(None, &remote, &MAIN).unwrap(), "");
-    assert_eq!(
-        repo.remote_refs(Some(Duration::from_secs(120)), &remote, &MAIN)
-            .unwrap(),
-        ""
-    );
+    assert_eq!(repo.remote_refs(&remote, &MAIN).unwrap(), "");
     assert_eq!(
         repo.remote_refs_bytes(&remote, &MAIN).unwrap(),
         Vec::<u8>::new()
@@ -850,10 +876,7 @@ fn an_empty_http_200_is_read_by_git_as_a_remote_without_refs() {
     assert_eq!(repo.remote_default_branch(&remote).unwrap(), None);
     no_shared_branch(repo.remote_branch_oid(&remote, "main", "main"), "main");
     no_shared_branch(repo.remote_branch_oid(&remote, "task", "main"), "main");
-    no_shared_branch(
-        repo.remote_refs_with_shared(None, &remote, "main", &[]),
-        "main",
-    );
+    no_shared_branch(repo.remote_refs_with_shared(&remote, "main", &[]), "main");
     for fetch in [
         repo.fetch_branch(&remote, "main").map(drop),
         repo.fetch_objects(&remote, "refs/heads/main"),
@@ -866,12 +889,12 @@ fn an_empty_http_200_is_read_by_git_as_a_remote_without_refs() {
         }
     }
 
-    repo.fetch_mirror(None, &healthy, &MIRROR).unwrap();
+    repo.fetch_mirror(&healthy, &MIRROR).unwrap();
     assert_eq!(
         stage.refs("refs/test-mirror"),
         format!("{main} commit\trefs/test-mirror/main\n")
     );
-    repo.fetch_mirror(None, &remote, &MIRROR).unwrap();
+    repo.fetch_mirror(&remote, &MIRROR).unwrap();
     assert_eq!(stage.refs("refs/test-mirror"), "");
     assert!(server.served() >= COMMANDS, "{}", server.served());
     stage.left_nothing(&remote);
@@ -894,16 +917,13 @@ fn an_http_200_page_of_one_unended_line_is_read_by_git_as_a_remote_without_refs(
     let server = Listener::http("200 OK", &[("Content-Type", "text/html")], page);
     let remote = stage.remote(&url("http", server.port));
     let repo = &stage.repo;
-    assert_eq!(repo.remote_refs(None, &remote, &MAIN).unwrap(), "");
+    assert_eq!(repo.remote_refs(&remote, &MAIN).unwrap(), "");
     assert_eq!(repo.remote_refs_bytes(&remote, &MAIN).unwrap(), b"");
     assert_eq!(repo.remote_heads(&remote).unwrap(), "");
     assert_eq!(repo.remote_default_branch(&remote).unwrap(), None);
     no_shared_branch(repo.remote_branch_oid(&remote, "task", "main"), "main");
-    no_shared_branch(
-        repo.remote_refs_with_shared(None, &remote, "main", &[]),
-        "main",
-    );
-    repo.fetch_mirror(None, &remote, &MIRROR).unwrap();
+    no_shared_branch(repo.remote_refs_with_shared(&remote, "main", &[]), "main");
+    repo.fetch_mirror(&remote, &MIRROR).unwrap();
     assert!(repo.fetch_branch(&remote, "main").is_err());
     stage.left_nothing(&remote);
 }
@@ -969,10 +989,19 @@ fn an_ssh_that_says_nothing_is_stopped_at_the_limit() {
     end(&pids);
 }
 
-/// Without a limit nothing ends the call but the peer: the helpers that take
-/// none wait for as long as the remote keeps the connection.
+/// Every read has a bound, and these are the bounds of a real run: a
+/// listing that has not finished after 60 s and a fetch that has reported
+/// nothing for 60 s are stopped.
 #[test]
-fn without_a_limit_a_silent_peer_is_waited_for_until_it_goes_away() {
+fn every_read_from_a_remote_is_bounded() {
+    assert_eq!(listing_bound(), Bound::Total(Duration::from_secs(60)));
+    assert_eq!(fetch_bound(), Bound::Quiet(Duration::from_secs(60)));
+}
+
+/// Before its bound a silent peer is waited for, and a peer that goes away
+/// ends the call as a failed command, as when it had answered with nothing.
+#[test]
+fn before_its_bound_a_silent_peer_is_waited_for_until_it_goes_away() {
     if !apart!() {
         return;
     }
@@ -983,7 +1012,7 @@ fn without_a_limit_a_silent_peer_is_waited_for_until_it_goes_away() {
     let repo = stage.repo.clone();
     let asked = remote.clone();
     let call = std::thread::spawn(move || {
-        let _ = send.send(repo.remote_refs(None, &asked, &MAIN));
+        let _ = send.send(repo.remote_refs(&asked, &MAIN));
     });
     assert!(matches!(
         receive.recv_timeout(Duration::from_millis(1500)),
@@ -1011,19 +1040,20 @@ fn incompressible(length: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A fetch whose pack stops arriving halfway is stopped at the limit, and
-/// what it had received is no pack a later command could read: at most a
-/// temporary file that `git gc` removes.
+/// A fetch whose pack stops arriving halfway is stopped once it has
+/// reported nothing for its limit, and what it had received is no pack a
+/// later command could read: at most a temporary file that `git gc`
+/// removes. The failure shows what Git had reported, each meter in its last
+/// state, although the stand-in still holds Git's error output.
 #[test]
 fn a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads() {
     if !apart!() {
         return;
     }
     let stage = Stage::new();
-    // More objects than `fetch.unpackLimit`, so that the pack is kept as a
-    // pack and written to `objects/pack` as it arrives.
-    let mut files = vec![("large".to_owned(), incompressible(512 * 1024))];
-    files.extend((0..150).map(|index| (format!("small-{index}"), format!("{index}\n").into())));
+    // A fetch keeps its pack as a pack (`fetch.unpackLimit` 1), written to
+    // `objects/pack` as it arrives, however few objects it holds.
+    let files = vec![("large".to_owned(), incompressible(512 * 1024))];
     let (path, main) = stage.bare("large.git", &files);
     let remote = stage.remote(&path);
     let repo = &stage.repo;
@@ -1051,7 +1081,8 @@ fn a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads() {
             }
         }
     });
-    let result = repo.fetch_branch_within(Some(Duration::from_secs(3)), &remote, "main");
+    set_network_limits(Duration::from_secs(3), Duration::from_secs(3));
+    let result = repo.fetch_branch(&remote, "main");
     stop.send(()).unwrap();
     let written = watcher.join().unwrap();
     assert!(written > 0, "the fetch was stopped before the pack began");
@@ -1060,7 +1091,12 @@ fn a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads() {
     assert!(recorded(&pid, Duration::from_secs(60)));
     assert_eq!(end(&pid), 1);
     match result {
-        Err(Error::Stopped { .. } | Error::Unfinished { .. }) => {}
+        Err(Error::Stopped { bound, detail, .. }) => {
+            assert_eq!(bound, Bound::Quiet(Duration::from_secs(3)));
+            assert!(detail.contains("remote: Enumerating objects"), "{detail}");
+            assert!(!detail.contains('\r'), "{detail:?}");
+        }
+        Err(Error::Unfinished { .. }) => {}
         other => panic!("{other:?}"),
     }
 
@@ -1086,6 +1122,75 @@ fn a_fetch_stopped_in_the_middle_of_a_pack_leaves_nothing_git_misreads() {
         stage.refs(&format!("refs/remotes/{remote}")),
         format!("{main} commit\trefs/remotes/{remote}/main\n")
     );
+}
+
+/// A fetch has no limit on its whole length: one whose pack keeps arriving
+/// runs past the time it may go without progress, as often as that time
+/// fits into the transfer, and answers.
+#[test]
+fn a_fetch_that_keeps_reporting_progress_runs_past_its_limit() {
+    if !apart!() {
+        return;
+    }
+    let stage = Stage::new();
+    // One object of 3 MiB: fewer objects than `fetch.unpackLimit`, which
+    // Git reports nothing about on a pipe unless it keeps their pack.
+    let files = vec![("large".to_owned(), incompressible(3 * 1024 * 1024))];
+    let (path, main) = stage.bare("slow.git", &files);
+    let remote = stage.remote(&path);
+    let repo = &stage.repo;
+    // 16 KiB every 50 ms at most: the pack alone takes more than 9 s, and
+    // Git reports what has arrived about once a second.
+    let slow = slow_upload_pack(stage.directory.path(), 16 * 1024, "0.05");
+    let key = format!("remote.{remote}.uploadpack");
+    repo.run(["config", &key, &quoted(&slow)]).unwrap();
+    let limit = Duration::from_secs(4);
+    set_network_limits(limit, limit);
+    let started = Instant::now();
+    let fetched = repo.fetch_branch(&remote, "main");
+    let elapsed = started.elapsed();
+    assert_eq!(fetched.unwrap(), main);
+    assert!(elapsed >= 2 * limit, "{elapsed:?}");
+    assert_eq!(
+        stage.refs(&format!("refs/remotes/{remote}")),
+        format!("{main} commit\trefs/remotes/{remote}/main\n")
+    );
+    stage.left_nothing("none");
+}
+
+/// Over smart HTTP with a protocol before version 2, `git-remote-http`
+/// makes the fetch with a `fetch-pack` of its own, which `--keep` does not
+/// reach; the pack of one object is still reported as it arrives, and the
+/// fetch runs past the time it may go without progress.
+#[test]
+fn a_fetch_over_http_that_keeps_reporting_progress_runs_past_its_limit() {
+    if !apart!() {
+        return;
+    }
+    let stage = Stage::new();
+    if !speaks_http(&stage) {
+        return;
+    }
+    let files = vec![("large".to_owned(), incompressible(3 * 1024 * 1024))];
+    let (path, main) = stage.bare("slow.git", &files);
+    // 16 KiB every 50 ms at most: the pack alone takes more than 9 s.
+    let server = Listener::smart(Path::new(&path), 16 * 1024, Duration::from_millis(50));
+    let remote = stage.remote(&url("http", server.port));
+    let repo = &stage.repo;
+    repo.run(["config", "protocol.version", "0"]).unwrap();
+    let limit = Duration::from_secs(4);
+    set_network_limits(limit, limit);
+    let started = Instant::now();
+    let fetched = repo.fetch_branch(&remote, "main");
+    let elapsed = started.elapsed();
+    assert_eq!(fetched.unwrap(), main);
+    assert!(elapsed >= 2 * limit, "{elapsed:?}");
+    assert!(server.served() >= 2, "{}", server.served());
+    assert_eq!(
+        stage.refs(&format!("refs/remotes/{remote}")),
+        format!("{main} commit\trefs/remotes/{remote}/main\n")
+    );
+    stage.left_nothing("none");
 }
 
 /// A fetch that reached the remote and could not lock a ref here is told

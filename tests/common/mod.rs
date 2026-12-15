@@ -13,6 +13,10 @@ pub const CLOUD_USAGE_THRESHOLD_ENV: &str = "WORKSPACE_MGR_TEST_CLOUD_USAGE_THRE
 /// variable. Every helper clears it unless a test passes it explicitly.
 pub const CLI_VERSION_ENV: &str = "WORKSPACE_MGR_TEST_CLI_VERSION";
 
+/// Test builds may lower the time limits of Git's network reads through this
+/// variable. Every helper clears it unless a test passes it explicitly.
+pub const GIT_NETWORK_LIMIT_ENV: &str = "WORKSPACE_MGR_TEST_GIT_NETWORK_LIMIT_MS";
+
 pub fn storage_file_manifest(path: &str, digest: &str, size: u64, version: Option<&str>) -> String {
     let mut manifest = serde_json::json!({
         "schema_version": 1,
@@ -144,7 +148,8 @@ where
         .env("WORKSPACE_MGR_FORMAT", "json")
         .env("WORKSPACE_MGR_UPDATE_CHECK_DISABLE", "1")
         .env_remove(CLOUD_USAGE_THRESHOLD_ENV)
-        .env_remove(CLI_VERSION_ENV);
+        .env_remove(CLI_VERSION_ENV)
+        .env_remove(GIT_NETWORK_LIMIT_ENV);
     isolate_storage_environment(&mut command);
     command.envs(env.iter().copied());
     command
@@ -175,7 +180,8 @@ pub fn binary_command() -> Command {
     command
         .env("WORKSPACE_MGR_UPDATE_CHECK_DISABLE", "1")
         .env_remove(CLOUD_USAGE_THRESHOLD_ENV)
-        .env_remove(CLI_VERSION_ENV);
+        .env_remove(CLI_VERSION_ENV)
+        .env_remove(GIT_NETWORK_LIMIT_ENV);
     isolate_storage_environment(&mut command);
     command
 }

@@ -3,6 +3,61 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.22] - 2026-12-14
+
+A Git remote that stops answering no longer holds a command. Every read
+from a remote now has a time limit, and a read that reaches it ends the
+command with an error that says so and can be retried. Until now only the
+questions of a cleanup run and the check of a retained archive
+destination had one: against a peer that accepted the connection and said
+nothing, `refresh`, `plan`, `publish` and every other command that reads
+from the remote waited for as long as `git` did. Network reads stay with
+the `git` executable.
+
+### Fixed
+
+- A ref listing (`git ls-remote`) is stopped when it has not finished
+  within 60 seconds, and a fetch (`git fetch`) once Git has reported no
+  progress for 60 seconds; a large fetch that keeps receiving is not
+  stopped, however long it takes. The command exits with status 2 and
+  `git fetch was stopped after 60 s without progress: <Git's error
+  output>` (or `git ls-remote was stopped after 60 s without finishing:
+  ...`), followed by `The Git remote did not answer in time; retry when it
+  can be reached.` `refresh`, `plan` and `publish` change nothing before
+  their first read, so they can be run again as they are.
+
+### Changed
+
+- Fetches run with `--progress` instead of `--quiet`, and with
+  `fetch.unpackLimit` set to 1 for the command, so that Git reports what
+  it receives while a pack arrives: a pack of fewer objects than
+  `fetch.unpackLimit` is otherwise unpacked into loose objects without a
+  word until it is complete, however large it is, and over http(s) with a
+  protocol before version 2 `--keep` does not reach the fetch. Every
+  fetched pack is now kept as a pack, as larger ones already were; `git gc
+  --auto` repacks them once more than 50 have gathered
+  (`gc.autoPackLimit`). Git's output still goes only to workspace-mgr,
+  never to the terminal; the error of a failed or stopped fetch can now
+  include Git's progress lines, each meter at its last state, but leaves
+  out the lines that list the refs Git updated.
+- The fetches of a cleanup run (the shared branch and the archive claims)
+  are no longer stopped after 10 minutes in all, which could end a large
+  fetch that was still receiving: like every fetch they are stopped after
+  60 seconds without progress, and are still repeated up to three times.
+  The fetch of the live branches and tags of a cleanup run, which had no
+  limit, has the same one and is still made once.
+- The check of an archive reservation repeats a claim listing that was
+  stopped or whose output did not end, as it already repeated one that
+  failed.
+- Each helper in `src/git.rs` that reads from a remote sets its own limit;
+  callers no longer pass one. Apart from `fetch.unpackLimit` for the
+  fetch itself, they change no Git setting and set no environment
+  variable, so the user's transport, proxy and credential configuration
+  applies as before. A credential, passphrase or host-key prompt counts
+  toward them, and only `git` is stopped, not an `ssh` it started.
+- Test builds (feature `test-storage`) can lower both limits through
+  `WORKSPACE_MGR_TEST_GIT_NETWORK_LIMIT_MS`; release builds ignore it.
+
 ## [0.8.21] - 2026-12-14
 
 An answer that Git reads as a remote without refs no longer lets a

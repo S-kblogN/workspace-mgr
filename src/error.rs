@@ -64,12 +64,16 @@ pub enum Error {
         detail: String,
     },
 
-    /// A child that had not finished when its time limit ran out and was
-    /// stopped. Whatever it had written answers nothing.
-    #[error("{command} was stopped after {seconds} s without finishing: {detail}")]
+    /// A command that talks to a remote, stopped at its bound: it had not
+    /// finished within its time, or had reported nothing for as long.
+    /// Whatever it had written answers nothing, and asked again it may
+    /// answer.
+    #[error(
+        "{command} was stopped {bound}: {detail}\nThe Git remote did not answer in time; retry when it can be reached."
+    )]
     Stopped {
         command: String,
-        seconds: u64,
+        bound: crate::process::Bound,
         detail: String,
     },
 
@@ -212,10 +216,14 @@ mod tests {
         // Only Git's own failure is read this way.
         let stopped = Error::Stopped {
             command: "git fetch".into(),
-            seconds: 600,
+            bound: crate::process::Bound::Quiet(std::time::Duration::from_secs(60)),
             detail: "cannot lock ref".into(),
         };
         assert!(!stopped.is_local_ref_lock());
+        assert_eq!(
+            stopped.to_string(),
+            "git fetch was stopped after 60 s without progress: cannot lock ref\nThe Git remote did not answer in time; retry when it can be reached."
+        );
         assert!(stopped.remote_unreachable().is_transient());
         let unfinished = Error::Unfinished {
             command: "git ls-remote".into(),
