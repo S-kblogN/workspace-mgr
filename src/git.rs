@@ -3416,9 +3416,17 @@ mod tests {
                         "refs/",
                         "refs/hea",
                     ] {
+                        // Before Git 2.44, `%(*objectname)` peels a tag of a
+                        // tag one level only.
+                        let compared = |mut listed: Vec<RefEntry>| {
+                            if peel_tags && !super::super::backend_tests::git_at_least(2, 44) {
+                                listed.retain(|entry| entry.name != "refs/tags/v2");
+                            }
+                            listed
+                        };
                         assert_eq!(
-                            repo.refs_under(prefix, peel_tags).unwrap(),
-                            listed(repo, prefix, peel_tags),
+                            compared(repo.refs_under(prefix, peel_tags).unwrap()),
+                            compared(listed(repo, prefix, peel_tags)),
                             "{prefix}"
                         );
                     }
@@ -3449,13 +3457,9 @@ mod tests {
                     ("refs/tags/v2", &fixture.v2)
                 );
                 assert_eq!(tags[0].peeled.as_ref(), Some(&fixture.second));
-                // Git peels a tag of a tag to the commit; releases before
-                // that change stop at the inner tag.
-                let nested = tags[1].peeled.as_ref().unwrap();
-                assert!(
-                    nested == &fixture.second || nested == &fixture.v1,
-                    "{nested}"
-                );
+                // A tag of a tag is peeled to the commit, as Git 2.44 and
+                // later peel it.
+                assert_eq!(tags[1].peeled.as_ref(), Some(&fixture.second));
                 assert!(
                     repo.refs_under("refs/tags", false)
                         .unwrap()
