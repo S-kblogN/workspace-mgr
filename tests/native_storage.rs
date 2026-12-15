@@ -1041,7 +1041,7 @@ fn planning_large_storage_directories_keeps_cache_discovery_constant() {
 }
 
 /// Another process may write into a task while it is published. A large file
-/// that appears after the preview was staged and checked, and before the
+/// that appears after the preview listed the work tree, and before the
 /// placement, is placed with the others: the placement lists the work tree as
 /// it is then, so the staging after it does not take the file into Git.
 #[cfg(unix)]
@@ -1075,19 +1075,17 @@ fn a_large_file_that_appears_after_the_preview_is_placed_with_the_others() {
     let task = fixture.shared.join(task_id);
     document_task(&task);
     std::fs::write(task.join("first.bin"), vec![7_u8; 10_485_761]).unwrap();
-    // Git runs this hook after each write of an index. The first `write-tree`
-    // of a private index is the preview's, after its scopes were listed,
-    // staged and checked; the hook stands for a process that writes a second
-    // large file then.
+    // The preview stages the scopes as it listed them, and only then cleans
+    // what it stages. The clean filter of one small file stands for a
+    // process that writes a second large file then; it writes it once.
     let written = fixture.root.join("late.written");
-    let hook = fixture.shared.join(".git/hooks/post-index-change");
+    let filter = fixture.root.join("late-clean.sh");
     std::fs::write(
-        &hook,
+        &filter,
         format!(
             "#!/bin/sh\n\
-             [ -n \"$GIT_INDEX_FILE\" ] || exit 0\n\
+             cat\n\
              [ -e '{written}' ] && exit 0\n\
-             ps -o args= -p \"$PPID\" | grep -Eq ' write-tree( |$)' || exit 0\n\
              head -c 10485761 /dev/zero > '{late}'\n\
              : > '{written}'\n",
             written = written.display(),
@@ -1095,7 +1093,13 @@ fn a_large_file_that_appears_after_the_preview_is_placed_with_the_others() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &fixture.shared,
+        ["config", "filter.late.clean", filter.to_str().unwrap()],
+    );
+    std::fs::write(task.join(".gitattributes"), "trigger.txt filter=late\n").unwrap();
+    std::fs::write(task.join("trigger.txt"), "trigger\n").unwrap();
 
     let published = workspace(&task, ["publish", "-m", "Publish a late large file"]);
     assert_eq!(json(&published)["status"], "pushed");

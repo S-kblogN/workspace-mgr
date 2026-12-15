@@ -166,6 +166,45 @@ fn a_reference_transaction_hook_refuses_the_update_of_a_ref() {
     update(&configured);
 }
 
+/// `git` runs the post-index-change hook after each write of an index, a
+/// private one as well; the program runs no hooks and writes no index.
+#[cfg(unix)]
+#[test]
+fn a_post_index_change_hook_refuses_the_write_of_an_index() {
+    use std::os::unix::fs::PermissionsExt;
+    if !alone!() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    let write = |repo: &GitRepo| {
+        let index = repo.root.join(".git/private-index");
+        let error = refusal(repo.read_tree_into(&index, "HEAD"));
+        assert!(error.contains("a post-index-change hook"), "{error}");
+        assert!(!index.exists());
+    };
+
+    let by_file = lab.copy("index-hook-file");
+    let hooks = by_file.root.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-index-change");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    // A file that cannot run is no hook.
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+    let index = by_file.root.join(".git/other-index");
+    by_file.read_tree_into(&index, "HEAD").unwrap();
+    assert!(index.is_file());
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    write(&by_file);
+
+    let configured = lab.copy("index-hook-configured");
+    git(&configured, ["config", "hook.audit.command", "true"]);
+    git(
+        &configured,
+        ["config", "hook.audit.event", "post-index-change"],
+    );
+    write(&configured);
+}
+
 /// A ref file that is a symbolic link to a name below `refs/`, as
 /// `core.preferSymlinkRefs` writes one: `git` reads it as a symbolic ref,
 /// the library would follow the link.

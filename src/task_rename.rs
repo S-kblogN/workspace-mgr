@@ -428,15 +428,10 @@ fn validate_paths(
             "task rename destination already exists: {new_path}"
         )));
     }
-    let staged = repo.run_unchecked(["diff", "--cached", "--quiet", "--", old_path, new_path])?;
-    match staged.code {
-        0 => {}
-        1 => {
-            return Err(Error::message(
-                "task rename refuses staged changes in the source or destination; unstage them first",
-            ));
-        }
-        _ => return Err(Error::message("failed to inspect staged task changes")),
+    if repo.has_staged_changes(&[old_path.to_owned(), new_path.to_owned()])? {
+        return Err(Error::message(
+            "task rename refuses staged changes in the source or destination; unstage them first",
+        ));
     }
     if tree_path_exists(repo, remote_base_oid, old_path)? {
         return Err(Error::message(

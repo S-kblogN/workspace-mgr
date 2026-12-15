@@ -13,7 +13,7 @@ use super::super::{
     invalid_remote_name, is_oid, pathspec_batches, refuse_unsafe_remote_name,
 };
 use crate::error::{Error, Result};
-use crate::process::{CommandOutput, run_bytes, run_unchecked};
+use crate::process::{ByteOutput, CommandOutput, run_bytes, run_unchecked};
 
 /// The queries the tests ask of the program and of `git`.
 pub(crate) trait Queries {
@@ -101,6 +101,41 @@ pub(crate) trait Queries {
     fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String>;
     fn delete_ref(&self, name: &str, expected: &str) -> Result<()>;
     fn remote_names(&self) -> Result<Vec<String>>;
+    /// `git read-tree <tree>` into the index file `index`.
+    fn read_tree_into(&self, index: &Path, tree: &str) -> Result<()>;
+    /// `git read-tree --reset <tree>` of the checkout's index.
+    fn reset_index(&self, tree: &str) -> Result<()>;
+    /// `git update-index --add --cacheinfo <mode>,<oid>,<path>`.
+    fn stage_entry(&self, index: &Path, mode: &str, oid: &str, path: &str) -> Result<()>;
+    /// `git update-index --force-remove -- <paths>`.
+    fn unstage(&self, index: &Path, paths: &[&str]) -> Result<()>;
+    /// `git write-tree`.
+    fn write_tree(&self, index: &Path) -> Result<String>;
+    /// `git diff --cached --name-only --no-renames -z [<base>] -- <pathspecs>`.
+    fn staged_changes(
+        &self,
+        index: Option<&Path>,
+        base: Option<&str>,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>>;
+    /// `git reset -q <tree> -- <pathspecs>` of the checkout's index.
+    fn reset_paths(&self, tree: &str, pathspecs: &[String]) -> Result<()>;
+    /// `git restore --source <tree> --staged -- <pathspecs>`.
+    fn restore_staged(&self, index: &Path, tree: &str, pathspecs: &[String]) -> Result<()>;
+    /// What `git diff --cached --check <base>` reports, empty for nothing.
+    fn staged_check(&self, index: &Path, base: &str) -> Result<String>;
+    /// `git diff --cached --name-only --find-renames --diff-filter=A -z
+    /// <base>`.
+    fn added_paths(&self, index: &Path, base: &str) -> Result<Vec<String>>;
+    /// The values of the attributes `names` for each of `paths` with the
+    /// index file `index`, as `git check-attr -z` gives them: `set`,
+    /// `unset`, `unspecified` or the text.
+    fn attributes(
+        &self,
+        index: &Path,
+        paths: &[Vec<u8>],
+        names: &[&str],
+    ) -> Result<Vec<Vec<Vec<u8>>>>;
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
         Ok(self
@@ -448,6 +483,80 @@ impl Queries for GitRepo {
 
     fn remote_names(&self) -> Result<Vec<String>> {
         GitRepo::remote_names(self)
+    }
+
+    fn read_tree_into(&self, index: &Path, tree: &str) -> Result<()> {
+        GitRepo::read_tree_into(self, index, tree)
+    }
+
+    fn reset_index(&self, tree: &str) -> Result<()> {
+        GitRepo::reset_index(self, tree)
+    }
+
+    fn stage_entry(&self, index: &Path, mode: &str, oid: &str, path: &str) -> Result<()> {
+        GitRepo::stage_entry(self, index, mode, oid, path)
+    }
+
+    fn unstage(&self, index: &Path, paths: &[&str]) -> Result<()> {
+        GitRepo::unstage(self, index, paths)
+    }
+
+    fn write_tree(&self, index: &Path) -> Result<String> {
+        GitRepo::write_tree(self, index)
+    }
+
+    fn staged_changes(
+        &self,
+        index: Option<&Path>,
+        base: Option<&str>,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        GitRepo::staged_changes(self, index, base, pathspecs)
+    }
+
+    fn reset_paths(&self, tree: &str, pathspecs: &[String]) -> Result<()> {
+        GitRepo::reset_paths(self, tree, pathspecs)
+    }
+
+    fn restore_staged(&self, index: &Path, tree: &str, pathspecs: &[String]) -> Result<()> {
+        GitRepo::restore_staged(self, index, tree, pathspecs)
+    }
+
+    fn staged_check(&self, index: &Path, base: &str) -> Result<String> {
+        self.library(super::super::library::Purpose::Replaced)?
+            .staged_check(Some(index), base)
+    }
+
+    fn added_paths(&self, index: &Path, base: &str) -> Result<Vec<String>> {
+        GitRepo::added_paths(self, index, base)
+    }
+
+    fn attributes(
+        &self,
+        index: &Path,
+        paths: &[Vec<u8>],
+        names: &[&str],
+    ) -> Result<Vec<Vec<Vec<u8>>>> {
+        use super::super::library::{Purpose, Value};
+        let repo = self.library(Purpose::Replaced)?;
+        let mut attributes = repo.attributes(&self.root.join(index))?;
+        let names: Vec<&[u8]> = names.iter().map(|name| name.as_bytes()).collect();
+        let mut found = Vec::new();
+        for path in paths {
+            let values = attributes.of(path, &names)?;
+            found.push(
+                values
+                    .into_iter()
+                    .map(|value| match value {
+                        Value::Set => b"set".to_vec(),
+                        Value::Unset => b"unset".to_vec(),
+                        Value::Unspecified => b"unspecified".to_vec(),
+                        Value::Text(text) => text,
+                    })
+                    .collect(),
+            );
+        }
+        Ok(found)
     }
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
@@ -861,6 +970,138 @@ impl Queries for Oracle<'_> {
             .map(str::to_owned)
             .collect())
     }
+
+    fn read_tree_into(&self, index: &Path, tree: &str) -> Result<()> {
+        self.indexed(Some(index), &["read-tree", tree], true)?;
+        Ok(())
+    }
+
+    fn reset_index(&self, tree: &str) -> Result<()> {
+        self.indexed(None, &["read-tree", "--reset", tree], true)?;
+        Ok(())
+    }
+
+    fn stage_entry(&self, index: &Path, mode: &str, oid: &str, path: &str) -> Result<()> {
+        let entry = format!("{mode},{oid},{path}");
+        self.indexed(
+            Some(index),
+            &["update-index", "--add", "--cacheinfo", &entry],
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn unstage(&self, index: &Path, paths: &[&str]) -> Result<()> {
+        let mut args = vec!["update-index", "--force-remove", "--"];
+        args.extend_from_slice(paths);
+        self.indexed(Some(index), &args, true)?;
+        Ok(())
+    }
+
+    fn write_tree(&self, index: &Path) -> Result<String> {
+        let output = self.indexed(Some(index), &["write-tree"], true)?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn staged_changes(
+        &self,
+        index: Option<&Path>,
+        base: Option<&str>,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut args = vec!["diff", "--cached", "--name-only", "--no-renames", "-z"];
+        args.extend(base);
+        args.push("--");
+        args.extend(pathspecs.iter().map(String::as_str));
+        let output = self.indexed(index, &args, true)?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    fn reset_paths(&self, tree: &str, pathspecs: &[String]) -> Result<()> {
+        let mut args = vec!["reset", "-q", tree, "--"];
+        args.extend(pathspecs.iter().map(String::as_str));
+        self.indexed(None, &args, true)?;
+        Ok(())
+    }
+
+    fn restore_staged(&self, index: &Path, tree: &str, pathspecs: &[String]) -> Result<()> {
+        let mut args = vec!["restore", "--source", tree, "--staged", "--"];
+        args.extend(pathspecs.iter().map(String::as_str));
+        self.indexed(Some(index), &args, true)?;
+        Ok(())
+    }
+
+    fn staged_check(&self, index: &Path, base: &str) -> Result<String> {
+        let output = self.indexed(
+            Some(index),
+            &["diff", "--cached", "--check", base, "--"],
+            false,
+        )?;
+        match output.code {
+            0 | 2 => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+            code => Err(Error::Command {
+                command: "git".to_owned(),
+                code,
+                detail: output.stderr.trim().to_owned(),
+            }),
+        }
+    }
+
+    fn added_paths(&self, index: &Path, base: &str) -> Result<Vec<String>> {
+        let args = [
+            "diff",
+            "--cached",
+            "--name-only",
+            "--find-renames",
+            "--diff-filter=A",
+            "-z",
+            base,
+            "--",
+        ];
+        let output = self.indexed(Some(index), &args, true)?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    fn attributes(
+        &self,
+        index: &Path,
+        paths: &[Vec<u8>],
+        names: &[&str],
+    ) -> Result<Vec<Vec<Vec<u8>>>> {
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend_from_slice(path);
+            input.push(0);
+        }
+        let mut args = vec!["check-attr", "-z", "--stdin"];
+        args.extend_from_slice(names);
+        let output = self.indexed_fed(Some(index), &args, Some(&input), true)?;
+        let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        let mut found = vec![Vec::new(); paths.len()];
+        let mut record = fields.as_chunks::<3>().0.iter();
+        for (at, path) in paths.iter().enumerate() {
+            for name in names {
+                let Some([listed, attribute, value]) = record.next() else {
+                    return Err(Error::message("git check-attr listed too little"));
+                };
+                if listed != path || *attribute != name.as_bytes() {
+                    return Err(Error::message("git check-attr listed out of order"));
+                }
+                found[at].push(value.to_vec());
+            }
+        }
+        Ok(found)
+    }
 }
 
 fn pathspecs(keep: Changed<'_>) -> Vec<String> {
@@ -875,6 +1116,35 @@ fn revision(start: Start<'_>) -> String {
     match start {
         Start::Commit(oid) | Start::Tree(oid) => oid.to_owned(),
         Start::TreeOf(commit) => format!("{commit}^{{tree}}"),
+    }
+}
+
+impl Oracle<'_> {
+    /// Runs `git` at the root with the index file `index`, the checkout's
+    /// where there is none, as the program runs it; `check` fails for an
+    /// exit code other than 0.
+    fn indexed(&self, index: Option<&Path>, args: &[&str], check: bool) -> Result<ByteOutput> {
+        self.indexed_fed(index, args, None, check)
+    }
+
+    fn indexed_fed(
+        &self,
+        index: Option<&Path>,
+        args: &[&str],
+        input: Option<&[u8]>,
+        check: bool,
+    ) -> Result<ByteOutput> {
+        let mut environment = BTreeMap::new();
+        if let Some(index) = index {
+            let index = self.0.root.join(index);
+            environment.insert(
+                "GIT_INDEX_FILE".to_owned(),
+                index.to_string_lossy().into_owned(),
+            );
+        }
+        let mut full = vec!["-c", "core.splitIndex=false"];
+        full.extend_from_slice(args);
+        run_bytes("git", full, &self.0.root, &environment, input, check)
     }
 }
 

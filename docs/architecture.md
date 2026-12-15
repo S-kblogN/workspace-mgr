@@ -236,8 +236,9 @@ Why every command that talks to a remote runs `git` is under
 - The signatures of the helpers carry no Git argument lists and no raw
   output. A test scans the other source files for raw query commands,
   `diff-tree`, `rev-list`, `log`, `show`, `check-ignore`, `check-attr`,
-  `commit-tree`, `update-ref` and `var` among them, and fails when one
-  appears.
+  `commit-tree`, `update-ref`, `var`, `read-tree`, `update-index`,
+  `write-tree`, `diff`, `reset` and `restore` among them, and fails when
+  one appears.
 - Each query has three outcomes: a value, absent (or "no"), and an error. A
   ref that cannot be read, an object that is not stored where one is needed,
   or a revision that is not a tree is an error and is never read as absent,
@@ -288,7 +289,11 @@ features and without C code) is named only in `src/git/library.rs` and
 - ignore rules of the checkout itself, the index left aside: `ignore_rules`
   and `ignores_unindexed`;
 - the index of the checkout or a private index: `all_staged_entries`,
-  `staged_entries`, `staged_entries_literally` and `staged_paths`;
+  `staged_entries`, `staged_entries_literally` and `staged_paths`, and the
+  writes `read_tree_into`, `reset_index`, `stage_entry`, `unstage`,
+  `write_tree`, `reset_paths` and `restore_staged`;
+- the index against a tree: `staged_changes`, `has_staged_changes`,
+  `added_paths` and `check_staged`;
 - checkouts: `worktrees` and `primary_worktree_of`.
 
 How they work:
@@ -369,6 +374,49 @@ How they work:
   object is the size of its file. The empty tree has size 0 on disk, as
   Git has it built in. Replace refs are followed as Git follows them, five
   in a row at most.
+- The writes of an index read the index file whole, change its entries
+  as the Git command does, and write it whole through `<index>.lock` and
+  a rename, in the format it had (2, 3 or 4; a new file in the one
+  `index.version` or `feature.manyFiles` asks for), with the cache of
+  trees (`TREE`) and the record of resolved merges (`REUC`) Git keeps: a
+  side of an unresolved merge that leaves the index is recorded there,
+  as Git records it, and `read_tree_into` and `reset_index` drop the
+  record, as `git read-tree` does. An entry whose file is not older than
+  the index file is marked for Git to look at its file again. They are
+  `git read-tree <tree>` (`read_tree_into`), `git read-tree --reset`
+  (`reset_index`, which keeps what Git knew about the file of an entry
+  the tree leaves equal), `git update-index --add --cacheinfo`
+  (`stage_entry`, which refuses a file where the index has a directory or
+  the reverse, as Git does without `--replace`), `git update-index
+  --force-remove` (`unstage`), `git write-tree` (`write_tree`, which
+  writes every tree below the root and stores the cache of trees back
+  where it was not valid), `git reset -- <paths>` (`reset_paths`) and
+  `git restore --staged` (`restore_staged`, which fails as Git fails for
+  a pathspec that selects nothing and for a path of an unresolved merge
+  the tree does not hold).
+- `staged_changes` and `has_staged_changes` compare the index with a tree
+  as `git diff --cached` does: an entry added with `--intent-to-add`
+  counts as absent, a path of an unresolved merge counts once, a sparse
+  index is read in full. `added_paths` detects renames as `git diff
+  --find-renames` does: exact matches first, then files of the same base
+  name, then by Git's estimate of similarity within `diff.renameLimit`,
+  and copies where `diff.renames` asks for them. `check_staged` reports
+  what `git diff --cached --check` reports: the lines Git's comparison
+  (the Myers algorithm of xdiff) finds added, checked by the whitespace
+  rule of `core.whitespace` and of the attribute `whitespace` of each
+  path, conflict markers of the size the attribute
+  `conflict-marker-size` gives, blank lines added at the end, files Git
+  takes for binary (the attribute `diff`, `diff.<driver>.binary`, a NUL
+  byte) left out; its error holds Git's report.
+- Attributes are read as `git check-attr` reads them for a change that
+  is checked in: the `.gitattributes` of each directory from the work
+  tree, or from the index where the work tree has none, `info/attributes`,
+  `core.attributesFile` or the XDG file, the system's file unless
+  `GIT_ATTR_NOSYSTEM` is set, and Git's built-in macro `binary`. Lines
+  are read as Git reads them (quoted patterns, macros in the files that
+  may define them, a byte order mark passed over in a file and kept in a
+  blob), and patterns are matched by the library as it matches ignore
+  patterns.
 - `commit_tree` writes the commit `git commit-tree -p <parent> -m
   <message>` writes. The author and the committer follow Git's rules: the
   `GIT_AUTHOR_*` and `GIT_COMMITTER_*` variables, then `author.*` and
@@ -502,6 +550,36 @@ not run instead.
   `delete_ref`, as is a `reference-transaction` hook.
 - An incremental multi-pack index (`objects/pack/multi-pack-index.d`).
   Refused by `object_sizes`.
+- A split index (`core.splitIndex`) or a sparse index (`index.sparse`)
+  where an index is written, and a sparse checkout
+  (`core.sparseCheckout`) where `reset_index` writes the checkout's
+  index. Refused by the writes of an index.
+- A `post-index-change` hook, as an executable file in the hooks
+  directory or as a `hook.<name>.event` setting, which Git runs after
+  every write of an index, a private one as well. Refused by the writes
+  of an index, before anything is written.
+- An entry marked `assume-unchanged` or `skip-worktree` that a reset
+  would replace, which Git checks against the work tree first, an entry
+  marked `skip-worktree` among those `restore_staged` restores, and,
+  with `submodule.recurse`, a submodule that `reset_index` changes.
+- `diff.orderFile`, which orders what `git diff` lists, and a change of a
+  submodule where `diff.ignoreSubmodules`, a `submodule.<name>.ignore`
+  setting or a `.gitmodules` file may tell `git diff` to leave it out.
+  Refused by `staged_changes`, `has_staged_changes`, `added_paths` and
+  `check_staged`, as is a `GIT_BASENAME_FACTOR` outside 0 to 100.
+- A path whose attribute `diff` names a driver no `diff.<driver>` setting
+  defines while `diff.default.binary` is set, since the drivers Git knows
+  by itself differ by release; a driver name that is not UTF-8; and an
+  added last line without a line feed where the whitespace rule holds
+  `incomplete-line`, which only Git 2.53 and later know. Refused by
+  `check_staged`.
+- Attributes read from a tree (`attr.tree`, `GIT_ATTR_SOURCE`) or along
+  with a sparse index; an attributes file of 100 MiB or more, or with a
+  line of 2048 bytes or more, which Git releases read differently; a NUL
+  byte; an attribute named `builtin_*`; a `.gitattributes` the index
+  holds as a symbolic link or one in the work tree that is no file; and
+  the patterns refused in an ignore file (see above). Refused where
+  attributes are read.
 - A directory below the root of a checkout as the place of a `GitRepo`: the
   library opens a repository at its root (or at a bare repository) and
   does not search upwards. `discover` is the helper that searches.
@@ -536,8 +614,8 @@ work:
 - `manifest_history`, `ever_recorded`: `git log --all` with its history
   simplification over every ref.
 - Every network operation (`fetch`, `push`, `ls-remote`), for the reasons
-  under [Network operations stay with git](#network-operations-stay-with-git);
-  every write of an index, and everything that touches the work tree.
+  under [Network operations stay with git](#network-operations-stay-with-git),
+  and everything that touches the work tree.
 
 ### Known differences from `git`
 
@@ -624,6 +702,25 @@ and left:
   directory lists where Git 2.54 takes the first; an object stored more
   than once, in different packs or both packed and loose, may then be
   given another size on disk than such a `git` gives.
+- The writes of an index leave out the untracked cache (`UNTR`), which
+  `core.untrackedCache` and `feature.manyFiles` ask Git to write, the
+  extension of the file system monitor (`FSMN`) and the offsets that let
+  Git read an index in parallel (`EOIE`, `IEOT`): Git builds the first
+  two again the next time it looks at the work tree and reads the index
+  without the others. They write the checksum also where
+  `index.skipHash` or `feature.manyFiles` let Git 2.40 and later write
+  zeros, which every release reads and `git fsck` of an earlier one
+  would take for damage. They mark every entry that may be racily clean
+  for Git to look at its file again, where Git first compares the
+  content; and `reset_paths` leaves the entries it replaces without what
+  Git knew about their files, where `git reset` refreshes them. Either
+  way the next `git status` hashes those files once more.
+- The system's files are `/etc/gitconfig` (or `GIT_CONFIG_SYSTEM`) and
+  `/etc/gitattributes`, where a Git built for the prefix `/usr` reads
+  them. A Git built for another prefix, such as Homebrew's, reads them
+  below that prefix, and Apple's Git reads files of its installation as
+  well.
+- `check_staged` gives Git's report without colors.
 - `merge_bases` gives every best common ancestor, sorted by ID, where
   `git merge-base --all` sorts them by date. A publication whose task
   branch and base branch cross, so that they share several, refuses when
@@ -638,9 +735,10 @@ define it, which only the tests run (`backend_tests/oracle.rs`): on the
 same temporary repositories, in SHA-1 and SHA-256, on every supported
 shape of repository (loose, packed, loose over packed, linked checkout,
 separate Git directory, alternates, shallow, bare, replace refs, included
-configuration), on generated trees, histories and ignore
-patterns, and for writes on two equal copies of a repository that have to
-be equal afterwards. `backend_tests/unsupported.rs` holds one test for each
+configuration), on generated trees, histories, ignore patterns,
+attributes and staged changes (whitespace checks and renames), and for
+writes on two equal copies of a repository that have to be equal
+afterwards, index files byte for byte. `backend_tests/unsupported.rs` holds one test for each
 refused setup. Each test runs in a process of its own without `GIT_`
 variables, with `TZ=UTC` and with a home directory made for it that holds
 no configuration, so a variable set by `git bisect run` or a hook, the time

@@ -1433,7 +1433,7 @@ pub fn prepare_revision(
 /// requested metadata, remote configuration, and attribute files. Checkout
 /// still goes through Git so filters and file modes retain their semantics.
 fn materialize_preparation_controls(repo: &GitRepo, oid: &str, pointers: &[String]) -> Result<()> {
-    repo.run(["read-tree", "--reset", oid])?;
+    repo.reset_index(oid)?;
     let requested = pointers.iter().map(String::as_str).collect::<BTreeSet<_>>();
     let listing = repo.all_staged_entries(None)?;
     let mut attributes = Vec::new();

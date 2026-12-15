@@ -500,7 +500,7 @@ fn prepare_base_scopes(
         return Ok(());
     }
     let index = quarantine.join("base-index");
-    repo.run_with_index(&index, ["read-tree", base_oid], None, true)?;
+    repo.read_tree_into(&index, base_oid)?;
     let pathspecs = scopes
         .iter()
         .map(|scope| scope.path.clone())
@@ -550,15 +550,9 @@ fn backup_shared_index(repo: &GitRepo, quarantine: &Path) -> Result<()> {
 }
 
 fn reset_shared_index(context: &DiscardContext) -> Result<()> {
-    let mut args = vec![
-        "reset".to_owned(),
-        "-q".to_owned(),
-        context.snapshot.local_base_oid.clone(),
-        "--".to_owned(),
-    ];
-    args.extend(context.task.scopes());
-    context.admin_repo.run(args)?;
-    Ok(())
+    context
+        .admin_repo
+        .reset_paths(&context.snapshot.local_base_oid, &context.task.scopes())
 }
 
 fn restore_shared_index(repo: &GitRepo, quarantine: &Path) -> Result<()> {

@@ -921,11 +921,7 @@ impl PrivateIndex {
         if let Some(tree) = &self.tree {
             return Ok(tree.clone());
         }
-        let tree = repo
-            .run_with_index(&self.path, ["write-tree"], None, true)?
-            .stdout
-            .trim()
-            .to_owned();
+        let tree = repo.write_tree(&self.path)?;
         self.tree = Some(tree.clone());
         Ok(tree)
     }
@@ -978,7 +974,7 @@ fn stage_private_index(
         });
     }
     let writes = crate::git::work_tree_writes();
-    repo.run_with_index(&path, ["read-tree", base], None, true)?;
+    repo.read_tree_into(&path, base)?;
     remove_output_paths_from_index(repo, &path, recipe.before.iter())?;
     stage_scopes(repo, config, base, &path, scopes)?;
     remove_output_paths_from_index(repo, &path, recipe.after.iter())?;
@@ -1036,12 +1032,7 @@ fn validate_private_index(
     check_large_files(repo, scopes, &index.base, policy)?;
     // The check reads only the index and the base commit.
     if !index.checked {
-        repo.run_with_index(
-            &index.path,
-            ["diff", "--cached", "--check", &index.base, "--"],
-            None,
-            true,
-        )?;
+        repo.check_staged(&index.path, &index.base)?;
         index.checked = true;
     }
     check_task_documentation(repo, &index.path, &index.base, &index.paths, policy)?;
@@ -1216,14 +1207,8 @@ fn remove_output_paths_from_index<'a>(
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect::<BTreeSet<_>>();
     if !tracked.is_empty() {
-        let mut input = tracked.into_iter().collect::<Vec<_>>().join("\0");
-        input.push('\0');
-        repo.run_with_index(
-            index,
-            ["update-index", "--force-remove", "-z", "--stdin"],
-            Some(&input),
-            true,
-        )?;
+        let paths = tracked.iter().map(String::as_str).collect::<Vec<_>>();
+        repo.unstage(index, &paths)?;
     }
     Ok(())
 }
@@ -1352,25 +1337,10 @@ fn acquire_storage_locks(local_state_dir: &Path, names: &[String]) -> Result<Vec
 }
 
 fn changed_paths(repo: &GitRepo, index: &Path, base: &str) -> Result<Vec<String>> {
-    let output = repo.run_with_index(
-        index,
-        [
-            "diff",
-            "--cached",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            base,
-            "--",
-        ],
-        None,
-        true,
-    )?;
-    let mut paths: Vec<String> = output
-        .stdout
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
+    let mut paths: Vec<String> = repo
+        .staged_changes(Some(index), Some(base), &[])?
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect();
     paths.sort();
     Ok(paths)
@@ -1761,7 +1731,7 @@ fn check_committed_documentation(
     if index.exists() {
         fs::remove_file(&index).at(&index)?;
     }
-    repo.run_with_index(&index, ["read-tree", base_oid], None, true)?;
+    repo.read_tree_into(&index, base_oid)?;
     remove_output_paths_from_index(repo, &index, policy.local_only.iter())?;
     stage_scopes(repo, policy.config, base_oid, &index, scopes)?;
     remove_stored_outputs_from_index(repo, &index, &s3.outputs)?;
@@ -2085,27 +2055,7 @@ fn bulk_publication_warning(files: u64, bytes: u64) -> Option<TransactionWarning
 /// file at once, which would otherwise read as the largest arrival the task
 /// ever made.
 fn added_paths(repo: &GitRepo, index: &Path, base: &str) -> Result<Vec<String>> {
-    let output = repo.run_with_index(
-        index,
-        [
-            "diff",
-            "--cached",
-            "--name-only",
-            "--find-renames",
-            "--diff-filter=A",
-            "-z",
-            base,
-            "--",
-        ],
-        None,
-        true,
-    )?;
-    Ok(output
-        .stdout
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(ToOwned::to_owned)
-        .collect())
+    repo.added_paths(index, base)
 }
 
 fn check_large_files(
@@ -2646,12 +2596,7 @@ fn reconcile_from_fork_point(
         }
         (None, None) => {
             if staged.is_some() {
-                repo.run_with_index(
-                    index,
-                    ["update-index", "--force-remove", "--", CONFIG_NAME],
-                    None,
-                    true,
-                )?;
+                repo.unstage(index, &[CONFIG_NAME])?;
             }
             None
         }
@@ -3176,11 +3121,7 @@ fn archived_git_lfs_requirement(
     if destinations.is_empty() {
         return Ok(None);
     }
-    let tree = repo
-        .run_with_index(index, ["write-tree"], None, true)?
-        .stdout
-        .trim()
-        .to_owned();
+    let tree = repo.write_tree(index)?;
     let destinations = destinations.into_iter().collect::<Vec<_>>();
     let mut candidates = BTreeMap::new();
     for record in repo.list_tree(&tree, &destinations, false, true)? {
@@ -3304,18 +3245,7 @@ fn stage_config_content(repo: &GitRepo, index: &Path, mode: &str, content: &str)
 }
 
 fn stage_config_entry(repo: &GitRepo, index: &Path, mode: &str, oid: &str) -> Result<()> {
-    repo.run_with_index(
-        index,
-        [
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("{mode},{oid},{CONFIG_NAME}"),
-        ],
-        None,
-        true,
-    )?;
-    Ok(())
+    repo.stage_entry(index, mode, oid, CONFIG_NAME)
 }
 
 /// The schema a task manifest declares, read without validating the rest.

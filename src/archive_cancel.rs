@@ -1103,26 +1103,13 @@ fn restore_branch(repo: &GitRepo, attempt: &mut Attempt) -> Result<()> {
         // the archive's tree in a new local commit using a disposable index.
         let temp = tempfile::tempdir().at(&repo.root)?;
         let index = temp.path().join("index");
-        repo.run_with_index(&index, ["read-tree", &current], None, true)?;
-        repo.run_with_index(
+        repo.read_tree_into(&index, &current)?;
+        repo.restore_staged(
             &index,
-            [
-                "restore",
-                "--source",
-                baseline,
-                "--staged",
-                "--",
-                &attempt.source,
-                &attempt.destination,
-            ],
-            None,
-            true,
+            baseline,
+            &[attempt.source.clone(), attempt.destination.clone()],
         )?;
-        let tree = repo
-            .run_with_index(&index, ["write-tree"], None, true)?
-            .stdout
-            .trim()
-            .to_owned();
+        let tree = repo.write_tree(&index)?;
         let commit = repo.commit_tree(
             &tree,
             &[&current],
