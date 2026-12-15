@@ -3,6 +3,48 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.24] - 2026-12-14
+
+`plan` and `publish` start fewer `git` processes. A publication lists the
+work tree of its scopes once and keeps Git's answer until it writes into
+the work tree, and when it wrote nothing in between it stages one private
+index where it staged three, copying it for the later steps. On the
+synthetic workspace of 0.8.23 (200 tasks, 38,804 tracked files; macOS on
+Apple Silicon, Git 2.54.0, the median of five runs taken in turn with
+0.8.23), `publish` of 50 new files took 0.67 s instead of 1.40 s and
+started 20 `git` processes instead of 56, and `plan` took 0.46 s instead
+of 0.79 s with 14 processes instead of 34. `docs/performance.md` lists the
+measurements.
+
+### Changed
+
+- The work-tree listing of a publication (`git ls-files --cached
+  --others`) runs for each of its two sets of scopes when it starts and,
+  in `publish`, once more before the placement, instead of 23 times.
+  Git's answer is kept while the publication runs, and only the presence
+  of each listed path is looked up again at each use. Every write of the
+  program into a work tree is announced and drops what is kept: every
+  call of the storage engine, even one that only reads, a receipt or a
+  record rewritten, metadata restored. So does a staged path that a kept
+  answer does not name, a file that another process added meanwhile. The
+  listing itself stays with `git`.
+- The pre-flight index and the final index of a publication are copies of
+  the preview index when nothing was written into the work tree since the
+  preview was staged and they leave out the same paths. The changed
+  paths, the whitespace check, the requirement reconciliation, the tree
+  and the ignored entries read from the preview carry over, and the
+  storage usage is measured again on the preview's tree. A publication
+  whose scopes hold storage metadata calls the storage engine, and so
+  stages each index afresh as before. Without a write, a file that
+  another process changes after the preview was staged is published as
+  the preview held it, and the change stays for a later publication;
+  before, the final index took it in. A large file that another process
+  writes after the preview was staged and before the placement is placed
+  with the others.
+- The reconciliation of `minimum_cli_version` no longer writes the
+  configuration entry of a private index that already holds it, which
+  saves one `git update-index` per index.
+
 ## [0.8.23] - 2026-12-14
 
 Local commands start fewer `git` processes and repeat less of their own

@@ -49,6 +49,13 @@ done in the process by the `gix` library (`src/git/library.rs`,
   home directory made for it. A test that writes into that home asserts
   that the file `.workspace-mgr-test-home` is there.
 
+A publication keeps its work-tree listings while it runs
+(`GitRepo::keep_listings`). Code on its way that writes into a work tree, a
+file, an ignore rule or the shared index, holds a `git::WorkTreeWrite` for
+as long as it writes; without one, a kept listing goes on naming what was
+there before. A call of the storage engine announces itself in
+`native_engine::execute`.
+
 The system's Git config (`/etc/gitconfig`) cannot be hidden without a `GIT_`
 variable, so these tests assume it sets nothing that changes how Git stores
 or reads a repository (such as `safe.bareRepository`, `pack.indexVersion` or

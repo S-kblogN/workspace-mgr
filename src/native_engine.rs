@@ -720,6 +720,11 @@ pub(crate) enum Operation {
 }
 
 pub(crate) fn execute(cwd: &Path, operation: &Operation) -> Result<CommandOutput> {
+    // Every operation counts as a write into the work tree, one that only
+    // reads as well, so that no listing kept by a command depends on what
+    // each operation writes; the test hook below stands for a background
+    // writer, which may write during any of them.
+    let _write = crate::git::WorkTreeWrite::start();
     #[cfg(feature = "test-storage")]
     if let Some(hook) = std::env::var_os("WORKSPACE_MGR_TEST_STORAGE_HOOK") {
         let hook = hook

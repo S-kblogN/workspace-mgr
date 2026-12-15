@@ -455,7 +455,16 @@ work:
   attributes.
 - `visible_paths`, `ignores_untracked`: untracked files are found by Git's
   walk of the work tree, with its rules for the index, ignored directories
-  and nested repositories, which the program does not repeat.
+  and nested repositories, which the program does not repeat. A
+  publication asks `visible_paths` about the same scopes many times, so it
+  keeps Git's answer for each set of scopes while it runs and looks up
+  only the presence of each path again, which leaves out a file that is
+  gone. Every write of the program into a work tree on the way is
+  announced and drops what is kept: every call of the storage engine, even
+  one that only reads, a receipt or a record rewritten, metadata restored.
+  So does a staged path that a kept answer does not name, a file that
+  another process added meanwhile, and the placement that `publish`
+  applies lists the work tree anew.
 - `shadow_ignore_rules`, `shadow_ignored`: ignore rules asked against a
   stand-in work tree without a repository of its own.
 - `changed_path_lines`: rename detection and Git's quoting of paths.
@@ -1172,7 +1181,22 @@ For a task publication, the CLI:
 
 Deliverable and infrastructure target refs remain unmounted. Publication uses
 a private Git index and commit-tree to advance the task ref without switching
-the shared checkout or resetting its index. A `.workspace-mgr.toml` reconciled
+the shared checkout or resetting its index. The preview index of step 4, the
+pre-flight index that step 6 checks before it reconciles metadata, the tree
+that step 6 measures again and the index of steps 7 and 8 are staged the
+same way from the same base, each leaving out the paths it must. When the
+program wrote nothing into the work tree since the earlier one was staged
+and the later one leaves out the same paths, the later is a copy of the
+earlier, and what was checked or read from it (the changed paths, the
+whitespace check, the requirement reconciliation, the tree and the ignored
+entries) carries over. Every call of the storage engine counts as such a
+write, even one that only reads, so a publication whose scopes hold storage
+metadata stages each index afresh, as does one that places content or
+rewrites a receipt. Without a write, a file that another process changes
+after the preview was staged is published as the preview held it, and the
+change stays in the work tree for a later publication; a large file that
+appears after the preview was staged and before the placement of step 6 is
+placed with the others, since that placement lists the work tree anew. A `.workspace-mgr.toml` reconciled
 only for publication stays in the published tree; it does not overwrite the
 shared checkout's file.
 
@@ -1182,7 +1206,7 @@ revision must never reference missing S3 content. Publication never switches or
 rewrites the shared checkout's working files.
 
 The usage re-checks in steps 6 and 9 guard against content that changes while
-publication runs. A refusal there leaves local placement and S3 metadata
+publication runs, which a fresh staging takes in. A refusal there leaves local placement and S3 metadata
 applied, like any other failure after placement. A refusal in step 9 may also
 leave an unreferenced uploaded S3 version, which counts as projected usage
 until a later publication succeeds. `plan` and `publish --dry-run` stop after

@@ -1039,3 +1039,86 @@ fn planning_large_storage_directories_keeps_cache_discovery_constant() {
         serde_json::json!([pointer])
     );
 }
+
+/// Another process may write into a task while it is published. A large file
+/// that appears after the preview was staged and checked, and before the
+/// placement, is placed with the others: the placement lists the work tree as
+/// it is then, so the staging after it does not take the file into Git.
+#[cfg(unix)]
+#[test]
+fn a_large_file_that_appears_after_the_preview_is_placed_with_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = GitFixture::new();
+    let storage_remote = fixture.root.join("storage-remote");
+    workspace(
+        &fixture.seed,
+        ["manage", "--s3-url", storage_remote.to_str().unwrap()],
+    );
+    fixture.commit_seed("Initialize automatic storage policy");
+    fixture.clone_shared();
+    workspace(
+        &fixture.shared,
+        [
+            "task",
+            "create",
+            "late-large",
+            "--title",
+            "Late large",
+            "--purpose",
+            "Place a large file that appears during a publication.",
+            "--timestamp",
+            "20260829-170457",
+        ],
+    );
+    let task_id = "20260829-170457-late-large";
+    let task = fixture.shared.join(task_id);
+    document_task(&task);
+    std::fs::write(task.join("first.bin"), vec![7_u8; 10_485_761]).unwrap();
+    // Git runs this hook after each write of an index. The first `write-tree`
+    // of a private index is the preview's, after its scopes were listed,
+    // staged and checked; the hook stands for a process that writes a second
+    // large file then.
+    let written = fixture.root.join("late.written");
+    let hook = fixture.shared.join(".git/hooks/post-index-change");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n\
+             [ -n \"$GIT_INDEX_FILE\" ] || exit 0\n\
+             [ -e '{written}' ] && exit 0\n\
+             ps -o args= -p \"$PPID\" | grep -Eq ' write-tree( |$)' || exit 0\n\
+             head -c 10485761 /dev/zero > '{late}'\n\
+             : > '{written}'\n",
+            written = written.display(),
+            late = task.join("late.bin").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let published = workspace(&task, ["publish", "-m", "Publish a late large file"]);
+    assert_eq!(json(&published)["status"], "pushed");
+    assert!(written.exists());
+    let commit = json(&published)["commit_oid"].as_str().unwrap().to_owned();
+    let listed = git(
+        &fixture.shared,
+        ["ls-tree", "-r", "--name-only", &commit, "--", task_id],
+    );
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    for name in ["first.bin", "late.bin"] {
+        assert!(task.join(format!("{name}.wm-storage.json")).is_file());
+        assert!(
+            listed
+                .lines()
+                .any(|line| line == format!("{task_id}/{name}.wm-storage.json")),
+            "{listed}"
+        );
+        assert!(
+            !listed
+                .lines()
+                .any(|line| line == format!("{task_id}/{name}")),
+            "{listed}"
+        );
+    }
+}

@@ -2093,6 +2093,7 @@ impl MetadataSnapshot {
     }
 
     fn restore(self) -> Result<()> {
+        let _write = crate::git::WorkTreeWrite::start();
         for file in self.files {
             match file.contents {
                 Some(contents) => atomic_write_bytes(&file.path, &contents)?,

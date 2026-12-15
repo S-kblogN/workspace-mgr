@@ -1178,7 +1178,112 @@ impl GitRepo {
             .collect()
     }
 
+    /// The files of the work tree inside `scopes` that Git tracks in the
+    /// shared index or would add (`git ls-files --cached --others
+    /// --exclude-standard`), present on disk, sorted, without the private
+    /// state of the program. While the command keeps listings
+    /// ([`Self::keep_listings`]), Git's answer is kept for the same scopes
+    /// until a write into a work tree is announced, and only the presence
+    /// of each path is looked up again.
     pub fn visible_paths(&self, scopes: &[String]) -> Result<Vec<String>> {
+        let listed = self.listed_paths(scopes)?;
+        present_paths(
+            &self.root,
+            &listed.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
+    /// Git's answer for [`Self::visible_paths`] before the presence check:
+    /// the kept one, or a new one that is kept.
+    fn listed_paths(&self, scopes: &[String]) -> Result<std::sync::Arc<Vec<String>>> {
+        let writes = {
+            let kept = KEPT_LISTINGS.lock().expect("kept listings");
+            if kept.writing == 0
+                && let Some(found) = kept
+                    .roots
+                    .get(&self.root)
+                    .and_then(|root| root.listings.get(scopes))
+            {
+                return Ok(found.clone());
+            }
+            kept.writes
+        };
+        let listed = std::sync::Arc::new(self.list_visible_paths(scopes)?);
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        // A write announced while Git listed may have changed what it saw.
+        if kept.writing == 0
+            && kept.writes == writes
+            && let Some(root) = kept.roots.get_mut(&self.root)
+        {
+            root.listings.insert(scopes.to_vec(), listed.clone());
+        }
+        Ok(listed)
+    }
+
+    /// Whether the listings kept in this repository still hold as far as
+    /// `found` shows: `found` are paths inside `scopes` that were read from
+    /// the work tree since, such as those a staging changed, and each that
+    /// is on disk must be named by every listing kept for `scopes` or for
+    /// scopes that hold all of them. A file that appeared after such a
+    /// listing fails this; then everything kept is dropped, as after an
+    /// announced write, and the change is counted among the writes
+    /// ([`work_tree_writes`]). A listing kept for other scopes cannot be
+    /// told apart from one that misses such a file, and is dropped. With
+    /// nothing kept there is nothing to hold.
+    pub(crate) fn kept_listing_holds(&self, scopes: &[String], found: &[String]) -> Result<bool> {
+        let listings = {
+            let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+            let Some(root) = kept.roots.get_mut(&self.root) else {
+                return Ok(true);
+            };
+            // No scopes stand for the whole work tree.
+            root.listings.retain(|listed, _| {
+                listed.is_empty()
+                    || (!scopes.is_empty() && scopes.iter().all(|scope| listed.contains(scope)))
+            });
+            root.listings.values().cloned().collect::<Vec<_>>()
+        };
+        let unlisted = found
+            .iter()
+            .filter(|path| {
+                listings
+                    .iter()
+                    .any(|listed| listed.binary_search(path).is_err())
+            })
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if present_paths(&self.root, &unlisted)?.is_empty() {
+            return Ok(true);
+        }
+        KEPT_LISTINGS.lock().expect("kept listings").written();
+        Ok(false)
+    }
+
+    /// Drops the listings kept in this repository without counting a
+    /// write, so that the next listing of each set of scopes is Git's
+    /// answer of that moment, while what was staged or read before stays
+    /// as good as it was.
+    pub(crate) fn forget_listings(&self) {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        if let Some(root) = kept.roots.get_mut(&self.root) {
+            root.listings.clear();
+        }
+    }
+
+    /// Keeps the listings of [`Self::visible_paths`] in this repository
+    /// until the value returned is dropped. A command holds it while it
+    /// reads the same scopes again and again; every write it makes into the
+    /// work tree in the meantime must be announced with
+    /// [`WorkTreeWrite::start`], which drops what is kept.
+    pub(crate) fn keep_listings(&self) -> KeptListings {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        kept.roots.entry(self.root.clone()).or_default().holders += 1;
+        KeptListings {
+            root: self.root.clone(),
+        }
+    }
+
+    fn list_visible_paths(&self, scopes: &[String]) -> Result<Vec<String>> {
         let mut args = vec![
             "ls-files".to_owned(),
             "--cached".to_owned(),
@@ -1193,14 +1298,14 @@ impl GitRepo {
             args.extend(scopes.iter().cloned());
         }
         let listed = self.run(args)?.stdout;
-        let candidates = listed
+        let mut paths = listed
             .split('\0')
             .filter(|path| !path.is_empty())
             // Private state stays outside content discovery even before an
             // upgraded checkout regenerates the root ignore rules.
             .filter(|path| !Path::new(path).starts_with(crate::local_state::LOCAL_STATE_PATH))
+            .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
-        let mut paths = present_paths(&self.root, &candidates)?;
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -2105,6 +2210,91 @@ pub(crate) fn pathspec_batches(paths: &[String]) -> Vec<&[String]> {
     batches
 }
 
+/// The work-tree listings that commands keep ([`GitRepo::keep_listings`]),
+/// and the writes into a work tree that the program announced.
+static KEPT_LISTINGS: std::sync::Mutex<Listings> = std::sync::Mutex::new(Listings {
+    roots: BTreeMap::new(),
+    writing: 0,
+    writes: 0,
+});
+
+struct Listings {
+    roots: BTreeMap<PathBuf, KeptRoot>,
+    /// How many announced writes are under way; nothing is kept or given
+    /// from what is kept meanwhile.
+    writing: usize,
+    /// How many writes were announced in this process, each counted when
+    /// it starts and again when it ends.
+    writes: u64,
+}
+
+#[derive(Default)]
+struct KeptRoot {
+    holders: usize,
+    /// Git's answers by scopes, sorted, before the presence check.
+    listings: BTreeMap<Vec<String>, std::sync::Arc<Vec<String>>>,
+}
+
+impl Listings {
+    fn written(&mut self) {
+        self.writes += 1;
+        for root in self.roots.values_mut() {
+            root.listings.clear();
+        }
+    }
+}
+
+/// Keeps work-tree listings of a repository while it lives; see
+/// [`GitRepo::keep_listings`].
+#[must_use = "listings are kept only while this value lives"]
+pub(crate) struct KeptListings {
+    root: PathBuf,
+}
+
+impl Drop for KeptListings {
+    fn drop(&mut self) {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        if let Some(root) = kept.roots.get_mut(&self.root) {
+            root.holders -= 1;
+            if root.holders == 0 {
+                kept.roots.remove(&self.root);
+            }
+        }
+    }
+}
+
+/// A write of the program into a work tree: a file, an ignore rule or the
+/// shared index. From its start to its end no work-tree listing is kept or
+/// given from what was kept, and what was kept before is dropped, in every
+/// repository, so a listing taken afterwards sees what was written.
+#[must_use = "the write is announced as ended when this value is dropped"]
+pub(crate) struct WorkTreeWrite(());
+
+impl WorkTreeWrite {
+    pub(crate) fn start() -> Self {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        kept.writing += 1;
+        kept.written();
+        Self(())
+    }
+}
+
+impl Drop for WorkTreeWrite {
+    fn drop(&mut self) {
+        let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
+        kept.writing -= 1;
+        kept.written();
+    }
+}
+
+/// How many writes into a work tree the program announced so far
+/// ([`WorkTreeWrite`]), each counted when it starts and again when it
+/// ends. Two equal readings taken outside any write enclose no write of
+/// the program.
+pub(crate) fn work_tree_writes() -> u64 {
+    KEPT_LISTINGS.lock().expect("kept listings").writes
+}
+
 /// The paths below `root` that are there, in the order given: a path whose
 /// file or a directory on the way to it is missing is left out, and any
 /// other failure to look is an error. A long listing is looked at by several
@@ -2374,6 +2564,114 @@ mod tests {
         })
         .unwrap();
         assert_eq!(visited, 1_001);
+    }
+
+    #[test]
+    fn kept_listings_are_given_again_until_a_write_is_announced() {
+        // What is kept belongs to the process: no other test may announce
+        // a write meanwhile.
+        if !twin::alone!() {
+            return;
+        }
+        let (_directory, repo) = fixture();
+        fs::write(repo.root.join("tracked"), "tracked").unwrap();
+        commit(&repo);
+        fs::create_dir(repo.root.join("scope")).unwrap();
+        fs::write(repo.root.join("scope/untracked"), "untracked").unwrap();
+        fs::write(repo.root.join("removed"), "removed").unwrap();
+        let all = Vec::new();
+        let scope = vec!["scope".to_owned()];
+        let kept = repo.keep_listings();
+        assert_eq!(
+            repo.visible_paths(&all).unwrap(),
+            ["removed", "scope/untracked", "tracked"]
+        );
+        assert_eq!(repo.visible_paths(&scope).unwrap(), ["scope/untracked"]);
+        // Unannounced, a new file is not seen; a file that is gone is.
+        fs::write(repo.root.join("scope/added"), "added").unwrap();
+        fs::remove_file(repo.root.join("removed")).unwrap();
+        assert_eq!(
+            repo.visible_paths(&all).unwrap(),
+            ["scope/untracked", "tracked"]
+        );
+        assert_eq!(repo.visible_paths(&scope).unwrap(), ["scope/untracked"]);
+        let before = work_tree_writes();
+        let write = WorkTreeWrite::start();
+        // During a write every listing is new and none is kept.
+        assert_eq!(
+            repo.visible_paths(&scope).unwrap(),
+            ["scope/added", "scope/untracked"]
+        );
+        fs::write(repo.root.join("scope/during"), "during").unwrap();
+        assert_eq!(
+            repo.visible_paths(&scope).unwrap(),
+            ["scope/added", "scope/during", "scope/untracked"]
+        );
+        drop(write);
+        assert_eq!(work_tree_writes(), before + 2);
+        assert_eq!(
+            repo.visible_paths(&all).unwrap(),
+            ["scope/added", "scope/during", "scope/untracked", "tracked"]
+        );
+        // After the write, what is listed is kept again.
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 3);
+        fs::write(repo.root.join("scope/later"), "later").unwrap();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 3);
+        // Forgotten, it is listed anew, without a write counted, and kept.
+        let writes = work_tree_writes();
+        repo.forget_listings();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 4);
+        assert_eq!(work_tree_writes(), writes);
+        fs::write(repo.root.join("scope/forgotten"), "forgotten").unwrap();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 4);
+        // Without a holder, nothing is kept.
+        drop(kept);
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 5);
+        fs::write(repo.root.join("scope/unkept"), "unkept").unwrap();
+        assert_eq!(repo.visible_paths(&scope).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_kept_listing_without_a_file_that_appeared_is_dropped() {
+        // As above, alone in its process.
+        if !twin::alone!() {
+            return;
+        }
+        let (_directory, repo) = fixture();
+        fs::create_dir_all(repo.root.join("scope/inner")).unwrap();
+        fs::write(repo.root.join("scope/listed"), "listed").unwrap();
+        let all = Vec::new();
+        let scopes = vec!["scope".to_owned()];
+        let wider = vec!["scope".to_owned(), "scope.record".to_owned()];
+        let inner = vec!["scope/inner".to_owned()];
+        let found = vec!["scope/appeared".to_owned(), "scope/listed".to_owned()];
+        // With nothing kept there is nothing to hold.
+        assert!(repo.kept_listing_holds(&scopes, &found).unwrap());
+        let _kept = repo.keep_listings();
+        assert_eq!(repo.visible_paths(&wider).unwrap(), ["scope/listed"]);
+        assert!(repo.visible_paths(&inner).unwrap().is_empty());
+        fs::write(repo.root.join("scope/inner/unseen"), "unseen").unwrap();
+        // A path that is not on disk leaves the listing of wider scopes as
+        // it is; the one of narrower scopes cannot be checked and is gone.
+        assert!(repo.kept_listing_holds(&scopes, &found).unwrap());
+        assert_eq!(repo.visible_paths(&wider).unwrap(), ["scope/listed"]);
+        assert_eq!(repo.visible_paths(&inner).unwrap(), ["scope/inner/unseen"]);
+        // A file that appeared after the listing of the wider scopes, and
+        // before the first of the scopes themselves.
+        fs::write(repo.root.join("scope/appeared"), "appeared").unwrap();
+        let now = ["scope/appeared", "scope/inner/unseen", "scope/listed"];
+        assert_eq!(repo.visible_paths(&scopes).unwrap(), now);
+        let before = work_tree_writes();
+        assert!(!repo.kept_listing_holds(&scopes, &found).unwrap());
+        assert_eq!(work_tree_writes(), before + 1);
+        assert_eq!(repo.visible_paths(&wider).unwrap(), now);
+        assert_eq!(repo.visible_paths(&scopes).unwrap(), now);
+        assert!(repo.kept_listing_holds(&scopes, &found).unwrap());
+        // For the whole work tree, only a listing of the whole is checked.
+        fs::write(repo.root.join("scope/late"), "late").unwrap();
+        assert_eq!(repo.visible_paths(&scopes).unwrap(), now);
+        assert!(repo.kept_listing_holds(&all, &[]).unwrap());
+        assert_eq!(repo.visible_paths(&scopes).unwrap().len(), 4);
     }
 
     /// Runs the test `module::name` once more in a process of its own for

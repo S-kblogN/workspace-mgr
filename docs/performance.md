@@ -26,9 +26,9 @@ run independent computation or network requests concurrently.
   (`history_changes`) start none either, except that Git is asked once per
   repository and process for its configuration (one `config --list`), and
   that the first `tree_changes` of a process, and the first after the index
-  file changed, is one `git diff-tree`. The process counts of ref deletions,
-  commits, index writes, work-tree operations and network operations are
-  unchanged. Every ref listing of a remote and every fetch is still one
+  file changed, is one `git diff-tree`. Ref deletions, commits, index
+  writes, work-tree operations and network operations still run `git`.
+  Every ref listing of a remote and every fetch is still one
   `git` process: over `file://` the library saved 6 to 12 ms per listing
   and 30 to 50 ms per fetch with nothing to fetch, and could not be
   stopped at a limit; see
@@ -44,6 +44,18 @@ run independent computation or network requests concurrently.
   once per command and commit; an object that was not stored at the
   first look is looked for again each time. A work-tree listing of more
   than 2,048 paths checks their presence in up to eight threads.
+- A publication lists the work tree of its scopes when it starts and, in
+  `publish`, once more before the placement (since 0.8.24): Git's answer
+  (`git ls-files --cached --others`) is kept for each set of scopes until
+  the program writes into a work tree, and only the presence of the
+  listed paths is looked up at each use. Every call of the storage engine
+  counts as a write, even one that only reads. When nothing was written
+  in between, the pre-flight and final private indexes are copies of the
+  preview index, with the changed paths, the whitespace check and the
+  tree read from it, so a publication whose scopes hold no storage
+  metadata runs one `read-tree`, one `add` and one `write-tree`. The
+  configuration entry of a private index is written only when its
+  reconciliation changes it.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.
@@ -699,3 +711,39 @@ writes of the private indexes (`read-tree`, `add`, `update-index`,
 --cached`), and the transfers with the remote (`ls-remote`, `fetch`,
 `push`). The release binary grew from 13,755,344 to 13,905,920 bytes
 (1.1%) with one new crate, `gix-pathspec`.
+
+### Local commands, 0.8.23 and 0.8.24
+
+The same script and fixture compared the build of 0.8.23 with the build of
+0.8.24, five times each in turn, on the same machine (Apple M4, macOS
+27.2.1, Git 2.54.0). The system's file indexing ran meanwhile, busy with
+the copies of the fixture, so both builds ran slower than in the table
+above; the table gives the medians.
+
+| Command | 0.8.23 | 0.8.24 | `git` processes |
+| --- | --- | --- | --- |
+| `refresh`, nothing to bring | 306 ms | 276 ms | 5 → 5 |
+| `task list` | 43 ms | 40 ms | 0 → 0 |
+| `task status` | 56 ms | 56 ms | 2 → 2 |
+| `task create` | 94 ms | 97 ms | 3 → 3 |
+| `plan`, 50 new files | 789 ms | 456 ms | 34 → 14 |
+| `publish`, 50 new files | 1,398 ms | 667 ms | 56 → 20 |
+| `refresh`, 1,200 changed files | 696 ms | 683 ms | 10 → 10 |
+
+Only `plan` and `publish` changed; the other rows differ by the noise of
+the machine. Of the 36 processes that `publish` no longer starts, 21 are
+listings of the work tree (`git ls-files --cached --others`, 23 runs
+before, 2 now: one for the scopes and one for the scopes with the storage
+records beside them), and 15 are the writes and reads of the private
+indexes that the copies of the preview index make needless: 2 `read-tree`,
+3 `add`, 3 `update-index`, 2 `write-tree`, 2 comparisons with the base
+(`diff --cached --name-only`), 2 whitespace checks (`diff --cached
+--check`) and 1 `status --ignored`. Time inside `git`, as Git's trace
+counts it, went from 637 ms to 282 ms; what remains is the one staging of
+the scopes (`read-tree`, `add`, `write-tree`), the transfers with the
+remote (`fetch`, `push`, `ls-remote`), the two listings and the checks of
+the staged index. A publication that places, uploads or restores content
+lists the work tree again and stages its later indexes afresh after each
+such write, as 0.8.23 did, and saves only between its writes. The release
+binary grew from 13,905,920 to 13,922,384 bytes
+(0.1%).
