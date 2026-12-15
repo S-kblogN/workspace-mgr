@@ -26,19 +26,10 @@ fn validate_roots(repo: &GitRepo, roots: &[String]) -> Result<()> {
         .iter()
         .map(|root| format!(":(literal){root}"))
         .collect::<Vec<_>>();
-    let mut tracked = BTreeSet::new();
-    for batch in crate::git::pathspec_batches(&literals) {
-        let mut args = vec!["ls-files", "-z", "--"];
-        args.extend(batch.iter().map(String::as_str));
-        let output = repo.run_bytes(args, None)?;
-        tracked.extend(
-            output
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|path| !path.is_empty())
-                .map(<[u8]>::to_vec),
-        );
-    }
+    let tracked = repo
+        .staged_paths(None, &literals)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
     let rules = shared_ignore_rules(repo, roots, None)?;
     for root in roots {
         if contains_tracked_path(&tracked, root.as_bytes()) {
@@ -181,12 +172,9 @@ pub(crate) fn roots(repo: &GitRepo, source: &str) -> Result<Vec<String>> {
 
 fn opaque_ignored_directories(repo: &GitRepo, source: &str) -> Result<BTreeSet<Vec<u8>>> {
     let literal = format!(":(literal){source}");
-    let tracked = repo.run_bytes(["ls-files", "-z", "--", &literal], None)?;
-    let tracked = tracked
-        .stdout
-        .split(|byte| *byte == b'\0')
-        .filter(|path| !path.is_empty())
-        .map(<[u8]>::to_vec)
+    let tracked = repo
+        .staged_paths(None, std::slice::from_ref(&literal))?
+        .into_iter()
         .collect::<BTreeSet<_>>();
     let ignored = repo.run_bytes(
         [
@@ -248,28 +236,13 @@ fn shared_ignore_source(raw: &[u8]) -> bool {
 }
 
 fn indexed_gitlinks(repo: &GitRepo, source: &str) -> Result<BTreeSet<String>> {
-    let listing = repo.run_bytes(
-        [
-            "ls-files",
-            "--stage",
-            "-z",
-            "--",
-            &format!(":(literal){source}"),
-        ],
-        None,
-    )?;
+    let listing = repo.staged_entries(None, &[format!(":(literal){source}")])?;
     let mut roots = BTreeSet::new();
-    for entry in listing.stdout.split(|byte| *byte == b'\0') {
-        // Do not decode or constrain unrelated tracked payload names.
-        if !entry.starts_with(b"160000 ") {
-            continue;
-        }
-        let Some(separator) = entry.iter().position(|byte| *byte == b'\t') else {
-            return Err(Error::message("invalid outer Git index listing"));
-        };
-        let path = std::str::from_utf8(&entry[separator + 1..])
+    // Do not decode or constrain unrelated tracked payload names.
+    for entry in listing.into_iter().filter(|entry| entry.mode == "160000") {
+        let path = String::from_utf8(entry.path)
             .map_err(|_| Error::message("nested Git index paths must be UTF-8"))?;
-        roots.insert(path.to_owned());
+        roots.insert(path);
     }
     Ok(roots)
 }

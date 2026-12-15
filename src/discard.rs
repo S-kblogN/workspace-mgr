@@ -501,9 +501,15 @@ fn prepare_base_scopes(
     }
     let index = quarantine.join("base-index");
     repo.run_with_index(&index, ["read-tree", base_oid], None, true)?;
-    let mut list_args = vec!["ls-files".to_owned(), "-z".to_owned(), "--".to_owned()];
-    list_args.extend(scopes.iter().map(|scope| scope.path.clone()));
-    let paths = repo.run_with_index(&index, list_args, None, true)?.stdout;
+    let pathspecs = scopes
+        .iter()
+        .map(|scope| scope.path.clone())
+        .collect::<Vec<_>>();
+    let mut paths = String::new();
+    for path in repo.staged_paths(Some(&index), &pathspecs)? {
+        paths.push_str(&String::from_utf8_lossy(&path));
+        paths.push('\0');
+    }
     if paths.is_empty() {
         return Ok(());
     }

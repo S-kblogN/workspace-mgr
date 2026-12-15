@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::super::{
-    Changed, ConfigForm, DecidingRule, Expected, GitRepo, ListedObject, Start, TreeChange,
-    TreeEntry, TreeRecord, command_detail, deciding_rules, ignore_query, invalid_remote_name,
-    is_oid, pathspec_batches, refuse_unsafe_remote_name, skipped_ref_warning,
+    Changed, ConfigForm, DecidingRule, Expected, GitRepo, ListedObject, StagedEntry, Start,
+    TreeChange, TreeEntry, TreeRecord, Worktree, command_detail, deciding_rules, ignore_query,
+    invalid_remote_name, is_oid, pathspec_batches, refuse_unsafe_remote_name, skipped_ref_warning,
 };
 use crate::error::{Error, Result};
 use crate::process::{CommandOutput, run_bytes, run_unchecked};
@@ -83,6 +83,16 @@ pub(crate) trait Queries {
     fn validate_branch(&self, branch: &str) -> Result<()>;
     fn validate_remote_name(&self, remote: &str) -> Result<()>;
     fn object_format(&self) -> Result<String>;
+    /// The entries of the index, or of the private index `index`, that
+    /// `pathspecs` select, every entry for none; with `literal` every
+    /// pathspec is read literally.
+    fn staged_entries(
+        &self,
+        index: Option<&Path>,
+        pathspecs: &[String],
+        literal: bool,
+    ) -> Result<Vec<StagedEntry>>;
+    fn worktrees(&self) -> Result<Vec<Worktree>>;
 
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
         Ok(self
@@ -385,6 +395,25 @@ impl Queries for GitRepo {
         GitRepo::object_format(self)
     }
 
+    fn staged_entries(
+        &self,
+        index: Option<&Path>,
+        pathspecs: &[String],
+        literal: bool,
+    ) -> Result<Vec<StagedEntry>> {
+        // `git` lists every entry for no pathspec, which the program asks
+        // for by name.
+        match (pathspecs.is_empty(), literal) {
+            (true, _) => GitRepo::all_staged_entries(self, index),
+            (false, true) => GitRepo::staged_entries_literally(self, index, pathspecs),
+            (false, false) => GitRepo::staged_entries(self, index, pathspecs),
+        }
+    }
+
+    fn worktrees(&self) -> Result<Vec<Worktree>> {
+        GitRepo::worktrees(self)
+    }
+
     fn tree_entry(&self, revision: &str, path: &str) -> Result<Option<TreeEntry>> {
         GitRepo::tree_entry(self, revision, path)
     }
@@ -660,6 +689,75 @@ impl Queries for Oracle<'_> {
     fn object_format(&self) -> Result<String> {
         let output = self.0.run(["rev-parse", "--show-object-format"])?;
         Ok(output.stdout.trim().to_owned())
+    }
+
+    fn staged_entries(
+        &self,
+        index: Option<&Path>,
+        pathspecs: &[String],
+        literal: bool,
+    ) -> Result<Vec<StagedEntry>> {
+        let mut args = vec!["-C".to_owned(), self.0.root.to_string_lossy().into_owned()];
+        if literal {
+            args.push("--literal-pathspecs".to_owned());
+        }
+        args.extend(["ls-files", "--stage", "-z", "--"].map(str::to_owned));
+        args.extend(pathspecs.iter().cloned());
+        let environment = index
+            .map(|index| {
+                BTreeMap::from([(
+                    "GIT_INDEX_FILE".to_owned(),
+                    index.to_string_lossy().into_owned(),
+                )])
+            })
+            .unwrap_or_default();
+        let listed = run_bytes("git", args, &self.0.root, &environment, None, true)?.stdout;
+        listed
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+            .map(|record| {
+                let unexpected = || Error::message(format!("unexpected index entry {record:?}"));
+                let tab = record
+                    .iter()
+                    .position(|byte| *byte == b'\t')
+                    .ok_or_else(unexpected)?;
+                let fields = std::str::from_utf8(&record[..tab]).map_err(|_| unexpected())?;
+                let mut fields = fields.split(' ');
+                let mut field = || fields.next().ok_or_else(unexpected);
+                Ok(StagedEntry {
+                    mode: field()?.to_owned(),
+                    oid: field()?.to_owned(),
+                    stage: field()?.parse().map_err(|_| unexpected())?,
+                    path: record[tab + 1..].to_vec(),
+                })
+            })
+            .collect()
+    }
+
+    fn worktrees(&self) -> Result<Vec<Worktree>> {
+        let listed = self
+            .0
+            .run_bytes(["worktree", "list", "--porcelain", "-z"], None)?
+            .stdout;
+        let listed = String::from_utf8(listed)
+            .map_err(|_| Error::message("Git worktree paths are not UTF-8"))?;
+        Ok(listed
+            .split("\0\0")
+            .filter_map(|block| {
+                let fields = block.split('\0').collect::<Vec<_>>();
+                let path = fields
+                    .iter()
+                    .find_map(|field| field.strip_prefix("worktree "))?;
+                Some(Worktree {
+                    path: PathBuf::from(path),
+                    branch: fields
+                        .iter()
+                        .find_map(|field| field.strip_prefix("branch refs/heads/"))
+                        .map(str::to_owned),
+                    bare: fields.contains(&"bare"),
+                })
+            })
+            .collect())
     }
 }
 

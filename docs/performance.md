@@ -27,12 +27,23 @@ run independent computation or network requests concurrently.
   repository and process for its configuration (one `config --list`), and
   that the first `tree_changes` of a process, and the first after the index
   file changed, is one `git diff-tree`. The process counts of ref deletions,
-  commits, index and work-tree operations and network operations are
+  commits, index writes, work-tree operations and network operations are
   unchanged. Every ref listing of a remote and every fetch is still one
   `git` process: over `file://` the library saved 6 to 12 ms per listing
   and 30 to 50 ms per fetch with nothing to fetch, and could not be
   stopped at a limit; see
   [Network operations stay with git](architecture.md#network-operations-stay-with-git).
+- The index and the checkouts of a repository are read in the process
+  (since 0.8.23): a listing of the shared index or of a private
+  publication index, and the list of checkouts that a command reads to
+  find the primary checkout, start no `git` process. A decoded index file
+  is kept for the rest of the command by the checksum it ends with, so an
+  index that was not written since its last listing is not read again.
+  The published task manifests of a commit and the object kinds of a
+  branch's history, which several steps of a publication read, are read
+  once per command and commit; an object that was not stored at the
+  first look is looked for again each time. A work-tree listing of more
+  than 2,048 paths checks their presence in up to eight threads.
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.
@@ -649,3 +660,45 @@ sequence per file. A 512-version archive retirement fixture requires one delete
 batch and 1,024 destination HEAD checks across its pre/post guards. A 1,001-version
 fixture checks that registry changes between batches stop the second mutation.
 These are request-count and safety assertions, not measured B2 wall-clock gains.
+
+### Local commands, 0.8.21 and 0.8.23
+
+[`scripts/benchmark-local.py`](../scripts/benchmark-local.py) times local
+commands on a synthetic workspace: 200 tasks of 192 small files and two
+files of 256 KiB each, 38,804 tracked files in 102 commits, with a bare
+remote on disk and neither the Git nor the AWS configuration of the user.
+Each repetition starts from a fresh copy of the fixture whose indexes are
+refreshed first, as in a checkout in use, and the binaries run in turn
+within each repetition, so a change of load on the machine falls on both.
+Git's trace is on in every run, to count the `git` processes the program
+starts; one that `git` starts itself, such as `pack-objects` under a push,
+counts as part of the one that started it. Release 0.8.21 and the build of
+0.8.23 ran five times each on an Apple M4 with macOS 27.2.1 and Git 2.54.0,
+with other work on the machine; the table gives the medians.
+
+| Command | 0.8.21 | 0.8.23 | `git` processes |
+| --- | --- | --- | --- |
+| `refresh`, nothing to bring | 441 ms | 288 ms | 18 → 5 |
+| `task list` | 77 ms | 42 ms | 3 → 0 |
+| `task status` | 74 ms | 55 ms | 4 → 2 |
+| `task create` | 122 ms | 97 ms | 5 → 3 |
+| `plan`, 50 new files | 1,206 ms | 757 ms | 56 → 34 |
+| `publish`, 50 new files | 2,118 ms | 1,190 ms | 92 → 56 |
+| `refresh`, 1,200 changed files | 905 ms | 644 ms | 24 → 10 |
+
+The 36 processes that `publish` no longer starts are 27 listings of an
+index and 9 lists of the checkouts. Of the 928 ms it saves, about 130 ms
+is time inside `git` processes as Git's own trace counts it; the rest is
+the start of the processes that are gone, which the trace does not see,
+and work in the process that 0.8.21 repeated, above all the object kinds
+of a branch's history, read anew for each step that needed them. Of the
+1,190 ms of a `publish` in 0.8.23, about 560 ms is spent in the `git`
+processes it starts: the listing of the work tree with its untracked
+files (`git ls-files --cached --others`, 23 runs, about 100 ms), which
+stays with `git` (see
+[Helpers that run `git`](architecture.md#helpers-that-run-git)), the
+writes of the private indexes (`read-tree`, `add`, `update-index`,
+`write-tree`, about 220 ms), their comparisons with the base (`diff
+--cached`), and the transfers with the remote (`ls-remote`, `fetch`,
+`push`). The release binary grew from 13,755,344 to 13,905,920 bytes
+(1.1%) with one new crate, `gix-pathspec`.

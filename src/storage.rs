@@ -1109,7 +1109,7 @@ pub(crate) struct HistoryContext {
     published_task_path: Option<String>,
     archive_paths: BTreeMap<String, String>,
     /// Freshly resolved and existence-checked paths from one immutable commit.
-    objects: BTreeMap<String, String>,
+    objects: std::sync::Arc<BTreeMap<String, String>>,
 }
 
 impl HistoryContext {
@@ -1484,29 +1484,83 @@ fn history_context(repo: &GitRepo, task: &ResolvedTask, oid: &str) -> Result<His
     })
 }
 
-fn history_objects(repo: &GitRepo, oid: &str) -> Result<BTreeMap<String, String>> {
-    let entries = repo
-        .list_tree(oid, &[], true, false)?
-        .into_iter()
-        // An unrelated non-UTF-8 filename cannot be selected through the UTF-8
-        // storage interface and must not block checks of other paths.
-        .filter_map(|record| {
-            let path = record.path_utf8()?.to_owned();
-            Some((path, record.kind, record.oid))
-        })
-        .collect::<Vec<_>>();
+/// What [`history_objects`] found for a commit: the entries whose objects
+/// are stored with the kind their tree gives them, and the entries whose
+/// objects were not stored.
+#[derive(Clone)]
+struct KeptHistory {
+    objects: std::sync::Arc<BTreeMap<String, String>>,
+    /// Path, kind and object id of each entry whose object was missing.
+    missing: Vec<(String, String, String)>,
+}
+
+/// [`KeptHistory`] by repository root and commit id for the rest of the
+/// process. A commit names its tree for good and the kind of a stored object
+/// never changes, so of what is kept only the missing objects are looked up
+/// again: a fetch may have brought them since.
+static HISTORIES: std::sync::Mutex<BTreeMap<(PathBuf, String), KeptHistory>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// How many commits [`HISTORIES`] holds at most.
+const KEPT_HISTORIES: usize = 32;
+
+fn history_objects(repo: &GitRepo, oid: &str) -> Result<std::sync::Arc<BTreeMap<String, String>>> {
+    let key = (repo.root.clone(), oid.to_owned());
+    // A revision that is not an object id may name another commit later.
+    let keep = crate::git::is_oid(oid);
+    let kept = keep
+        .then(|| HISTORIES.lock().expect("histories").get(&key).cloned())
+        .flatten();
+    let (mut objects, unchecked) = match kept {
+        Some(kept) if kept.missing.is_empty() => return Ok(kept.objects),
+        Some(kept) => (kept.objects, kept.missing),
+        None => {
+            let entries = repo
+                .list_tree(oid, &[], true, false)?
+                .into_iter()
+                // An unrelated non-UTF-8 filename cannot be selected through
+                // the UTF-8 storage interface and must not block checks of
+                // other paths.
+                .filter_map(|record| {
+                    let path = record.path_utf8()?.to_owned();
+                    Some((path, record.kind, record.oid))
+                })
+                .collect::<Vec<_>>();
+            (std::sync::Arc::new(BTreeMap::new()), entries)
+        }
+    };
     let kinds = repo.object_types(
-        &entries
+        &unchecked
             .iter()
             .map(|(_, _, object)| object.clone())
             .collect::<Vec<_>>(),
     )?;
-    Ok(entries
-        .into_iter()
-        .filter_map(|(path, kind, object)| {
-            (kinds.get(&object).and_then(Option::as_ref) == Some(&kind)).then_some((path, kind))
-        })
-        .collect())
+    let mut missing = Vec::new();
+    let found = std::sync::Arc::make_mut(&mut objects);
+    for (path, kind, object) in unchecked {
+        match kinds.get(&object).and_then(Option::as_ref) {
+            Some(stored) if *stored == kind => {
+                found.insert(path, kind);
+            }
+            // Stored as another kind: that never changes.
+            Some(_) => {}
+            None => missing.push((path, kind, object)),
+        }
+    }
+    if keep {
+        let mut kept = HISTORIES.lock().expect("histories");
+        if kept.len() >= KEPT_HISTORIES {
+            kept.clear();
+        }
+        kept.insert(
+            key,
+            KeptHistory {
+                objects: objects.clone(),
+                missing,
+            },
+        );
+    }
+    Ok(objects)
 }
 
 fn validate_targets(

@@ -826,8 +826,7 @@ fn private_state_preflight(repo: &GitRepo) -> Result<()> {
         ));
     }
     if !repo
-        .run(["ls-files", "--", ".workspace-mgr/local/"])?
-        .stdout
+        .staged_entries(None, &[".workspace-mgr/local/".to_owned()])?
         .is_empty()
     {
         return Err(Error::message(

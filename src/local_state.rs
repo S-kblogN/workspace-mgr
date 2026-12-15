@@ -41,8 +41,8 @@ pub fn directory_unmigrated(repo: &GitRepo) -> Result<PathBuf> {
             "workspace-mgr primary checkout is unavailable: {error}"
         ))
     })?;
-    if primary.common_dir()?.canonicalize().at(&root)? != common
-        || primary.git_dir()?.canonicalize().at(&root)? != common
+    let (git_dir, common_dir) = primary.directories()?;
+    if common_dir.canonicalize().at(&root)? != common || git_dir.canonicalize().at(&root)? != common
     {
         return Err(Error::message(
             "workspace-mgr primary checkout does not own this repository's common Git directory",
@@ -57,8 +57,7 @@ pub fn directory_unmigrated(repo: &GitRepo) -> Result<PathBuf> {
     }
     // Even forced tracked files cannot serve as private product state.
     if !primary
-        .run(["ls-files", "--", LOCAL_STATE_PATH])?
-        .stdout
+        .staged_entries(None, &[LOCAL_STATE_PATH.to_owned()])?
         .is_empty()
     {
         return Err(Error::message(

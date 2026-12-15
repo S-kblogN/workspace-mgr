@@ -212,6 +212,25 @@ pub(crate) struct Worktree {
 
 const WORKTREES_NOT_UTF8: &str = "Git worktree paths are not UTF-8";
 
+/// One entry of an index as `git ls-files --stage` lists it. The path is
+/// kept as bytes so each caller keeps its own rule for names that are not
+/// UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedEntry {
+    /// The mode in octal, as `100644`.
+    pub mode: String,
+    pub oid: String,
+    /// 0, or 1 to 3 for the sides of an unresolved merge.
+    pub stage: u8,
+    pub path: Vec<u8>,
+}
+
+impl StagedEntry {
+    pub fn path_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.path).into_owned()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeEntry {
     pub mode: String,
@@ -484,36 +503,82 @@ impl GitRepo {
         }
     }
 
-    /// The checkouts of this repository in Git's order, the primary one first.
+    /// The checkouts of this repository in Git's order, the primary one first,
+    /// as `git worktree list` lists them.
     pub(crate) fn worktrees(&self) -> Result<Vec<Worktree>> {
-        let output = self.run_bytes(["worktree", "list", "--porcelain", "-z"], None)?;
-        parse_worktrees(output.stdout, WORKTREES_NOT_UTF8)
+        let listed = self.library(library::Purpose::Unreplaced)?.worktrees()?;
+        if listed
+            .iter()
+            .any(|worktree| worktree.path.to_str().is_none())
+        {
+            return Err(Error::message(WORKTREES_NOT_UTF8));
+        }
+        Ok(listed)
     }
 
     /// The first checkout Git lists for a Git directory that is known only by
     /// its own path.
     fn primary_worktree_of(git_dir: &Path) -> Result<Option<PathBuf>> {
-        let output = run_bytes(
-            "git",
-            [
-                "--git-dir",
-                &git_dir.to_string_lossy(),
-                "worktree",
-                "list",
-                "--porcelain",
-                "-z",
-            ],
-            git_dir,
-            &BTreeMap::new(),
-            None,
-            true,
-        )?;
-        Ok(
-            parse_worktrees(output.stdout, "primary checkout path is not UTF-8")?
-                .into_iter()
-                .next()
-                .map(|worktree| worktree.path),
-        )
+        let primary = library::Repo::open_git_dir(git_dir)?.primary_worktree_path()?;
+        if primary.to_str().is_none() {
+            return Err(Error::message("primary checkout path is not UTF-8"));
+        }
+        Ok(Some(primary))
+    }
+
+    /// Every entry of the checkout's index, or of the private index `index`,
+    /// as `git ls-files --stage -z` lists them.
+    pub(crate) fn all_staged_entries(&self, index: Option<&Path>) -> Result<Vec<StagedEntry>> {
+        // A sparse index is listed in full, from trees read as `git` reads
+        // them.
+        self.library(library::Purpose::Replaced)?
+            .index_entries(index, &[], false)
+    }
+
+    /// The entries of the checkout's index, or of the private index `index`,
+    /// that `pathspecs` select, as `git ls-files --stage -z -- <pathspecs>`
+    /// lists them. No pathspec selects nothing, where `git` would list every
+    /// entry: [`Self::all_staged_entries`] lists them all.
+    pub(crate) fn staged_entries(
+        &self,
+        index: Option<&Path>,
+        pathspecs: &[String],
+    ) -> Result<Vec<StagedEntry>> {
+        if pathspecs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.library(library::Purpose::Replaced)?
+            .index_entries(index, pathspecs, false)
+    }
+
+    /// [`Self::staged_entries`] with every pathspec read literally, as
+    /// `git --literal-pathspecs ls-files` reads them.
+    pub(crate) fn staged_entries_literally(
+        &self,
+        index: Option<&Path>,
+        pathspecs: &[String],
+    ) -> Result<Vec<StagedEntry>> {
+        if pathspecs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.library(library::Purpose::Replaced)?
+            .index_entries(index, pathspecs, true)
+    }
+
+    /// The paths of [`Self::staged_entries`], each once even where an
+    /// unresolved merge has several stages of it, in index order.
+    pub(crate) fn staged_paths(
+        &self,
+        index: Option<&Path>,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut paths: Vec<Vec<u8>> = Vec::new();
+        for entry in self.staged_entries(index, pathspecs)? {
+            if paths.last() != Some(&entry.path) {
+                paths.push(entry.path);
+            }
+        }
+        Ok(paths)
     }
 
     pub fn discover_for_manifest(path: &Path) -> Result<Self> {
@@ -898,6 +963,10 @@ impl GitRepo {
         Ok(())
     }
 
+    /// Runs `git` on the private index at `index`, which it writes whole
+    /// whatever `core.splitIndex` says: `git` would keep the shared part of
+    /// a split one in the Git directory, away from the index, where the
+    /// library that lists the index does not look for it.
     pub fn run_with_index<I, S>(
         &self,
         index: &Path,
@@ -909,7 +978,12 @@ impl GitRepo {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut full = vec!["-C".to_owned(), self.root.to_string_lossy().into_owned()];
+        let mut full = vec![
+            "-C".to_owned(),
+            self.root.to_string_lossy().into_owned(),
+            "-c".to_owned(),
+            "core.splitIndex=false".to_owned(),
+        ];
         full.extend(args.into_iter().map(|arg| arg.as_ref().to_owned()));
         let env = BTreeMap::from([(
             "GIT_INDEX_FILE".to_owned(),
@@ -1291,33 +1365,15 @@ impl GitRepo {
         } else {
             args.extend(scopes.iter().cloned());
         }
-        let mut paths = Vec::new();
-        for path in self
-            .run(args)?
-            .stdout
+        let listed = self.run(args)?.stdout;
+        let candidates = listed
             .split('\0')
             .filter(|path| !path.is_empty())
-        {
             // Private state stays outside content discovery even before an
             // upgraded checkout regenerates the root ignore rules.
-            if Path::new(path).starts_with(crate::local_state::LOCAL_STATE_PATH) {
-                continue;
-            }
-            match fs::symlink_metadata(self.root.join(path)) {
-                Ok(_) => paths.push(path.to_owned()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
-                Err(source) => {
-                    return Err(Error::Io {
-                        path: self.root.join(path),
-                        source,
-                    });
-                }
-            }
-        }
+            .filter(|path| !Path::new(path).starts_with(crate::local_state::LOCAL_STATE_PATH))
+            .collect::<Vec<_>>();
+        let mut paths = present_paths(&self.root, &candidates)?;
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -1332,6 +1388,11 @@ impl GitRepo {
     pub fn git_dir(&self) -> Result<PathBuf> {
         let repo = self.library(library::Purpose::Unreplaced)?;
         Ok(repo.directories()?.0)
+    }
+
+    /// [`Self::git_dir`] and [`Self::common_dir`] from one opening.
+    pub fn directories(&self) -> Result<(PathBuf, PathBuf)> {
+        self.library(library::Purpose::Unreplaced)?.directories()
     }
 
     pub fn branch_worktrees(&self, branch: &str) -> Result<Vec<PathBuf>> {
@@ -2173,7 +2234,63 @@ pub(crate) fn pathspec_batches(paths: &[String]) -> Vec<&[String]> {
     batches
 }
 
-fn is_oid(value: &str) -> bool {
+/// The paths below `root` that are there, in the order given: a path whose
+/// file or a directory on the way to it is missing is left out, and any
+/// other failure to look is an error. A long listing is looked at by several
+/// threads, each taking its own part.
+fn present_paths(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
+    fn look(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
+        let mut present = Vec::with_capacity(paths.len());
+        for path in paths {
+            match fs::symlink_metadata(root.join(path)) {
+                Ok(_) => present.push((*path).to_owned()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(source) => {
+                    return Err(Error::Io {
+                        path: root.join(path),
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(present)
+    }
+    /// Below this many paths one thread is as fast.
+    const PER_THREAD: usize = 2048;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(paths.len().div_ceil(PER_THREAD));
+    if threads <= 1 {
+        return look(root, paths);
+    }
+    let part = paths.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        // A part whose thread the system does not start is looked at here.
+        let looking = paths
+            .chunks(part)
+            .map(|chunk| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || look(root, chunk))
+                    .map_err(|_| chunk)
+            })
+            .collect::<Vec<_>>();
+        let mut present = Vec::with_capacity(paths.len());
+        for thread in looking {
+            present.extend(match thread {
+                Ok(thread) => thread.join().expect("a path lookup thread panicked")?,
+                Err(chunk) => look(root, chunk)?,
+            });
+        }
+        Ok(present)
+    })
+}
+
+pub(crate) fn is_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -2193,29 +2310,6 @@ fn skipped_ref_warning(stderr: &str) -> Option<&str> {
     stderr
         .lines()
         .find(|line| line.starts_with("warning: ignoring "))
-}
-
-/// Read `worktree list --porcelain -z`: blocks end with an empty field, and a
-/// block without a path is not a checkout.
-fn parse_worktrees(stdout: Vec<u8>, not_utf8: &str) -> Result<Vec<Worktree>> {
-    let listing = String::from_utf8(stdout).map_err(|_| Error::message(not_utf8))?;
-    Ok(listing
-        .split("\0\0")
-        .filter_map(|block| {
-            let fields = block.split('\0').collect::<Vec<_>>();
-            let path = fields
-                .iter()
-                .find_map(|field| field.strip_prefix("worktree "))?;
-            Some(Worktree {
-                path: PathBuf::from(path),
-                branch: fields
-                    .iter()
-                    .find_map(|field| field.strip_prefix("branch refs/heads/"))
-                    .map(str::to_owned),
-                bare: fields.contains(&"bare"),
-            })
-        })
-        .collect())
 }
 
 #[cfg(test)]
@@ -4379,16 +4473,6 @@ mod tests {
             assert!(GitRepo::at(&base).worktrees().is_err());
             assert!(GitRepo::at(&base).branch_worktrees("main").is_err());
             assert!(GitRepo::primary_worktree_of(&base).is_err());
-            assert_eq!(
-                parse_worktrees(b"worktree /a\xff\0bare\0\0".to_vec(), WORKTREES_NOT_UTF8)
-                    .unwrap_err()
-                    .to_string(),
-                "Git worktree paths are not UTF-8"
-            );
-            assert_eq!(
-                parse_worktrees(b"HEAD 0\0detached\0\0".to_vec(), WORKTREES_NOT_UTF8).unwrap(),
-                []
-            );
         }
     }
 
