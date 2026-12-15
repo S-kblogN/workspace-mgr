@@ -489,18 +489,12 @@ fn preflight(repo: &GitRepo) -> Result<Plan> {
     }
     let mut pointers = Vec::new();
     let mut native_pointers = Vec::new();
-    let indexed = repo.run_bytes(["ls-files", "--stage", "-z"], None)?;
-    let gitlinks = indexed
-        .stdout
-        .split(|byte| *byte == b'\0')
-        .filter(|row| row.starts_with(b"160000 "))
-        .map(|row| {
-            let path = row
-                .splitn(2, |byte| *byte == b'\t')
-                .nth(1)
-                .ok_or_else(|| Error::message("invalid nested Git index boundary"))?;
-            std::str::from_utf8(path)
-                .map(str::to_owned)
+    let gitlinks = repo
+        .all_staged_entries(None)?
+        .into_iter()
+        .filter(|entry| entry.mode == "160000")
+        .map(|entry| {
+            String::from_utf8(entry.path)
                 .map_err(|_| Error::message("nested Git boundary is not UTF-8"))
         })
         .collect::<Result<BTreeSet<_>>>()?;
@@ -1083,9 +1077,9 @@ fn unpublished_with_matching_payload(
     if !unbound {
         return Ok(false);
     }
-    let indexed = repo.run(["--literal-pathspecs", "ls-files", "--", &conversion.source])?;
+    let indexed = repo.staged_entries_literally(None, std::slice::from_ref(&conversion.source))?;
     let recorded = repo.ever_recorded(&conversion.source)?;
-    if !indexed.stdout.trim().is_empty() || recorded {
+    if !indexed.is_empty() || recorded {
         return Ok(false);
     }
     let parent = Path::new(&conversion.source)

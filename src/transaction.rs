@@ -987,18 +987,11 @@ fn stage_scopes(
         .iter()
         .map(|scope| format!(":(literal){scope}"))
         .collect::<Vec<_>>();
-    let mut tracked = BTreeSet::new();
-    for batch in pathspec_batches(&literal) {
-        let mut args = vec!["ls-files".to_owned(), "-z".to_owned(), "--".to_owned()];
-        args.extend(batch.iter().cloned());
-        tracked.extend(
-            repo.run_with_index(index, args, None, true)?
-                .stdout
-                .split('\0')
-                .filter(|path| !path.is_empty())
-                .map(ToOwned::to_owned),
-        );
-    }
+    let tracked = repo
+        .staged_paths(Some(index), &literal)?
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect::<BTreeSet<_>>();
     let mut present = Vec::new();
     for scope in scopes {
         if storage::is_local(repo, scope)? {
@@ -1070,19 +1063,11 @@ fn remove_output_paths_from_index<'a>(
         .into_iter()
         .map(|output| format!(":(literal){output}"))
         .collect::<Vec<_>>();
-    let mut tracked = BTreeSet::new();
-    for batch in pathspec_batches(&literal) {
-        let mut args = vec!["ls-files".to_owned(), "-z".to_owned(), "--".to_owned()];
-        args.extend(batch.iter().cloned());
-        let listed = repo.run_with_index(index, args, None, true)?;
-        tracked.extend(
-            listed
-                .stdout
-                .split('\0')
-                .filter(|path| !path.is_empty())
-                .map(ToOwned::to_owned),
-        );
-    }
+    let tracked = repo
+        .staged_paths(Some(index), &literal)?
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect::<BTreeSet<_>>();
     if !tracked.is_empty() {
         let mut input = tracked.into_iter().collect::<Vec<_>>().join("\0");
         input.push('\0');
@@ -1286,33 +1271,19 @@ fn check_staged_entry_modes(
 ) -> Result<()> {
     let destination = retained_content_destination(policy.task);
     let mut links = Vec::new();
-    for batch in pathspec_batches(paths) {
-        let mut args = vec![
-            "ls-files".to_owned(),
-            "--stage".to_owned(),
-            "-z".to_owned(),
-            "--".to_owned(),
-        ];
-        args.extend(batch.iter().map(|path| format!(":(literal){path}")));
-        let output = repo.run_with_index(index, args, None, true)?;
-        for entry in output.stdout.split('\0').filter(|entry| !entry.is_empty()) {
-            let Some((attributes, path)) = entry.split_once('\t') else {
-                continue;
-            };
-            let mut fields = attributes.split_whitespace();
-            let mode = fields.next();
-            if mode == Some("160000") {
-                return Err(Error::message(format!(
-                    "{path:?} is staged as a nested Git checkout/gitlink; ignore the checkout instead, or copy the files this task needs into {destination}"
-                )));
-            }
-            if mode != Some("120000") {
-                continue;
-            }
-            let Some(oid) = fields.next() else {
-                continue;
-            };
-            links.push((path.to_owned(), oid.to_owned()));
+    let literal = paths
+        .iter()
+        .map(|path| format!(":(literal){path}"))
+        .collect::<Vec<_>>();
+    for entry in repo.staged_entries(Some(index), &literal)? {
+        let path = entry.path_lossy();
+        if entry.mode == "160000" {
+            return Err(Error::message(format!(
+                "{path:?} is staged as a nested Git checkout/gitlink; ignore the checkout instead, or copy the files this task needs into {destination}"
+            )));
+        }
+        if entry.mode == "120000" {
+            links.push((path, entry.oid));
         }
     }
     let targets = repo.read_blobs(&links.iter().map(|(_, oid)| oid.clone()).collect::<Vec<_>>())?;
@@ -1434,45 +1405,31 @@ struct TaskProjection {
 
 impl TaskProjection {
     fn resolve(repo: &GitRepo, index: &Path, task_path: &str) -> Result<Self> {
-        let listed = repo.run_with_index(
-            index,
-            ["ls-files", "--stage", "-z", "--", task_path],
-            None,
-            true,
-        )?;
+        let listed = repo.staged_entries(Some(index), &[task_path.to_owned()])?;
         let scaffold_readme = format!("{task_path}/README.md");
         let mut projection = Self {
             documentation: Vec::new(),
             tracked: BTreeSet::new(),
             metadata_blobs: BTreeMap::new(),
         };
-        for entry in listed.stdout.split('\0').filter(|entry| !entry.is_empty()) {
-            let Some((attributes, path)) = entry.split_once('\t') else {
-                continue;
-            };
-            projection.tracked.insert(path.to_owned());
-            let metadata_blob = attributes
-                .split_whitespace()
-                .nth(1)
-                .filter(|_| storage_metadata::is_pointer(path));
-            if let Some(oid) = metadata_blob {
+        for entry in listed {
+            let path = entry.path_lossy();
+            projection.tracked.insert(path.clone());
+            if storage_metadata::is_pointer(&path) {
                 projection
                     .metadata_blobs
-                    .insert(path.to_owned(), oid.to_owned());
+                    .insert(path.clone(), entry.oid.clone());
             }
-            if !is_markdown(path) {
+            if !is_markdown(&path) {
                 continue;
             }
             if path == scaffold_readme {
-                let Some(oid) = attributes.split_whitespace().nth(1) else {
-                    continue;
-                };
-                let content = repo.blob_text(oid)?;
+                let content = repo.blob_text(&entry.oid)?;
                 if is_scaffold_readme(&content) {
                     continue;
                 }
             }
-            projection.documentation.push(path.to_owned());
+            projection.documentation.push(path);
         }
         Ok(projection)
     }
@@ -2350,17 +2307,12 @@ fn carried_ignore_sources(
         return Ok(BTreeSet::new());
     }
     let candidates: Vec<String> = candidates.into_iter().collect();
-    let mut carried = BTreeSet::new();
+    let mut carried = repo
+        .staged_paths(Some(index), &candidates)?
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect::<BTreeSet<_>>();
     for batch in pathspec_batches(&candidates) {
-        let mut listing = vec!["ls-files".to_owned(), "-z".to_owned(), "--".to_owned()];
-        listing.extend(batch.iter().cloned());
-        carried.extend(
-            repo.run_with_index(index, listing, None, true)?
-                .stdout
-                .split('\0')
-                .filter(|path| !path.is_empty())
-                .map(ToOwned::to_owned),
-        );
         // `status` refreshes the index against the work tree, so the
         // work-tree column is a content comparison rather than a stat one.
         let mut compare = vec![
@@ -2880,15 +2832,24 @@ fn manifest_requirement(
     index: &Path,
     own_manifest: Option<&str>,
 ) -> Result<ManifestNeeds> {
-    let entries = index_entries_for(
-        repo,
-        index,
-        &[
-            format!(":(glob)**/{TASK_MANIFEST_NAME}"),
-            ":(glob)**/*.wm-storage.json".to_owned(),
-            format!(":(glob)**/{}", archive_migration::RECEIPT_NAME),
-        ],
-    )?;
+    // The entries named as one of the three kinds below, each of which
+    // selects its own again: what the pathspecs `:(glob)**/<name>` select,
+    // without a glob matched against every entry of the index.
+    let entries = repo
+        .all_staged_entries(Some(index))?
+        .into_iter()
+        .filter(|entry| {
+            let name = entry
+                .path
+                .rsplit(|byte| *byte == b'/')
+                .next()
+                .unwrap_or_default();
+            name == TASK_MANIFEST_NAME.as_bytes()
+                || name.ends_with(crate::storage_format::SUFFIX.as_bytes())
+                || name == archive_migration::RECEIPT_NAME.as_bytes()
+        })
+        .map(IndexEntry::from)
+        .collect::<Vec<_>>();
     let manifests = entries
         .iter()
         .filter(|entry| {
@@ -3224,39 +3185,22 @@ impl IndexEntry {
     }
 }
 
-fn index_entries(repo: &GitRepo, index: &Path, pathspec: &str) -> Result<Vec<IndexEntry>> {
-    index_entries_for(repo, index, &[pathspec.to_owned()])
+impl From<crate::git::StagedEntry> for IndexEntry {
+    fn from(entry: crate::git::StagedEntry) -> Self {
+        Self {
+            path: entry.path_lossy(),
+            mode: entry.mode,
+            oid: entry.oid,
+        }
+    }
 }
 
-fn index_entries_for(
-    repo: &GitRepo,
-    index: &Path,
-    pathspecs: &[String],
-) -> Result<Vec<IndexEntry>> {
-    let mut args = vec![
-        "ls-files".to_owned(),
-        "--stage".to_owned(),
-        "-z".to_owned(),
-        "--".to_owned(),
-    ];
-    args.extend(pathspecs.iter().cloned());
-    let listed = repo.run_with_index(index, args, None, true)?;
-    listed
-        .stdout
-        .split('\0')
-        .filter(|record| !record.is_empty())
-        .map(|record| {
-            let parsed = record.split_once('\t').and_then(|(metadata, path)| {
-                let mut fields = metadata.split(' ');
-                Some(IndexEntry {
-                    mode: fields.next()?.to_owned(),
-                    oid: fields.next()?.to_owned(),
-                    path: path.to_owned(),
-                })
-            });
-            parsed.ok_or_else(|| Error::message(format!("unexpected index entry {record:?}")))
-        })
-        .collect()
+fn index_entries(repo: &GitRepo, index: &Path, pathspec: &str) -> Result<Vec<IndexEntry>> {
+    Ok(repo
+        .staged_entries(Some(index), &[pathspec.to_owned()])?
+        .into_iter()
+        .map(IndexEntry::from)
+        .collect())
 }
 
 pub(crate) fn validate_remote_task_identity(

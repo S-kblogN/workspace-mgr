@@ -121,10 +121,21 @@ impl Repo {
     /// Opens the checkout at `root` with the configuration `git` would
     /// read for it.
     pub(super) fn open(root: &Path, purpose: Purpose) -> Result<Self> {
+        Self::open_with(root, purpose, false)
+    }
+
+    /// Opens the Git directory `git_dir` itself, as `git --git-dir` does:
+    /// a directory that only holds one is not opened.
+    pub(super) fn open_git_dir(git_dir: &Path) -> Result<Self> {
+        Self::open_with(git_dir, Purpose::Unreplaced, true)
+    }
+
+    fn open_with(root: &Path, purpose: Purpose, as_is: bool) -> Result<Self> {
         // What `git -c` hands to the commands it starts, a hook or an
         // alias among them.
         let handed = std::env::var("GIT_CONFIG_PARAMETERS").unwrap_or_default();
-        let mut inner = gix::open_opts(root, opening(&handed)).map_err(|error| {
+        let options = opening(&handed).open_path_as_is(as_is);
+        let mut inner = gix::open_opts(root, options).map_err(|error| {
             Error::message(format!(
                 "cannot open the Git repository at {}: {error}",
                 root.display()
@@ -144,15 +155,17 @@ impl Repo {
             facts: OnceCell::new(),
             shallow: OnceCell::new(),
         };
-        repo.is_supported()?;
+        repo.is_supported(as_is)?;
         Ok(repo)
     }
 
     /// Refuses the setups the library reads differently from `git`: a
     /// repository format or extension it does not know, refs kept in a
     /// reftable, and an environment that sends `git` to another repository
-    /// than the one opened.
-    fn is_supported(&self) -> Result<()> {
+    /// than the one opened. A Git directory opened by its path, as `git
+    /// --git-dir` names one, goes before `GIT_DIR`, and `GIT_WORK_TREE` does
+    /// not move it.
+    fn is_supported(&self, git_dir_named: bool) -> Result<()> {
         let facts = self.facts();
         let text = |key: &str| facts.text(key).ok().flatten();
         let version = text("core.repositoryformatversion");
@@ -186,6 +199,9 @@ impl Repo {
             // The library takes the variable for the work tree itself.
             ("GIT_WORK_TREE", Some(self.root.as_path())),
         ] {
+            if git_dir_named && variable != "GIT_COMMON_DIR" {
+                continue;
+            }
             let Some(named) = std::env::var_os(variable).filter(|value| !value.is_empty()) else {
                 continue;
             };
@@ -2206,6 +2222,418 @@ impl Repo {
         let repo = Self::open(git_dir, Purpose::Unreplaced)?;
         repo.facts().own_path(key).map_err(Error::message)
     }
+
+    /// The path `git worktree list` gives the primary checkout: the real
+    /// path of the common Git directory without a last `/.git`. With
+    /// `--separate-git-dir` that is the Git directory itself.
+    pub(super) fn primary_worktree_path(&self) -> Result<PathBuf> {
+        let common = self.inner.common_dir();
+        let real = common.canonicalize().map_err(|source| Error::Io {
+            path: common.to_path_buf(),
+            source,
+        })?;
+        Ok(
+            match real.file_name() == Some(std::ffi::OsStr::new(".git")) {
+                true => real
+                    .parent()
+                    .map_or_else(|| real.clone(), Path::to_path_buf),
+                false => real,
+            },
+        )
+    }
+
+    /// The checkouts of the repository as `git worktree list --porcelain`
+    /// lists them: the primary one first, then the linked ones by the path
+    /// each one's `gitdir` file records, in the order of their paths, which
+    /// ignores case where `core.ignoreCase` is set. A linked checkout whose
+    /// file cannot be read or is empty is not listed, as by `git`. The
+    /// primary checkout is bare by `core.bare`, or without that setting
+    /// where the repository has no work tree.
+    pub(super) fn worktrees(&self) -> Result<Vec<super::Worktree>> {
+        let facts = self.facts();
+        let bare_setting = facts.boolean("core.bare").map_err(Error::message)?;
+        let bare = bare_setting == Some(true)
+            || (bare_setting.is_none() && self.inner.workdir().is_none());
+        let common = self.inner.common_dir();
+        let primary = super::Worktree {
+            path: self.primary_worktree_path()?,
+            branch: match bare {
+                true => None,
+                false => self.worktree_branch(&common.join("HEAD")),
+            },
+            bare,
+        };
+        let mut linked = Vec::new();
+        let registry = common.join("worktrees");
+        // `git` lists no linked checkout where it cannot read the directory.
+        if let Ok(entries) = std::fs::read_dir(&registry) {
+            for entry in entries.flatten() {
+                let directory = registry.join(entry.file_name());
+                let recorded = match std::fs::read(directory.join("gitdir")) {
+                    Ok(recorded) if !recorded.is_empty() => recorded,
+                    _ => continue,
+                };
+                let end = recorded
+                    .iter()
+                    .rposition(|byte| !byte.is_ascii_whitespace())
+                    .map_or(0, |last| last + 1);
+                let recorded = &recorded[..end];
+                let recorded = recorded.strip_suffix(b"/.git").unwrap_or(recorded);
+                let path = byte_path(recorded)?;
+                let path = match path.is_absolute() {
+                    true => path.to_path_buf(),
+                    // `relativeworktrees` records the path from the
+                    // checkout's own directory in the registry.
+                    false => forgiving_real_path(&directory.join(path)),
+                };
+                linked.push(super::Worktree {
+                    path,
+                    branch: self.worktree_branch(&directory.join("HEAD")),
+                    bare: false,
+                });
+            }
+        }
+        let fold = facts.boolean("core.ignorecase").map_err(Error::message)? == Some(true);
+        linked.sort_by(|left, right| {
+            let (left, right) = (
+                left.path.as_os_str().as_encoded_bytes(),
+                right.path.as_os_str().as_encoded_bytes(),
+            );
+            match fold {
+                true => left
+                    .iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(right.iter().map(u8::to_ascii_lowercase)),
+                false => left.cmp(right),
+            }
+        });
+        let mut listed = vec![primary];
+        listed.extend(linked);
+        Ok(listed)
+    }
+
+    /// The branch the `HEAD` file of a checkout finally names, as `git
+    /// worktree list` gives it: through symbolic refs, whether or not the
+    /// last one exists; `None` for a detached `HEAD`, one that names a ref
+    /// outside `refs/heads/`, and one `git` does not resolve: a ref it
+    /// cannot read, such as an empty file, or more than [`CHAIN`] refs to
+    /// read, `HEAD` the first of them. `git` lists such a checkout all the
+    /// same, without its branch.
+    fn worktree_branch(&self, head: &Path) -> Option<String> {
+        let mut name = match symlinked_ref(head) {
+            Some(name) => name,
+            // Any other `HEAD`, a link to another file among them, is read
+            // for what it holds.
+            None => {
+                let content = std::fs::read(head).ok()?;
+                let target = content.strip_prefix(b"ref:")?;
+                std::str::from_utf8(target).ok()?.trim().to_owned()
+            }
+        };
+        for _ in 1..CHAIN {
+            // `git` stops at a name it cannot take, and only a name below
+            // `refs/` ends at a branch.
+            if !(name.starts_with("refs/") && valid_ref_name(&name)) {
+                return None;
+            }
+            let next = match symlinked_ref(&self.inner.common_dir().join(&name)) {
+                Some(next) => next,
+                // A ref that is not there, also where a directory or a file
+                // stands in its way, is a branch yet to be born.
+                None => match self.find_ref(&name).ok()?.map(|found| found.target) {
+                    Some(gix::refs::Target::Symbolic(next)) => next.as_bstr().to_string(),
+                    _ => return name.strip_prefix("refs/heads/").map(str::to_owned),
+                },
+            };
+            name = next;
+        }
+        None
+    }
+}
+
+/// The name that the ref file at `path` gives where it is a symbolic link
+/// that `git` reads as a symbolic ref, as `core.preferSymlinkRefs` writes
+/// one: a link to a valid name below `refs/`. `git` follows any other link
+/// to the file it names.
+fn symlinked_ref(path: &Path) -> Option<String> {
+    let target = std::fs::read_link(path).ok()?;
+    let target = target.to_str()?;
+    (target.starts_with("refs/") && valid_ref_name(target)).then(|| target.to_owned())
+}
+
+/// `path` with the longest leading part that exists resolved to its real
+/// path and the rest added as it stands, `..` taking away the part before
+/// it, as `git` resolves a path that may be missing.
+fn forgiving_real_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    let mut missing = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if !missing {
+                    match resolved.canonicalize() {
+                        Ok(real) => resolved = real,
+                        Err(_) => missing = true,
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Decoded index files, each kept with the checksum at its end. `git`
+/// writes an index anew and renames it into place, and that checksum
+/// covers all of it, so a file that ends in the same checksum holds the
+/// same entries: what is kept is never stale. A file without a checksum
+/// (`index.skipHash`) is read anew each time.
+static INDEXES: std::sync::Mutex<Vec<KeptIndex>> = std::sync::Mutex::new(Vec::new());
+
+/// How many index files are kept at a time.
+const KEPT_INDEXES: usize = 8;
+
+struct KeptIndex {
+    path: PathBuf,
+    checksum: gix::ObjectId,
+    file: std::sync::Arc<gix::index::File>,
+}
+
+/// The checksum an index file ends with; `None` for one that has none
+/// or is too short to have one.
+fn index_checksum(path: &Path, hash: gix::hash::Kind) -> Result<Option<gix::ObjectId>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let length = hash.len_in_bytes();
+    let mut file = std::fs::File::open(path).map_err(|source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    // The header of 12 bytes comes before any checksum.
+    if size < (12 + length) as u64 {
+        return Ok(None);
+    }
+    let mut trailer = vec![0; length];
+    file.seek(SeekFrom::Start(size - length as u64))
+        .and_then(|_| file.read_exact(&mut trailer))
+        .map_err(|source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let checksum = gix::ObjectId::from_bytes_or_panic(&trailer);
+    Ok((!checksum.is_null()).then_some(checksum))
+}
+
+impl Repo {
+    /// The index `git` reads for this checkout: the file `GIT_INDEX_FILE`
+    /// names, from the root, or the one in the Git directory.
+    fn index_path(&self) -> PathBuf {
+        match std::env::var_os("GIT_INDEX_FILE").filter(|value| !value.is_empty()) {
+            Some(named) => self.root.join(named),
+            None => self.inner.index_path(),
+        }
+    }
+
+    /// The index file at `path` as it stands; `None` where there is none,
+    /// which `git` reads as an index without entries.
+    fn read_index(&self, path: &Path) -> Result<Option<std::sync::Arc<gix::index::File>>> {
+        let hash = self.inner.object_hash();
+        let checksum = match index_checksum(path, hash) {
+            Ok(checksum) => checksum,
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let kept = |indexes: &Vec<KeptIndex>, checksum: gix::ObjectId| {
+            indexes
+                .iter()
+                .find(|kept| kept.checksum == checksum && kept.path == path)
+                .map(|kept| kept.file.clone())
+        };
+        if let Some(checksum) = checksum
+            && let Some(file) = kept(&INDEXES.lock().expect("index cache"), checksum)
+        {
+            return Ok(Some(file));
+        }
+        let options = gix::index::decode::Options {
+            thread_limit: None,
+            min_extension_block_in_bytes_for_threading: 0,
+            expected_checksum: None,
+            alloc_limit_bytes: None,
+        };
+        // `git` does not verify the checksum of an index it reads either.
+        let file = match gix::index::File::at(path, hash, true, options) {
+            Ok(file) => std::sync::Arc::new(file),
+            Err(error) => {
+                if !path.exists() {
+                    return Ok(None);
+                }
+                return failed(format!(
+                    "cannot read the Git index {}: {error}",
+                    path.display()
+                ));
+            }
+        };
+        // Kept by the checksum of what was decoded, which a file renamed
+        // into place since the checksum above was read may have changed.
+        if let Some(checksum) = file.checksum().filter(|checksum| !checksum.is_null()) {
+            let mut indexes = INDEXES.lock().expect("index cache");
+            if kept(&indexes, checksum).is_none() {
+                indexes.retain(|kept| kept.path != path);
+                if indexes.len() >= KEPT_INDEXES {
+                    indexes.remove(0);
+                }
+                indexes.push(KeptIndex {
+                    path: path.to_path_buf(),
+                    checksum,
+                    file: file.clone(),
+                });
+            }
+        }
+        Ok(Some(file))
+    }
+
+    /// The entries of the checkout's index, or of the index file `index`
+    /// (from the root), that `pathspecs` select, as `git ls-files --stage
+    /// -z -- <pathspecs>` lists them: in the order of the index, an entry
+    /// of an unresolved merge once for each of its stages. The pathspecs
+    /// are read as `git` reads them without the pathspec variables of the
+    /// environment, which no `git` this program starts sees, and with
+    /// `literal` as `git --literal-pathspecs` reads them; without any
+    /// every entry is listed. A sparse index is read in full, as by `git
+    /// ls-files`.
+    pub(super) fn index_entries(
+        &self,
+        index: Option<&Path>,
+        pathspecs: &[String],
+        literal: bool,
+    ) -> Result<Vec<super::StagedEntry>> {
+        let path = match index {
+            Some(index) => self.root.join(index),
+            None => self.index_path(),
+        };
+        let Some(file) = self.read_index(&path)? else {
+            return Ok(Vec::new());
+        };
+        let mut search = pathspec_search(&self.root, pathspecs, literal)?;
+        let mut selected = |path: &[u8], is_dir: bool| match search.as_mut() {
+            None => true,
+            Some(search) => search
+                .pattern_matching_relative_path(path.into(), Some(is_dir), &mut |_, _, _, _| false)
+                .is_some_and(|found| !found.is_excluded()),
+        };
+        let mut found = Vec::new();
+        for entry in file.entries() {
+            let path = entry.path(&file);
+            if entry.mode.is_sparse() {
+                // A directory the sparse index keeps as one entry stands
+                // for every entry of its tree.
+                let mut directory = path.to_vec();
+                if !directory.ends_with(b"/") {
+                    directory.push(b'/');
+                }
+                for record in self.list_tree(&entry.id.to_hex().to_string(), &[], false, false)? {
+                    let mut full = directory.clone();
+                    full.extend_from_slice(&record.path);
+                    if selected(&full, record.mode == "160000") {
+                        found.push(super::StagedEntry {
+                            mode: record.mode,
+                            oid: record.oid,
+                            stage: 0,
+                            path: full,
+                        });
+                    }
+                }
+                continue;
+            }
+            if selected(path, entry.mode.is_submodule()) {
+                found.push(super::StagedEntry {
+                    mode: format!("{:06o}", entry.mode.bits()),
+                    oid: entry.id.to_hex().to_string(),
+                    stage: entry.stage_raw() as u8,
+                    path: path.to_vec(),
+                });
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The search `pathspecs` make, read as `git` reads them from the root of
+/// a checkout; `None` for no pathspec, which selects everything.
+fn pathspec_search(
+    root: &Path,
+    pathspecs: &[String],
+    literal: bool,
+) -> Result<Option<gix_pathspec::Search>> {
+    if pathspecs.is_empty() {
+        return Ok(None);
+    }
+    let defaults = gix_pathspec::Defaults {
+        literal,
+        search_mode: match literal {
+            true => gix_pathspec::SearchMode::Literal,
+            false => gix_pathspec::SearchMode::default(),
+        },
+        ..Default::default()
+    };
+    let invalid = |error: &dyn std::fmt::Display| {
+        Error::message(format!("invalid pathspecs {pathspecs:?}: {error}"))
+    };
+    let mut patterns = Vec::with_capacity(pathspecs.len());
+    let mut everything = false;
+    for pathspec in pathspecs {
+        let mut text = pathspec.as_bytes();
+        let mut defaults = defaults;
+        // A literal pathspec still names a directory with a slash at its
+        // end, which the library only reads so when it parses magic.
+        if literal && text.len() > 1 && text.ends_with(b"/") {
+            text = &text[..text.len() - 1];
+            defaults.signature |= gix_pathspec::MagicSignature::MUST_BE_DIR;
+        }
+        let pattern = gix_pathspec::parse(text, defaults)
+            .map_err(|error| Error::message(format!("invalid pathspec {pathspec:?}: {error}")))?;
+        if !pattern.attributes.is_empty() {
+            return unsupported(format!(
+                "the pathspec {pathspec:?}, which selects by attributes"
+            ));
+        }
+        // A pathspec that takes in everything, such as `.`, is left to the
+        // search as no pathspec at all: the library would take its `.` for
+        // the start of every path it matches.
+        let mut normalized = pattern.clone();
+        normalized
+            .normalize(Path::new(""), root)
+            .map_err(|error| invalid(&error))?;
+        if normalized.always_matches() && !normalized.is_excluded() {
+            everything = true;
+            continue;
+        }
+        patterns.push(pattern);
+    }
+    if everything {
+        // Everything but what the exclusions take out.
+        patterns.retain(gix_pathspec::Pattern::is_excluded);
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+    }
+    gix_pathspec::Search::from_specs(patterns, None, root)
+        .map(Some)
+        .map_err(|error| invalid(&error))
 }
 
 /// Whether `name` is a full ref name `git check-ref-format` accepts.

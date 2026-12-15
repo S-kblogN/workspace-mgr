@@ -26,6 +26,7 @@ mod ignore_sources;
 mod ignores;
 #[cfg(unix)]
 mod ignores_generated;
+mod indexes;
 mod listings;
 mod objects;
 mod objects_written;

@@ -280,14 +280,28 @@ features and without C code) is named only in `src/git/library.rs` and
 - comparisons and walks: `changed_paths`, `tree_changes`, `changes_within`,
   `new_objects`, `history_changes`;
 - ignore rules of the checkout itself, the index left aside: `ignore_rules`
-  and `ignores_unindexed`.
+  and `ignores_unindexed`;
+- the index of the checkout or a private index: `all_staged_entries`,
+  `staged_entries`, `staged_entries_literally` and `staged_paths`;
+- checkouts: `worktrees` and `primary_worktree_of`.
 
 How they work:
 
 - The repository is opened for one call and dropped afterwards, as a `git`
   process would. Nothing read from it is kept between calls, so a ref,
   object or pack that a `git` process wrote in between is seen, and a
-  handle is never shared between threads.
+  handle is never shared between threads. The one thing kept is a decoded
+  index file, with the checksum it ends with: Git writes an index anew and
+  renames it into place, and that checksum covers all of it, so a file
+  that ends in the same checksum holds the same entries. An index without
+  a checksum (`index.skipHash`) is read anew each time. Above these
+  helpers, two readings are kept for the rest of a command by the commit
+  or object ID they were read from, which fixes their content: the
+  published task manifests of a commit, and the kinds of the objects in
+  the history of a branch that are stored in the repository. An object
+  that was not stored at its first look is looked for again each time; one
+  found stored is taken as stored for the rest of the command, which Git
+  keeps it for, since it prunes only objects no ref reaches.
 - The library reads Git's whole configuration as `git` does: the system's,
   the user's (`~/.gitconfig` and the XDG file), the repository's, the one
   of a linked checkout, `include` and `includeIf` sections, and the
@@ -337,6 +351,32 @@ How they work:
   `~` and no `HOME`, and at a `core.ignoreCase` that is no boolean. Given
   `GIT_DIR` or `GIT_COMMON_DIR`, it names `info/exclude` as Git does,
   below the directory as the variable spells it.
+- An index listing gives what `git ls-files --stage` gives: the entries in
+  the order of the index, a path of an unresolved merge once for each of
+  its stages, and a sparse index in full, its directories read as trees.
+  Index formats 2 to 4, a split index and an index without a checksum are
+  read; `GIT_INDEX_FILE` names the index as it does for `git`. The
+  private indexes are written whole whatever `core.splitIndex` says,
+  since `git` keeps the shared part of a split index in the Git directory
+  and the library looks for it beside the index (see
+  [Known differences from `git`](#known-differences-from-git)). Pathspecs
+  are read by the `gix-pathspec` library as `git` reads them without the
+  `GIT_*_PATHSPECS` variables, with every magic but attributes. No
+  pathspec selects nothing, where `git` would list every entry: the
+  callers pass the paths they found, and `all_staged_entries` lists all.
+- `worktrees` lists the checkouts as `git worktree list --porcelain` does:
+  the primary one first, at the real path of the common Git directory
+  without a last `/.git`, bare by `core.bare` or, without that setting,
+  where the repository has no work tree; then the linked ones by the path
+  their `gitdir` record holds, relative ones resolved from the registry,
+  in the order of those paths (without case where `core.ignoreCase` is
+  set), each with the branch its `HEAD` finally names through symbolic
+  refs; a branch `git` does not resolve, as where a ref cannot be read or
+  more than five refs are to be read, `HEAD` among them, leaves the
+  checkout without one. A linked checkout whose record is missing or empty
+  is not listed. `primary_worktree_of` gives the first of them for a Git
+  directory known by its path alone, which goes before `GIT_DIR` and which
+  `GIT_WORK_TREE` does not move, as with `git --git-dir`.
 
 ### Setups that are refused
 
@@ -397,15 +437,15 @@ not run instead.
   does not search upwards. `discover` is the helper that searches.
 
 A selection of changed paths that is not plain text (`*`, `?`, `[`, `\`,
-`/` or a leading `:`) is refused as an internal error; no caller passes one.
+`/` or a leading `:`) is refused as an internal error, and an index listing
+refuses a pathspec that selects by attributes (`:(attr:...)`) as an
+unsupported setup; no caller passes either.
 
 ### Helpers that run `git`
 
 These helpers always run the `git` executable, and nothing else does their
 work:
 
-- `worktrees` and `primary_worktree_of`: the worktree listing, with its
-  locked and prunable states, is Git's own bookkeeping.
 - `refs_under`: a listing that protects S3 data must not miss a ref that is
   packed while it is listed; `git for-each-ref` reads both stores in the
   safe order.
@@ -413,7 +453,9 @@ work:
   it.
 - `filtered_worktree_hashes`, `filter_attribute`: clean filters and
   attributes.
-- `visible_paths`, `ignores_untracked`: they read the index.
+- `visible_paths`, `ignores_untracked`: untracked files are found by Git's
+  walk of the work tree, with its rules for the index, ignored directories
+  and nested repositories, which the program does not repeat.
 - `shadow_ignore_rules`, `shadow_ignored`: ignore rules asked against a
   stand-in work tree without a repository of its own.
 - `changed_path_lines`: rename detection and Git's quoting of paths.
@@ -422,8 +464,8 @@ work:
 - `commit_message`: the message in the encoding Git prints.
 - Every network operation (`fetch`, `push`, `ls-remote`), for the reasons
   under [Network operations stay with git](#network-operations-stay-with-git);
-  commits, ref deletions, and everything that touches the index or the work
-  tree.
+  commits, ref deletions, every write of an index, and everything that
+  touches the work tree.
 
 ### Known differences from `git`
 
@@ -491,6 +533,19 @@ and left:
   tree (`shadow_ignore_rules`, `shadow_ignored`) read every pattern as Git
   does; the patterns they would read otherwise than `ignore_rules` are
   refused by `ignore_rules` (see above).
+- `worktrees` follows the `HEAD` of every checkout through symbolic refs
+  as the checkout the program works in sees them; `git` reads the refs
+  that belong to one checkout (`refs/worktree/`, `refs/bisect/`) in that
+  checkout. A `HEAD` that reaches a branch only through such a ref, or
+  through a name outside `refs/`, is listed without its branch. A
+  `gitdir` record that is relative or holds only blanks is resolved from
+  the checkout's directory in the registry, as Git 2.48 and later resolve
+  it; earlier versions list it as it stands.
+- An index outside the Git directory, as `GIT_INDEX_FILE` can name one, is
+  listed only whole: `git` keeps the shared part of a split index
+  (`core.splitIndex`) in the Git directory, and the library looks for it
+  beside the index, so the listing fails. The private indexes of the
+  program are written whole.
 - `merge_bases` gives every best common ancestor, sorted by ID, where
   `git merge-base --all` sorts them by date. A publication whose task
   branch and base branch cross, so that they share several, refuses when
@@ -829,8 +884,9 @@ URLs. 0.8.19 added the comparison of two trees and the replay of a
 branch's history. 0.8.20 moved the ignore rule that decides a path into
 the process and gave every operation one implementation, with no fallback
 to `git` and no setting that chooses. This last stage is a decision without
-a release of its own. With `git` for good, as far as this library version
-goes: everything that touches the index or the work tree, the history walks
+a release of its own. 0.8.23 read the index and the list of checkouts in
+the process. With `git` for good, as far as this library version goes:
+every write of an index, everything that touches the work tree, the history walks
 other than the one replay, ref listings, attributes, the ignore queries
 about a stand-in directory or the index, ref deletions and commits, pushes,
 and every read from a remote.

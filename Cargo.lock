@@ -941,6 +941,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-pathspec"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22f8e8267083ef4bbf074fa7e6f289aa9bb8ff9bc296ac05dbb4c8bfa335ff5c"
+dependencies = [
+ "bitflags 2.13.1",
+ "bstr",
+ "gix-attributes",
+ "gix-config-value",
+ "gix-error",
+ "gix-glob",
+ "gix-path",
+]
+
+[[package]]
 name = "gix-protocol"
 version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2301,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-mgr"
-version = "0.8.21"
+version = "0.8.23"
 dependencies = [
  "assert_cmd",
  "base64",
@@ -2309,6 +2324,7 @@ dependencies = [
  "fs2",
  "gix",
  "gix-ignore",
+ "gix-pathspec",
  "jiff",
  "md-5",
  "quick-xml",

@@ -577,7 +577,11 @@ fn unaddressable_warnings(boundaries: &[String]) -> Vec<RefreshWarning> {
 }
 
 fn ensure_shared_index_clean(repo: &GitRepo) -> Result<()> {
-    if !repo.run(["ls-files", "--unmerged"])?.stdout.is_empty() {
+    if repo
+        .all_staged_entries(None)?
+        .iter()
+        .any(|entry| entry.stage != 0)
+    {
         return Err(Error::message("shared index has unresolved merge entries"));
     }
     let cached = repo.run_unchecked(["diff", "--cached", "--quiet"])?;

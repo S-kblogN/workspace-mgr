@@ -440,6 +440,60 @@ impl ResolvedTask {
     }
 }
 
+/// The task manifests of a published tree, each with its identity or the
+/// error its parsing gave.
+type PublishedManifests = Vec<(String, std::result::Result<PublishedTaskIdentity, String>)>;
+
+/// [`PublishedManifests`] kept by repository root and object id for the rest
+/// of the process. An object id names its content for good, so nothing kept
+/// is stale.
+#[allow(clippy::type_complexity)]
+static PUBLISHED_MANIFESTS: std::sync::Mutex<
+    std::collections::BTreeMap<(PathBuf, String), std::sync::Arc<PublishedManifests>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How many trees [`PUBLISHED_MANIFESTS`] holds at most.
+const KEPT_PUBLICATIONS: usize = 32;
+
+fn published_manifests(repo: &GitRepo, oid: &str) -> Result<std::sync::Arc<PublishedManifests>> {
+    let key = (repo.root.clone(), oid.to_owned());
+    // A revision that is not an object id may name another tree later.
+    let keep = crate::git::is_oid(oid);
+    if keep
+        && let Some(kept) = PUBLISHED_MANIFESTS
+            .lock()
+            .expect("published manifests")
+            .get(&key)
+    {
+        return Ok(kept.clone());
+    }
+    let suffix = format!("/{TASK_MANIFEST_NAME}");
+    let paths = repo
+        .list_tree(oid, &[], false, false)?
+        .iter()
+        .map(crate::git::TreeRecord::path_lossy)
+        .filter(|path| path.ends_with(&suffix))
+        .collect::<Vec<_>>();
+    let manifests = std::sync::Arc::new(
+        repo.show_files(oid, &paths)?
+            .into_iter()
+            .map(|(path, raw)| {
+                let parsed = toml::from_str::<PublishedTaskIdentity>(&raw)
+                    .map_err(|error| error.to_string());
+                (path, parsed)
+            })
+            .collect::<PublishedManifests>(),
+    );
+    if keep {
+        let mut kept = PUBLISHED_MANIFESTS.lock().expect("published manifests");
+        if kept.len() >= KEPT_PUBLICATIONS {
+            kept.clear();
+        }
+        kept.insert(key, manifests.clone());
+    }
+    Ok(manifests)
+}
+
 pub(crate) fn published_task_paths(
     repo: &GitRepo,
     oid: &str,
@@ -450,14 +504,8 @@ pub(crate) fn published_task_paths(
     }
     let suffix = format!("/{TASK_MANIFEST_NAME}");
     let mut matches = Vec::new();
-    let paths = repo
-        .list_tree(oid, &[], false, false)?
-        .iter()
-        .map(crate::git::TreeRecord::path_lossy)
-        .filter(|path| path.ends_with(&suffix))
-        .collect::<Vec<_>>();
-    for (manifest_path, raw) in repo.show_files(oid, &paths)? {
-        let manifest: PublishedTaskIdentity = toml::from_str(&raw).map_err(|error| {
+    for (manifest_path, parsed) in published_manifests(repo, oid)?.iter() {
+        let manifest = parsed.as_ref().map_err(|error| {
             Error::message(format!(
                 "failed to inspect published task manifest {manifest_path:?}: {error}"
             ))

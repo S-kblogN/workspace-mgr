@@ -3,6 +3,44 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.23] - 2026-12-14
+
+Local commands start fewer `git` processes and repeat less of their own
+work. The index and the list of checkouts are read inside the process by
+the Git library, as refs, objects and trees already were, and what a
+command reads more than once from content that cannot change under it is
+read once. On a synthetic workspace of 200 tasks and 38,804 tracked files
+(macOS on Apple Silicon, Git 2.54.0, the median of five runs taken in
+turn with 0.8.21), `publish` of 50 new files took 1.19 s instead of 2.12 s
+and started 56 `git` processes instead of 92, `plan` 0.76 s instead of
+1.21 s, `refresh` with nothing to bring 288 ms instead of 441 ms, and a
+`refresh` that brings 1,200 changed files 644 ms instead of 905 ms; `task
+list` starts no `git` process. `scripts/benchmark-local.py` makes these
+measurements, and `docs/performance.md` lists them.
+
+### Changed
+
+- Listings of the shared index and of the private publication indexes no
+  longer run `git ls-files`, and finding the checkouts of a repository no
+  longer runs `git worktree list`. The library reads index formats 2 to
+  4, split and sparse indexes and indexes without a checksum, and the
+  tests compare every listing with `git`'s on each shape of repository,
+  in SHA-1 and SHA-256. What is listed, published and refused is
+  unchanged, but for an index that `GIT_INDEX_FILE` names outside the Git
+  directory, which is listed only whole: the private indexes of a
+  publication are now written whole whatever `core.splitIndex` says.
+- A decoded index file is kept for the rest of a command by the checksum
+  it ends with, and the published task manifests of a commit and the
+  object kinds of a branch's history are read once per command and
+  commit.
+- The presence check of a long work-tree listing runs in several threads,
+  and a publication finds the task manifests, storage metadata and archive
+  receipts of an index by their names instead of matching three glob
+  pathspecs against every entry.
+- One crate is new in the build, `gix-pathspec` (pinned to one exact
+  version), from the project of the Git library; its own dependencies
+  were in the build already.
+
 ## [0.8.21] - 2026-12-14
 
 An answer that Git reads as a remote without refs no longer lets a

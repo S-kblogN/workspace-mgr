@@ -1435,15 +1435,11 @@ pub fn prepare_revision(
 fn materialize_preparation_controls(repo: &GitRepo, oid: &str, pointers: &[String]) -> Result<()> {
     repo.run(["read-tree", "--reset", oid])?;
     let requested = pointers.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    let listing = repo.run_bytes(["ls-files", "-z"], None)?;
+    let listing = repo.all_staged_entries(None)?;
     let mut attributes = Vec::new();
     let mut controls = Vec::new();
-    for path in listing
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-    {
-        let Ok(path) = std::str::from_utf8(path) else {
+    for entry in &listing {
+        let Ok(path) = std::str::from_utf8(&entry.path) else {
             continue;
         };
         if Path::new(path).file_name().and_then(|name| name.to_str()) == Some(".gitattributes") {
