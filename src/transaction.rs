@@ -226,9 +226,8 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
         )?),
     };
     if options.operation == Operation::Publish && !options.dry_run {
-        for identity_name in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
-            let identity = repo.run_unchecked(["var", identity_name])?;
-            if !identity.success() {
+        for role in [crate::git::Role::Author, crate::git::Role::Committer] {
+            if repo.identity(role)?.is_err() {
                 return Err(Error::message(
                     "publication author and committer names and emails must be configured before publish",
                 ));
@@ -771,16 +770,7 @@ pub fn execute(options: &TransactionOptions) -> Result<TransactionReport> {
             .map(|requirement| requirement.trailer(&base_location)),
         usage.approval(),
     );
-    let commit_oid = repo
-        .run_with_index(
-            &index.path,
-            ["commit-tree", &tree_oid, "-p", &base_oid],
-            Some(&commit_message),
-            true,
-        )?
-        .stdout
-        .trim()
-        .to_owned();
+    let commit_oid = repo.commit_tree(&tree_oid, &[&base_oid], &commit_message)?;
     let mut purge_candidates =
         s3_purge::candidates_between(&repo, &config, &base_oid, &commit_oid, &scopes)?;
     purge_candidates.extend(archive_migration::purge_candidates(&archive_receipts)?);

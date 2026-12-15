@@ -701,15 +701,15 @@ pub(crate) fn manage_unlocked(options: &ManageOptions) -> Result<ManageReport> {
 }
 
 fn detect_git_defaults(repo: &GitRepo, config: &mut Config) -> Result<()> {
-    let remotes = repo.run(["remote"])?.stdout;
-    let remote_names: Vec<&str> = remotes
-        .lines()
-        .filter(|line| !line.trim().is_empty())
+    let remote_names: Vec<String> = repo
+        .remote_names()?
+        .into_iter()
+        .filter(|name| !name.trim().is_empty())
         .collect();
-    if remote_names.contains(&"origin") {
+    if remote_names.iter().any(|name| name == "origin") {
         config.git.remote = "origin".to_owned();
     } else if let Some(remote) = remote_names.first() {
-        config.git.remote = (*remote).to_owned();
+        config.git.remote = remote.clone();
     }
     let remote_head = format!("refs/remotes/{}/HEAD", config.git.remote);
     let tracked = format!("refs/remotes/{}/", config.git.remote);
@@ -989,19 +989,12 @@ pub fn create_task(options: &TaskCreateOptions) -> Result<TaskCreateReport> {
             ),
         };
         if let Err(error) = created {
-            let rollback = repo.run_unchecked([
-                "update-ref",
-                "-d",
-                &format!("refs/heads/{branch}"),
-                &base_oid,
-            ])?;
-            return if rollback.success() {
-                Err(error)
-            } else {
-                Err(Error::message(format!(
-                    "task scaffolding failed: {error}; local branch rollback also failed: {}",
-                    rollback.stderr.trim()
-                )))
+            let rollback = repo.delete_ref(&format!("refs/heads/{branch}"), &base_oid);
+            return match rollback {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(Error::message(format!(
+                    "task scaffolding failed: {error}; local branch rollback also failed: {rollback}"
+                ))),
             };
         }
     }

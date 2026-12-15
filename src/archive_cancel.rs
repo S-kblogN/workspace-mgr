@@ -1093,7 +1093,7 @@ fn restore_branch(repo: &GitRepo, attempt: &mut Attempt) -> Result<()> {
         if let Some(previous) = &attempt.previous_local {
             repo.update_ref(&reference, previous, Expected::Value(&current), None)?;
         } else {
-            repo.run(["update-ref", "-d", &reference, &current])?;
+            repo.delete_ref(&reference, &current)?;
         }
     } else {
         if !repo.changes_within(baseline, &current, &[&attempt.source, &attempt.destination])? {
@@ -1123,16 +1123,11 @@ fn restore_branch(repo: &GitRepo, attempt: &mut Attempt) -> Result<()> {
             .stdout
             .trim()
             .to_owned();
-        let commit = repo
-            .run_with_index(
-                &index,
-                ["commit-tree", &tree, "-p", &current],
-                Some("Cancel unpublished workspace-mgr archive\n"),
-                true,
-            )?
-            .stdout
-            .trim()
-            .to_owned();
+        let commit = repo.commit_tree(
+            &tree,
+            &[&current],
+            "Cancel unpublished workspace-mgr archive\n",
+        )?;
         attempt.publication_commits.push(commit.clone());
         save(
             &attempt_path(repo, &attempt.source, &attempt.destination)?,

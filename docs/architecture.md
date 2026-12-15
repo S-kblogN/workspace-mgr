@@ -235,9 +235,9 @@ Why every command that talks to a remote runs `git` is under
   the caller would change what it matches.
 - The signatures of the helpers carry no Git argument lists and no raw
   output. A test scans the other source files for raw query commands,
-  `diff-tree`, `rev-list`, `log`, `show`, `check-ignore` and `check-attr`
-  among them, and fails when one appears; the one exception (a read of a
-  private index) is pinned to its call.
+  `diff-tree`, `rev-list`, `log`, `show`, `check-ignore`, `check-attr`,
+  `commit-tree`, `update-ref` and `var` among them, and fails when one
+  appears.
 - Each query has three outcomes: a value, absent (or "no"), and an error. A
   ref that cannot be read, an object that is not stored where one is needed,
   or a revision that is not a tree is an error and is never read as absent,
@@ -273,12 +273,13 @@ features and without C code) is named only in `src/git/library.rs` and
 
 - names: `is_valid_branch`, `validate_branch`, `validate_remote_name`;
 - repository discovery and directories: `discover`, `common_dir`, `git_dir`;
-- configuration: `config_read`, `remote_urls`;
-- refs: `optional_oid`, `symbolic_target`, `current_branch`, and the write
-  `update_ref`;
+- configuration: `config_read`, `remote_urls`, `remote_names`;
+- refs: `optional_oid`, `symbolic_target`, `current_branch`, the listing
+  `refs_under`, and the writes `update_ref` and `delete_ref`;
 - objects: `object_types`, `has_commit`, `read_blobs`, `blob_text`,
-  `unreplaced_object`, `peel`, and the writes `hash_object` and
-  `write_blob`;
+  `unreplaced_object`, `peel`, `object_sizes`, and the writes
+  `hash_object` and `write_blob`;
+- commits: `commit_message`, `identity`, and the write `commit_tree`;
 - trees: `tree_entries`, `tree_entry`, `list_tree`, `file_bytes_at`,
   `file_text_at` and the lookups built on them;
 - ancestry: `is_ancestor`, `merge_bases`;
@@ -342,6 +343,48 @@ How they work:
 - `write_blob` and `hash_object -w` write a loose object through a
   temporary file and a rename and read it back; an object that is stored
   already is not written again, and its loose file is freshened.
+- `refs_under` lists the refs below a prefix as `git for-each-ref` does,
+  in its safe order: every loose ref is read before `packed-refs`, which
+  is read anew afterwards, so a ref that `git pack-refs` packs meanwhile
+  is found in one of the two. A ref whose name Git does not accept is
+  reported with Git's warning and fails the listing; a symbolic ref is
+  listed with the object its target names, and one whose target names no
+  object, a name Git does not accept, or more than four refs in a row is
+  left out. The refs of one checkout (`refs/bisect/`, `refs/worktree/`,
+  `refs/rewritten/`) are read in the checkout the program works in. A tag
+  is peeled to the object it finally names, as Git 2.44 and later peel it.
+- `delete_ref` deletes a ref as `git update-ref -d <name> <old>` does:
+  under the locks of the ref and of `packed-refs`, after checking the old
+  value, from both stores and with its reflog. The directories Git keeps
+  (`refs/heads`, `refs/tags` and the like, and their reflog directories)
+  stay. Like `update_ref` it is tried again, five times at most, when
+  `packed-refs` changed meanwhile.
+- `object_sizes` gives the kind, size and size on disk of each object as
+  `git cat-file --batch-check` gives `%(objectsize:disk)`, and finds the
+  copy on disk as Git 2.54 finds it: it asks each object store in turn,
+  the repository's own before its alternates, and in each the multi-pack
+  index first, then the other packs, newest first and the one that last
+  held an object before the rest, then the loose file. The size of an
+  object in a pack is the distance to the next object of the pack; a loose
+  object is the size of its file. The empty tree has size 0 on disk, as
+  Git has it built in. Replace refs are followed as Git follows them, five
+  in a row at most.
+- `commit_tree` writes the commit `git commit-tree -p <parent> -m
+  <message>` writes. The author and the committer follow Git's rules: the
+  `GIT_AUTHOR_*` and `GIT_COMMITTER_*` variables, then `author.*` and
+  `committer.*`, then `user.*`, with `user.useConfigOnly` and `EMAIL`;
+  each is dated now in the system's time zone unless `GIT_AUTHOR_DATE` or
+  `GIT_COMMITTER_DATE` gives the date. `i18n.commitEncoding` writes its
+  `encoding` header; where the encoding is UTF-8, bytes of the message
+  that are not UTF-8 are read as Latin-1 and converted, as Git converts
+  them. The commit is not signed, and `git commit-tree` does not sign one
+  under `commit.gpgSign` either. `identity` gives the identity `git var
+  GIT_AUTHOR_IDENT` or `GIT_COMMITTER_IDENT` prints, or Git's reason to
+  give none.
+- `commit_message` gives the message of a commit as `git show -s
+  --format=%B` prints it: up to a NUL byte, with a line feed at the end.
+- `remote_names` lists the remotes as `git remote` does: each
+  `remote.<name>.<key>` setting makes one, sorted by name.
 - `ignore_rules` is Git's own walk over the library's pattern lists: the
   `.gitignore` files from the root down to the directory of the path,
   `info/exclude` and `core.excludesFile` are read anew in each call, a
@@ -437,6 +480,28 @@ not run instead.
   sends Git to another work tree than the root of the checkout. Refused by
   `ignore_rules`; `config_read` refuses such a path too.
 - A tree nested deeper than 128 directories.
+- An author or committer that Git would make up from the account and the
+  host, because no name or no email is configured (`user.name`,
+  `user.email`, or their `author.*` and `committer.*` forms, the
+  `GIT_AUTHOR_*` and `GIT_COMMITTER_*` variables and `EMAIL`); and a
+  `GIT_AUTHOR_DATE` or `GIT_COMMITTER_DATE` in another form than
+  `@<seconds> <+hhmm>` or `<seconds> <+hhmm>`, which Git reads by its date
+  parser. Refused by `identity` and `commit_tree`, so a publication asks
+  for `user.name` and `user.email`.
+- A message that is stored or printed in another encoding than UTF-8 (an
+  `encoding` header, `i18n.commitEncoding` or `i18n.logOutputEncoding`),
+  which Git converts with the system's `iconv`; and, with
+  `log.showSignature`, a commit that is signed or merges a signed tag,
+  for which Git prints the check of the signature. Refused by
+  `commit_message`.
+- `GIT_REF_PARANOIA` set to false, with which Git passes over refs it
+  cannot read, and a ref whose name is not UTF-8. Refused by
+  `refs_under`.
+- A deletion of the branch `HEAD` names, for which Git also writes a line
+  into the reflog of `HEAD`, and of a symbolic ref. Refused by
+  `delete_ref`, as is a `reference-transaction` hook.
+- An incremental multi-pack index (`objects/pack/multi-pack-index.d`).
+  Refused by `object_sizes`.
 - A directory below the root of a checkout as the place of a `GitRepo`: the
   library opens a repository at its root (or at a bare repository) and
   does not search upwards. `discover` is the helper that searches.
@@ -451,11 +516,6 @@ unsupported setup; no caller passes either.
 These helpers always run the `git` executable, and nothing else does their
 work:
 
-- `refs_under`: a listing that protects S3 data must not miss a ref that is
-  packed while it is listed; `git for-each-ref` reads both stores in the
-  safe order.
-- `object_sizes`: the size of an object on disk depends on how Git packed
-  it.
 - `filtered_worktree_hashes`, `filter_attribute`: clean filters and
   attributes.
 - `visible_paths`, `ignores_untracked`: untracked files are found by Git's
@@ -475,11 +535,9 @@ work:
 - `changed_path_lines`: rename detection and Git's quoting of paths.
 - `manifest_history`, `ever_recorded`: `git log --all` with its history
   simplification over every ref.
-- `commit_message`: the message in the encoding Git prints.
 - Every network operation (`fetch`, `push`, `ls-remote`), for the reasons
   under [Network operations stay with git](#network-operations-stay-with-git);
-  commits, ref deletions, every write of an index, and everything that
-  touches the work tree.
+  every write of an index, and everything that touches the work tree.
 
 ### Known differences from `git`
 
@@ -560,6 +618,12 @@ and left:
   (`core.splitIndex`) in the Git directory, and the library looks for it
   beside the index, so the listing fails. The private indexes of the
   program are written whole.
+- `object_sizes` follows the order of Git 2.54. Earlier releases ask the
+  multi-pack indexes and the packs of every object store before any loose
+  file, and among packs written in the same second take the last one the
+  directory lists where Git 2.54 takes the first; an object stored more
+  than once, in different packs or both packed and loose, may then be
+  given another size on disk than such a `git` gives.
 - `merge_bases` gives every best common ancestor, sorted by ID, where
   `git merge-base --all` sorts them by date. A publication whose task
   branch and base branch cross, so that they share several, refuses when

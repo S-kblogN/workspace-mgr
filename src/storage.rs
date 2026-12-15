@@ -1434,16 +1434,19 @@ pub(crate) fn reconcile_archived_lfs_index(
                 true,
             )?;
         } else {
+            // What `git rev-parse :<path>` names: the entry of the path at
+            // stage 0.
             let blob = repo
-                .run_with_index(
-                    index,
-                    ["rev-parse", &format!(":{}", entry.path)],
-                    None,
-                    true,
-                )?
-                .stdout
-                .trim()
-                .to_owned();
+                .staged_entries_literally(Some(index), std::slice::from_ref(&entry.path))?
+                .into_iter()
+                .find(|staged| staged.stage == 0 && staged.path == entry.path.as_bytes())
+                .map(|staged| staged.oid)
+                .ok_or_else(|| {
+                    Error::message(format!(
+                        "path '{}' is not staged in the archive index",
+                        entry.path
+                    ))
+                })?;
             // The size is asked first so that a payload staged without its
             // LFS filter is refused without being read into memory.
             let size = repo

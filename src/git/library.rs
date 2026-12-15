@@ -19,6 +19,10 @@ use std::rc::Rc;
 use super::facts::{Facts, IgnoreSettings};
 use crate::error::{Error, Result};
 
+mod commits;
+mod ref_listing;
+mod sizes;
+
 /// How the error for a setup the library does not handle starts.
 pub(super) const UNSUPPORTED: &str = "unsupported Git setup: ";
 

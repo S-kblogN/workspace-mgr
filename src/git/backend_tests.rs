@@ -16,6 +16,7 @@ use crate::error::Result;
 pub(crate) use oracle::{Oracle, Queries};
 
 mod ancestry;
+mod commits;
 mod diffs;
 mod environment;
 mod facts;
@@ -34,8 +35,10 @@ mod oracle;
 mod paths;
 mod ranges;
 mod ref_contention;
+mod ref_listing;
 mod ref_updates;
 mod refs;
+mod sizes;
 mod trees;
 mod unsupported;
 mod urls;

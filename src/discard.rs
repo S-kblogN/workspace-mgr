@@ -730,12 +730,9 @@ fn restore_remote_branch(context: &DiscardContext) -> Result<()> {
 
 fn delete_local_branch(context: &DiscardContext) -> Result<()> {
     if let Some(expected) = &context.snapshot.local_branch_oid {
-        context.admin_repo.run([
-            "update-ref",
-            "-d",
-            &format!("refs/heads/{}", context.task.branch),
-            expected,
-        ])?;
+        context
+            .admin_repo
+            .delete_ref(&format!("refs/heads/{}", context.task.branch), expected)?;
     }
     if context
         .admin_repo
@@ -759,10 +756,7 @@ fn finish_cleanup(context: &DiscardContext, quarantine: &Path) -> Vec<String> {
         match context.admin_repo.optional_oid(&reference) {
             Ok(None) => {}
             Ok(Some(observed)) if &observed == expected => {
-                if let Err(error) = context
-                    .admin_repo
-                    .run(["update-ref", "-d", &reference, expected])
-                {
+                if let Err(error) = context.admin_repo.delete_ref(&reference, expected) {
                     warnings.push(format!("failed to remove remote-tracking ref: {error}"));
                 }
             }
