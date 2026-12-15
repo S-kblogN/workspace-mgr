@@ -653,9 +653,7 @@ pub(crate) fn ensure_review_head(
         return Ok(());
     }
     let reference = format!("refs/pull/{}/head", proof.number);
-    let observed = repo
-        .run(["ls-remote", "--refs", remote, &reference])?
-        .stdout;
+    let observed = repo.remote_refs(None, remote, &[&reference])?;
     let rows = observed
         .lines()
         .filter(|row| !row.is_empty())
@@ -667,15 +665,7 @@ pub(crate) fn ensure_review_head(
             "archive cannot fetch the immutable reviewed PR head; its provider ref is absent or changed",
         ));
     }
-    repo.run([
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--refmap=",
-        remote,
-        &reference,
-    ])?;
+    repo.fetch_objects(remote, &reference)?;
     if !repo.has_commit(&proof.head_commit)? {
         return Err(Error::message(
             "archive immutable review head changed while it was fetched; retry verification",
@@ -1248,5 +1238,72 @@ mod tests {
                     .all(|request| request.method == "GET")
             );
         }
+    }
+
+    /// What the check of a reviewed head does when the Git remote answers
+    /// with an HTTP `200` without a body, which Git reads as a remote
+    /// without refs. The test runs in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_listing_is_no_reviewed_head_to_fetch() {
+        use crate::git::empty_answer::{Remote, apart};
+
+        if !apart!() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("remote.git");
+        let checkout = |name: &str| {
+            let repo = GitRepo::at(temp.path().join(name));
+            fs::create_dir(&repo.root).unwrap();
+            repo.run(["init", "-q", "-b", "main"]).unwrap();
+            for (key, value) in [
+                ("user.name", "Archive fixture"),
+                ("user.email", "archive@example.invalid"),
+                ("commit.gpgsign", "false"),
+            ] {
+                repo.run(["config", key, value]).unwrap();
+            }
+            repo.run(["remote", "add", "origin", bare.to_str().unwrap()])
+                .unwrap();
+            repo
+        };
+        let writer = checkout("writer");
+        writer
+            .run(["init", "-q", "--bare", bare.to_str().unwrap()])
+            .unwrap();
+        fs::write(writer.root.join("file"), "reviewed\n").unwrap();
+        writer.run(["add", "-A"]).unwrap();
+        writer.run(["commit", "-q", "-m", "reviewed"]).unwrap();
+        writer
+            .run(["push", "-q", "origin", "HEAD:refs/pull/7/head"])
+            .unwrap();
+        let proof = MergedPullRequest {
+            number: 7,
+            url: "https://example.invalid/pull/7".to_owned(),
+            merged_at: "2026-07-12T20:00:00Z".to_owned(),
+            merge_commit: "a".repeat(40),
+            head_commit: writer.optional_oid("HEAD").unwrap().unwrap(),
+        };
+
+        let reader = checkout("reader");
+        let Some(empty) = Remote::empty(&reader) else {
+            return;
+        };
+        let healthy = empty.answer_for(&reader, "origin");
+        assert_eq!(
+            ensure_review_head(&reader, "origin", &proof)
+                .unwrap_err()
+                .to_string(),
+            "archive cannot fetch the immutable reviewed PR head; its provider ref is absent or changed"
+        );
+        assert!(!reader.has_commit(&proof.head_commit).unwrap());
+        assert!(empty.served() >= 1);
+        // The remote itself has the head.
+        reader
+            .run(["remote", "set-url", "origin", &healthy])
+            .unwrap();
+        ensure_review_head(&reader, "origin", &proof).unwrap();
+        assert!(reader.has_commit(&proof.head_commit).unwrap());
     }
 }

@@ -294,23 +294,11 @@ impl PurgeRun {
         self.listings.fetch_add(1, Ordering::SeqCst);
         let limit = listing_limit();
         let listing = self.network("a listing of its refs", limit, || {
-            repo.run_within(
-                limit,
-                [
-                    "ls-remote",
-                    "--refs",
-                    "--",
-                    &self.remote,
-                    &branch,
-                    &bindings,
-                ],
-            )
+            repo.remote_refs(Some(limit), &self.remote, &[&branch, &bindings])
         })?;
         let mut refs = RemoteRefs::new();
-        for line in listing.stdout.lines() {
-            let (oid, name) = line
-                .split_once('\t')
-                .ok_or_else(|| Error::message("invalid archive coordination ref response"))?;
+        for row in GitRepo::ref_rows(&listing, "invalid archive coordination ref response") {
+            let (oid, name) = row?;
             // Git also answers for a ref that merely ends in a pattern. Such
             // a ref, a malformed identity or a repeated name is not an answer.
             if !valid_oid(oid)
@@ -1038,5 +1026,36 @@ pub(crate) mod tests {
         assert!(run.advance(&repo, &unknown).is_err());
         assert_eq!(run.base(&repo).unwrap(), later);
         assert_eq!(run.round_trips(), (0, 3));
+    }
+
+    // An HTTP `200` without a body, which Git reads as a remote without
+    // refs, is an answer to the run and not a failure: what must refuse is
+    // whoever needs a ref the answer does not hold. The fetch of the shared
+    // branch does fail. The test runs in a process of its own.
+    #[test]
+    fn an_empty_http_answer_is_an_answer_without_refs_and_fails_the_fetch_of_the_shared_branch() {
+        use crate::git::empty_answer::{Remote, apart};
+
+        if !apart!() {
+            return;
+        }
+        let (_temp, repo, _log) = fixture();
+        let run = PurgeRun::new(&repo).unwrap();
+        assert_eq!(run.fresh_refs(&repo).unwrap().len(), 1);
+        let Some(empty) = Remote::empty(&repo) else {
+            return;
+        };
+        empty.answer_for(&repo, "origin");
+        assert_eq!(*run.fresh_refs(&repo).unwrap(), RemoteRefs::new());
+        // Asked once: an answer is not repeated.
+        assert_eq!(run.round_trips(), (2, 0));
+        assert_eq!(PurgeRun::binding_lines(&run.known_refs(&repo).unwrap()), "");
+        let error = run.base(&repo).unwrap_err();
+        assert!(error.is_transient());
+        assert!(
+            error.to_string().contains("couldn't find remote ref"),
+            "{error}"
+        );
+        assert_eq!(run.round_trips(), (2, 1));
     }
 }

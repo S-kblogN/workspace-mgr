@@ -170,14 +170,10 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
 }
 
 fn remote_oid(repo: &GitRepo, remote: &str, reference: &str) -> Result<Option<String>> {
-    let output = repo.run(["ls-remote", "--refs", remote, reference])?;
+    let listing = repo.remote_refs(None, remote, &[reference])?;
     let mut oid = None;
-    for line in output.stdout.lines() {
-        let Some((value, name)) = line.split_once('\t') else {
-            return Err(Error::message(
-                "invalid archive source reservation ref response",
-            ));
-        };
+    for row in GitRepo::ref_rows(&listing, "invalid archive source reservation ref response") {
+        let (value, name) = row?;
         if name != reference
             || ![40, 64].contains(&value.len())
             || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -562,5 +558,80 @@ mod tests {
         assert_eq!(legacy["attempt_nonce"], new["attempt_nonce"]);
         release(&repo, &receipt).unwrap();
         assert!(remote_oid(&repo, "origin", reference).unwrap().is_none());
+    }
+
+    /// What the reservation of a source does when the Git remote answers
+    /// with an HTTP `200` without a body, which Git reads as a remote
+    /// without refs. Each test runs in a process of its own.
+    #[cfg(unix)]
+    mod empty_answers {
+        use super::*;
+        use crate::git::empty_answer::{Remote, apart};
+
+        fn held(temp: &tempfile::TempDir, reference: &str) -> bool {
+            let bare = temp.path().join("remote.git");
+            !crate::process::run(
+                "git",
+                [
+                    "--git-dir",
+                    bare.to_str().unwrap(),
+                    "for-each-ref",
+                    reference,
+                ],
+                temp.path(),
+            )
+            .unwrap()
+            .stdout
+            .is_empty()
+        }
+
+        #[test]
+        fn an_empty_listing_reserves_nothing() {
+            if !apart!() {
+                return;
+            }
+            let (temp, first, _second, receipt) = fixture();
+            let Some(empty) = Remote::empty(&first) else {
+                return;
+            };
+            empty.answer_for(&first, "origin");
+            let error = reserve(&first, &receipt).unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "archive source compare-and-create failed; no S3 copy was authorized"
+                ),
+                "{error}"
+            );
+            assert!(!held(&temp, "refs/tags/workspace-mgr/archive-copy"));
+            // The attempt is remembered, and not as one that holds the source.
+            let state = read_state(&state_path(&first, &receipt).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(state["acquired"], false);
+            assert!(empty.served() >= 3, "{}", empty.served());
+        }
+
+        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
+        // stay with git" in docs/architecture.md. No S3 data is deleted on
+        // it: the reservation stays on the remote while the checkout
+        // forgets the attempt that owns it.
+        #[test]
+        fn known_hazard_an_empty_listing_makes_a_release_forget_a_reservation_that_remains() {
+            if !apart!() {
+                return;
+            }
+            let (temp, first, _second, receipt) = fixture();
+            let proof = reserve(&first, &receipt).unwrap();
+            let reference = proof["ref"].as_str().unwrap();
+            let state = state_path(&first, &receipt).unwrap();
+            assert!(state.exists() && held(&temp, reference));
+            let Some(empty) = Remote::empty(&first) else {
+                return;
+            };
+            empty.answer_for(&first, "origin");
+            release(&first, &receipt).unwrap();
+            assert!(!state.exists());
+            assert!(held(&temp, reference));
+        }
     }
 }

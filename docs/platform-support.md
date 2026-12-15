@@ -54,6 +54,10 @@ error that begins `unsupported Git setup:` and names the setup:
 A repository format version above 1 is not opened at all, and fails with
 `cannot open the Git repository`.
 
+Ref listings of a remote, fetches and pushes always run the `git`
+executable, with the credentials and the transport configuration `git`
+reads ([Network operations stay with git](architecture.md#network-operations-stay-with-git)).
+
 The full list of what is done where, and of the known differences from
 `git`, is under [Git access](architecture.md#git-access). The differences
 that depend on the platform or on how a process ends:

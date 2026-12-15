@@ -9,6 +9,10 @@ use crate::process::{ByteOutput, CommandOutput, run_bytes, run_with, run_within,
 mod backend_tests;
 mod facts;
 mod library;
+#[cfg(all(test, unix))]
+mod network_faults;
+#[cfg(all(test, unix))]
+mod network_tests;
 
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -170,6 +174,121 @@ pub(crate) mod twin {
         }};
     }
     pub(crate) use alone;
+}
+
+/// For the tests of the callers of the helpers that read from a remote: a
+/// remote of which every answer, or the answers a test picks, are read by
+/// Git as "this remote has no refs".
+#[cfg(all(test, unix))]
+pub(crate) mod empty_answer {
+    use super::GitRepo;
+    use super::network_faults::{Listener, environment};
+    use super::tests::{UNSET, rerun_apart_with};
+
+    /// Runs the test it is called in once more in a process of its own,
+    /// whose Git finds no proxy, agent, credential helper, prompt or
+    /// configuration of whoever runs the suite, and which has the
+    /// variables of `more` as well; true in that process.
+    pub(crate) fn apart_at(here: &str, more: &[(&str, &str)]) -> bool {
+        let (module, name) = here
+            .strip_suffix("::here")
+            .and_then(|test| test.rsplit_once("::"))
+            .unwrap();
+        let mut variables: Vec<(&str, &str)> = environment(UNSET);
+        variables.extend_from_slice(more);
+        rerun_apart_with(module, name, &[&variables])
+    }
+
+    macro_rules! apart {
+        ($($more:expr),*) => {{
+            fn here() {}
+            $crate::git::empty_answer::apart_at(std::any::type_name_of_val(&here), &[$($more),*])
+        }};
+    }
+    pub(crate) use apart;
+
+    /// An HTTP server on 127.0.0.1 that stands for a remote of the test.
+    /// It lives until the value is dropped.
+    pub(crate) struct Remote {
+        server: Listener,
+        listings: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    /// False when this Git cannot speak HTTP at all, which a test then has
+    /// nothing to say about; on CI that is a failure.
+    fn speaks_http(repo: &GitRepo) -> bool {
+        let programs = repo.run(["--exec-path"]).unwrap().stdout;
+        let helper = std::path::Path::new(programs.trim()).join("git-remote-http");
+        if !helper.exists() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "{helper:?} is missing: the HTTP cases cannot run"
+            );
+            eprintln!("skipped: {helper:?} is missing, so this Git cannot speak HTTP");
+            return false;
+        }
+        // An empty value ends the list of helpers of any other
+        // configuration.
+        repo.run(["config", "credential.helper", ""]).unwrap();
+        true
+    }
+
+    impl Remote {
+        /// Answers every request with `200`, a content type that is not the
+        /// smart one and no body, which Git takes for the listing of a
+        /// remote without refs.
+        pub(crate) fn empty(repo: &GitRepo) -> Option<Self> {
+            speaks_http(repo).then(|| Self {
+                server: Listener::http("200 OK", &[("Content-Type", "text/plain")], b""),
+                listings: None,
+            })
+        }
+
+        /// Serves the bare repository at `bare` as a plain file server
+        /// does, except that the listings of refs for which `empty` says
+        /// true (asked with their number, from 1) are answered like
+        /// [`Self::empty`]: one answer comes from something in between,
+        /// the others from the remote.
+        pub(crate) fn serving(
+            repo: &GitRepo,
+            bare: &std::path::Path,
+            empty: impl Fn(usize) -> bool + Send + 'static,
+        ) -> Option<Self> {
+            speaks_http(repo).then(|| {
+                let (server, listings) = Listener::serving(bare, empty);
+                Self {
+                    server,
+                    listings: Some(listings),
+                }
+            })
+        }
+
+        pub(crate) fn url(&self) -> String {
+            format!("http://127.0.0.1:{}/x.git", self.server.port)
+        }
+
+        /// Makes this server the one fetch and push destination of `remote`
+        /// and says what the destination was.
+        pub(crate) fn answer_for(&self, repo: &GitRepo, remote: &str) -> String {
+            let healthy = repo.run(["remote", "get-url", remote]).unwrap().stdout;
+            repo.run(["remote", "set-url", remote, &self.url()])
+                .unwrap();
+            healthy.trim().to_owned()
+        }
+
+        /// How many requests the server has answered.
+        pub(crate) fn served(&self) -> usize {
+            self.server.served()
+        }
+
+        /// How many listings of refs a [`Self::serving`] server was asked
+        /// for.
+        pub(crate) fn listings(&self) -> usize {
+            self.listings.as_ref().map_or(0, |listings| {
+                listings.load(std::sync::atomic::Ordering::SeqCst)
+            })
+        }
+    }
 }
 
 impl GitRepo {
@@ -1465,6 +1584,19 @@ impl GitRepo {
         if self.has_commit(oid)? {
             return Ok(());
         }
+        self.fetch_objects(remote, &format!("refs/heads/{branch}"))?;
+        if self.has_commit(oid)? {
+            return Ok(());
+        }
+        Err(Error::message(format!(
+            "{remote}/{branch} changed while it was being inspected; retry"
+        )))
+    }
+
+    /// Fetches what `reference` names on `remote` and writes no ref and no
+    /// `FETCH_HEAD`. Stays on `git`, as every command that talks to a remote
+    /// does.
+    pub(crate) fn fetch_objects(&self, remote: &str, reference: &str) -> Result<()> {
         self.run([
             "fetch",
             "--quiet",
@@ -1472,14 +1604,98 @@ impl GitRepo {
             "--no-write-fetch-head",
             "--refmap=",
             remote,
-            &format!("refs/heads/{branch}"),
+            reference,
         ])?;
-        if self.has_commit(oid)? {
-            return Ok(());
-        }
-        Err(Error::message(format!(
-            "{remote}/{branch} changed while it was being inspected; retry"
-        )))
+        Ok(())
+    }
+
+    /// Makes the local refs that `refspecs` name an exact copy of what
+    /// `remote` has: a ref the remote no longer has is deleted. Stopped when
+    /// a `limit` is given and the fetch has not finished within it. Stays on
+    /// `git`.
+    pub(crate) fn fetch_mirror(
+        &self,
+        limit: Option<std::time::Duration>,
+        remote: &str,
+        refspecs: &[&str],
+    ) -> Result<()> {
+        let mut fetch = vec![
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--no-write-fetch-head",
+            remote,
+        ];
+        fetch.extend_from_slice(refspecs);
+        match limit {
+            Some(limit) => self.run_within(limit, fetch)?,
+            None => self.run(fetch)?,
+        };
+        Ok(())
+    }
+
+    fn remote_refs_args<'a>(remote: &'a str, patterns: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec!["ls-remote", "--refs", "--", remote];
+        args.extend_from_slice(patterns);
+        args
+    }
+
+    /// The refs of `remote` that match `patterns`, as `git ls-remote --refs`
+    /// prints them: no `HEAD`, no peeled tags, and nothing when none
+    /// matches. Git also lists a ref that merely ends in a pattern, so the
+    /// caller checks the names. Stopped when a `limit` is given and the
+    /// remote has not answered within it. Stays on `git`.
+    pub(crate) fn remote_refs(
+        &self,
+        limit: Option<std::time::Duration>,
+        remote: &str,
+        patterns: &[&str],
+    ) -> Result<String> {
+        let args = Self::remote_refs_args(remote, patterns);
+        let output = match limit {
+            Some(limit) => self.run_within(limit, args)?,
+            None => self.run(args)?,
+        };
+        Ok(output.stdout)
+    }
+
+    /// [`Self::remote_refs`] as the bytes `git` writes, for a caller that
+    /// compares the whole answer. Stays on `git`.
+    pub(crate) fn remote_refs_bytes(&self, remote: &str, patterns: &[&str]) -> Result<Vec<u8>> {
+        Ok(self
+            .run_bytes(Self::remote_refs_args(remote, patterns), None)?
+            .stdout)
+    }
+
+    /// The rows `<oid>\t<name>` of a ref listing, one at a time; a line
+    /// without a tab is the error `invalid`. Neither field is checked: each
+    /// caller knows what it asked for.
+    pub(crate) fn ref_rows<'a>(
+        listing: &'a str,
+        invalid: &'a str,
+    ) -> impl Iterator<Item = Result<(&'a str, &'a str)>> + 'a {
+        listing
+            .lines()
+            .map(move |line| line.split_once('\t').ok_or_else(|| Error::message(invalid)))
+    }
+
+    /// Every branch of `remote` as `git ls-remote --heads` prints it. Stays
+    /// on `git`.
+    pub(crate) fn remote_heads(&self, remote: &str) -> Result<String> {
+        // `--branches` is unknown to the oldest Git that is supported.
+        Ok(self.run(["ls-remote", "--heads", remote])?.stdout)
+    }
+
+    /// The branch the `HEAD` of `remote` names, `None` when the remote does
+    /// not say: it is empty, or its `HEAD` is detached. Stays on `git`.
+    pub(crate) fn remote_default_branch(&self, remote: &str) -> Result<Option<String>> {
+        let output = self.run(["ls-remote", "--symref", remote, "HEAD"])?;
+        Ok(output.stdout.lines().find_map(|line| {
+            line.strip_prefix("ref: refs/heads/")
+                .and_then(|rest| rest.strip_suffix("\tHEAD"))
+                .map(ToOwned::to_owned)
+        }))
     }
 
     pub fn remote_branch_oid(&self, remote: &str, branch: &str) -> Result<Option<String>> {
@@ -4571,6 +4787,566 @@ mod tests {
         }
     }
 
+    /// The helpers that read from a remote against the argument lists their
+    /// callers passed before, on remotes that are local paths.
+    #[cfg(unix)]
+    mod network {
+        use super::super::twin::alone;
+        use super::*;
+        use std::time::Duration;
+
+        const FORMATS: [&str; 2] = ["sha1", "sha256"];
+        /// More than any answer of a local remote takes on a loaded machine.
+        const AMPLE: Duration = Duration::from_secs(120);
+        const REMOTES: [&str; 4] = ["origin", "empty", "missing", "nowhere"];
+
+        /// A reader with three remotes: `origin`, filled by a writer,
+        /// `empty`, and `missing`, whose path does not exist. No remote is
+        /// called `nowhere`. The reader has fetched nothing.
+        struct Stage {
+            directory: tempfile::TempDir,
+            repo: GitRepo,
+            main: String,
+        }
+
+        fn init(root: &Path, format: &str, bare: bool) -> GitRepo {
+            fs::create_dir(root).unwrap();
+            let repo = GitRepo::at(root);
+            let object_format = format!("--object-format={format}");
+            let mut init = vec!["init", "-q", "-b", "main", &object_format];
+            if bare {
+                init.push("--bare");
+            }
+            repo.run(init).unwrap();
+            repo.run(["config", "user.name", "Network fixture"])
+                .unwrap();
+            repo.run(["config", "user.email", "fixture@example.invalid"])
+                .unwrap();
+            repo
+        }
+
+        impl Stage {
+            fn new(format: &str) -> Self {
+                let directory = tempfile::tempdir().unwrap();
+                let at = |name: &str| directory.path().join(name);
+                init(&at("origin.git"), format, true);
+                init(&at("empty.git"), format, true);
+                let writer = init(&at("writer"), format, false);
+                let repo = init(&at("repo"), format, false);
+                for remote in ["origin", "empty", "missing"] {
+                    let path = at(&format!("{remote}.git"));
+                    let path = path.to_str().unwrap();
+                    repo.run(["remote", "add", remote, path]).unwrap();
+                    writer.run(["remote", "add", remote, path]).unwrap();
+                }
+                fs::write(writer.root.join("file"), "one\n").unwrap();
+                writer.run(["add", "-A"]).unwrap();
+                writer.run(["commit", "-qm", "one"]).unwrap();
+                writer.run(["tag", "v1"]).unwrap();
+                writer.run(["tag", "-am", "two", "v2"]).unwrap();
+                writer
+                    .run([
+                        "push",
+                        "-q",
+                        "origin",
+                        "main",
+                        "main:refs/heads/x/refs/heads/main",
+                        "v1",
+                        "v2",
+                    ])
+                    .unwrap();
+                let main = writer.run(["rev-parse", "main"]).unwrap().stdout;
+                Self {
+                    directory,
+                    repo,
+                    main: main.trim().to_owned(),
+                }
+            }
+
+            fn origin(&self) -> GitRepo {
+                GitRepo::at(self.directory.path().join("origin.git"))
+            }
+
+            fn refs(&self) -> String {
+                self.repo.run(["for-each-ref"]).unwrap().stdout
+            }
+
+            fn wrote_no_fetch_head(&self) {
+                assert!(!self.repo.root.join(".git/FETCH_HEAD").exists());
+            }
+        }
+
+        /// What a caller can tell apart: the answer, or Git's exit code and
+        /// its words.
+        fn outcome<T>(result: Result<T>) -> std::result::Result<T, (i32, String)> {
+            match result {
+                Ok(answer) => Ok(answer),
+                Err(Error::Command {
+                    command,
+                    code,
+                    detail,
+                }) => {
+                    assert_eq!(command, "git");
+                    Err((code, detail))
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+
+        fn failed_to_read<T: std::fmt::Debug>(
+            remote: &str,
+            result: &std::result::Result<T, (i32, String)>,
+        ) {
+            match (remote, result) {
+                ("origin" | "empty", Ok(_)) => {}
+                ("missing" | "nowhere", Err((128, detail))) => {
+                    assert!(
+                        detail.contains("does not appear to be a git repository"),
+                        "{detail}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The exit code and both outputs, byte for byte.
+        fn unchecked<'a>(
+            repo: &'a GitRepo,
+            args: impl Iterator<Item = &'a str>,
+        ) -> (i32, Vec<u8>, String) {
+            let root = repo.root.to_str().unwrap();
+            let args = ["-C", root].into_iter().chain(args);
+            let output = run_bytes("git", args, &repo.root, &BTreeMap::new(), None, false).unwrap();
+            (output.code, output.stdout, output.stderr)
+        }
+
+        const PATTERNS: [&[&str]; 6] = [
+            &["refs/tags/v1"],
+            &["refs/heads/absent"],
+            // Also the end of `refs/heads/x/refs/heads/main`.
+            &["refs/heads/main"],
+            &["refs/tags/*"],
+            &["refs/heads/main", "refs/tags/*"],
+            &[],
+        ];
+
+        #[test]
+        fn remote_refs_answers_as_the_argument_lists_of_its_callers_did() {
+            if !alone!() {
+                return;
+            }
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                for remote in REMOTES {
+                    for patterns in PATTERNS {
+                        let case = format!("{format} {remote} {patterns:?}");
+                        let dashed = ["ls-remote", "--refs", "--", remote]
+                            .into_iter()
+                            .chain(patterns.iter().copied());
+                        let plain = ["ls-remote", "--refs", remote]
+                            .into_iter()
+                            .chain(patterns.iter().copied());
+                        let expected =
+                            outcome(repo.run(dashed.clone()).map(|output| output.stdout));
+                        failed_to_read(remote, &expected);
+                        assert_eq!(
+                            outcome(repo.remote_refs(None, remote, patterns)),
+                            expected,
+                            "{case}"
+                        );
+                        assert_eq!(
+                            outcome(repo.remote_refs(Some(AMPLE), remote, patterns)),
+                            expected,
+                            "{case}"
+                        );
+                        // Three callers had no `--` before the remote.
+                        assert_eq!(
+                            outcome(repo.run(plain.clone()).map(|output| output.stdout)),
+                            expected,
+                            "{case}"
+                        );
+                        assert_eq!(unchecked(repo, dashed), unchecked(repo, plain), "{case}");
+                    }
+                }
+                let main = &stage.main;
+                let v1 = format!("{main}\trefs/tags/v1\n");
+                assert_eq!(
+                    repo.remote_refs(None, "origin", &["refs/tags/v1"]).unwrap(),
+                    v1
+                );
+                assert_eq!(
+                    repo.remote_refs(None, "origin", &["refs/heads/absent"])
+                        .unwrap(),
+                    ""
+                );
+                assert_eq!(
+                    repo.remote_refs(None, "origin", &["refs/heads/main"])
+                        .unwrap(),
+                    format!("{main}\trefs/heads/main\n{main}\trefs/heads/x/refs/heads/main\n")
+                );
+                let tags = repo.remote_refs(None, "origin", &["refs/tags/*"]).unwrap();
+                let tags = GitRepo::ref_rows(&tags, "invalid")
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(tags.len(), 2, "{tags:?}");
+                assert_eq!(tags[0], (main.as_str(), "refs/tags/v1"));
+                assert_eq!(tags[1].1, "refs/tags/v2");
+                assert_eq!(repo.remote_refs(None, "empty", &[]).unwrap(), "");
+            }
+        }
+
+        #[test]
+        fn remote_refs_bytes_are_the_bytes_of_the_call_without_a_directory_option() {
+            if !alone!() {
+                return;
+            }
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                for remote in REMOTES {
+                    for patterns in PATTERNS {
+                        let old = ["ls-remote", "--refs", "--", remote]
+                            .into_iter()
+                            .chain(patterns.iter().copied());
+                        let expected = outcome(
+                            run_bytes("git", old, &repo.root, &BTreeMap::new(), None, true)
+                                .map(|output| output.stdout),
+                        );
+                        failed_to_read(remote, &expected);
+                        assert_eq!(
+                            outcome(repo.remote_refs_bytes(remote, patterns)),
+                            expected,
+                            "{format} {remote} {patterns:?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    repo.remote_refs_bytes("origin", &["refs/tags/v1"]).unwrap(),
+                    format!("{}\trefs/tags/v1\n", stage.main).into_bytes()
+                );
+            }
+        }
+
+        #[test]
+        fn ref_rows_splits_at_the_tab_and_checks_nothing_else() {
+            let rows = |listing| {
+                GitRepo::ref_rows(listing, "invalid listing")
+                    .map(|row| row.map_err(|error| error.to_string()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(""), []);
+            assert_eq!(
+                rows("abc\trefs/heads/main\n\tname\nnot an oid\ta\tb\n"),
+                [
+                    Ok(("abc", "refs/heads/main")),
+                    Ok(("", "name")),
+                    Ok(("not an oid", "a\tb"))
+                ]
+            );
+            // A caller refuses the first row it does not accept, so a row
+            // before a line without a tab is seen before that line.
+            assert_eq!(
+                rows("a\tb\nno tab\n\nc\td"),
+                [
+                    Ok(("a", "b")),
+                    Err("invalid listing".to_owned()),
+                    Err("invalid listing".to_owned()),
+                    Ok(("c", "d"))
+                ]
+            );
+        }
+
+        #[test]
+        fn remote_heads_lists_as_ls_remote_heads_does() {
+            if !alone!() {
+                return;
+            }
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                for remote in REMOTES {
+                    let expected = outcome(
+                        repo.run(["ls-remote", "--heads", remote])
+                            .map(|output| output.stdout),
+                    );
+                    failed_to_read(remote, &expected);
+                    assert_eq!(
+                        outcome(repo.remote_heads(remote)),
+                        expected,
+                        "{format} {remote}"
+                    );
+                }
+                let main = &stage.main;
+                assert_eq!(
+                    repo.remote_heads("origin").unwrap(),
+                    format!("{main}\trefs/heads/main\n{main}\trefs/heads/x/refs/heads/main\n")
+                );
+                assert_eq!(repo.remote_heads("empty").unwrap(), "");
+            }
+        }
+
+        fn old_default(repo: &GitRepo, remote: &str) -> Result<Option<String>> {
+            let output = repo.run(["ls-remote", "--symref", remote, "HEAD"])?;
+            Ok(output.stdout.lines().find_map(|line| {
+                line.strip_prefix("ref: refs/heads/")
+                    .and_then(|rest| rest.strip_suffix("\tHEAD"))
+                    .map(ToOwned::to_owned)
+            }))
+        }
+
+        #[test]
+        fn remote_default_branch_is_the_branch_the_remote_head_names() {
+            if !alone!() {
+                return;
+            }
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                let agreed = |remote: &str| {
+                    let expected = outcome(old_default(repo, remote));
+                    failed_to_read(remote, &expected);
+                    let found = outcome(repo.remote_default_branch(remote));
+                    assert_eq!(found, expected, "{format} {remote}");
+                    found
+                };
+                assert_eq!(agreed("origin"), Ok(Some("main".to_owned())));
+                assert_eq!(agreed("empty"), Ok(None));
+                assert!(agreed("missing").is_err());
+                assert!(agreed("nowhere").is_err());
+                let origin = stage.origin();
+                origin
+                    .run(["symbolic-ref", "HEAD", "refs/heads/x/refs/heads/main"])
+                    .unwrap();
+                assert_eq!(agreed("origin"), Ok(Some("x/refs/heads/main".to_owned())));
+                origin
+                    .run(["update-ref", "--no-deref", "HEAD", &stage.main])
+                    .unwrap();
+                let listing = repo.run(["ls-remote", "--symref", "origin", "HEAD"]);
+                assert_eq!(listing.unwrap().stdout, format!("{}\tHEAD\n", stage.main));
+                assert_eq!(agreed("origin"), Ok(None));
+            }
+        }
+
+        #[test]
+        fn fetch_objects_brings_the_objects_and_writes_no_ref() {
+            if !alone!() {
+                return;
+            }
+            for format in FORMATS {
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                let before = stage.refs();
+                assert!(!repo.has_commit(&stage.main).unwrap());
+                repo.fetch_objects("origin", "refs/heads/main").unwrap();
+                assert!(repo.has_commit(&stage.main).unwrap());
+                assert_eq!(stage.refs(), before);
+                assert_eq!(before, "");
+                stage.wrote_no_fetch_head();
+
+                for (remote, reference) in [
+                    ("origin", "refs/heads/absent"),
+                    ("empty", "refs/heads/main"),
+                    ("missing", "refs/heads/main"),
+                    ("nowhere", "refs/heads/main"),
+                ] {
+                    let old = repo.run([
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--refmap=",
+                        remote,
+                        reference,
+                    ]);
+                    let expected = outcome(old.map(drop));
+                    let (code, detail) = expected.clone().unwrap_err();
+                    assert_eq!(code, 128, "{format} {remote}: {detail}");
+                    assert_eq!(
+                        outcome(repo.fetch_objects(remote, reference)),
+                        expected,
+                        "{format} {remote}"
+                    );
+                }
+                assert_eq!(stage.refs(), before);
+                stage.wrote_no_fetch_head();
+
+                // The caller that names a branch goes the same way.
+                let stage = Stage::new(format);
+                let repo = &stage.repo;
+                repo.fetch_branch_objects("origin", "main", &stage.main)
+                    .unwrap();
+                assert!(repo.has_commit(&stage.main).unwrap());
+                assert_eq!(stage.refs(), "");
+                stage.wrote_no_fetch_head();
+            }
+        }
+
+        const MIRROR: [&str; 2] = [
+            "+refs/heads/*:refs/mirror/heads/*",
+            "+refs/tags/*:refs/mirror/tags/*",
+        ];
+
+        fn mirrored(repo: &GitRepo, prefix: &str) -> String {
+            let format = format!("--format=%(objectname) %(refname:lstrip={})", {
+                prefix.split('/').count()
+            });
+            let prefix = format!("{prefix}/");
+            repo.run(["for-each-ref", &format, &prefix]).unwrap().stdout
+        }
+
+        #[test]
+        fn fetch_mirror_copies_the_refs_and_deletes_those_the_remote_dropped() {
+            if !alone!() {
+                return;
+            }
+            for format in FORMATS {
+                for limit in [None, Some(AMPLE)] {
+                    let case = format!("{format} {limit:?}");
+                    let stage = Stage::new(format);
+                    let repo = &stage.repo;
+                    let origin = stage.origin();
+                    repo.fetch_mirror(limit, "origin", &MIRROR).unwrap();
+                    let copied = mirrored(repo, "refs/mirror");
+                    assert_eq!(copied, mirrored(&origin, "refs"), "{case}");
+                    assert_eq!(copied.lines().count(), 4, "{case}: {copied}");
+                    // Git also updates the tracking refs of the branches,
+                    // as the fetch refspec of the remote has it.
+                    assert_eq!(stage.refs().lines().count(), 6, "{case}");
+                    stage.wrote_no_fetch_head();
+
+                    origin.run(["update-ref", "-d", "refs/tags/v2"]).unwrap();
+                    origin
+                        .run(["update-ref", "-d", "refs/heads/x/refs/heads/main"])
+                        .unwrap();
+                    repo.fetch_mirror(limit, "origin", &MIRROR).unwrap();
+                    let copied = mirrored(repo, "refs/mirror");
+                    assert_eq!(copied, mirrored(&origin, "refs"), "{case}");
+                    assert_eq!(
+                        copied,
+                        format!("{0} heads/main\n{0} tags/v1\n", stage.main),
+                        "{case}"
+                    );
+
+                    // A pattern that matches nothing on a remote that has
+                    // refs is no failure.
+                    let before = stage.refs();
+                    let notes = ["+refs/notes/*:refs/mirror-notes/*"];
+                    repo.fetch_mirror(limit, "origin", &notes).unwrap();
+                    assert_eq!(stage.refs(), before, "{case}");
+                    stage.wrote_no_fetch_head();
+                }
+            }
+        }
+
+        #[test]
+        fn fetch_mirror_ends_as_the_argument_list_of_its_callers_did() {
+            if !alone!() {
+                return;
+            }
+            for format in FORMATS {
+                for limit in [None, Some(AMPLE)] {
+                    let stage = Stage::new(format);
+                    let repo = &stage.repo;
+                    repo.fetch_mirror(limit, "origin", &MIRROR).unwrap();
+                    let filled = mirrored(repo, "refs/mirror");
+                    assert_eq!(filled.lines().count(), 4);
+                    for remote in ["missing", "nowhere"] {
+                        let old = repo.run(
+                            [
+                                "fetch",
+                                "--quiet",
+                                "--prune",
+                                "--no-tags",
+                                "--no-write-fetch-head",
+                                remote,
+                            ]
+                            .into_iter()
+                            .chain(MIRROR),
+                        );
+                        let expected = outcome(old.map(drop));
+                        failed_to_read(remote, &expected);
+                        assert!(expected.is_err());
+                        assert_eq!(
+                            outcome(repo.fetch_mirror(limit, remote, &MIRROR)),
+                            expected,
+                            "{format} {limit:?} {remote}"
+                        );
+                        assert_eq!(mirrored(repo, "refs/mirror"), filled);
+                    }
+                    // A remote that answers without a ref leaves no copy.
+                    repo.fetch_mirror(limit, "empty", &MIRROR).unwrap();
+                    assert_eq!(mirrored(repo, "refs/mirror"), "", "{format} {limit:?}");
+                    stage.wrote_no_fetch_head();
+                }
+            }
+        }
+
+        /// Makes `origin` a remote that never answers. Each stand-in writes
+        /// its process id to the file returned, so that it can be ended.
+        fn hang(stage: &Stage) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let pids = stage.directory.path().join("hung-pids");
+            let script = stage.directory.path().join("hung-upload-pack");
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho $$ >> '{}'\nexec sleep 30\n",
+                    pids.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let script = crate::git::network_faults::quoted(&script);
+            stage
+                .repo
+                .run(["config", "remote.origin.uploadpack", &script])
+                .unwrap();
+            pids
+        }
+
+        fn end(pids: &Path) -> usize {
+            let pids = fs::read_to_string(pids).unwrap_or_default();
+            for pid in pids.lines() {
+                assert!(pid.bytes().all(|byte| byte.is_ascii_digit()), "{pid}");
+                let _ = std::process::Command::new("kill").arg(pid).output();
+            }
+            pids.lines().count()
+        }
+
+        #[test]
+        fn a_remote_that_never_answers_is_stopped_at_the_limit() {
+            if !alone!() {
+                return;
+            }
+            let short = Duration::from_millis(1500);
+            let stage = Stage::new("sha1");
+            let repo = &stage.repo;
+            repo.fetch_mirror(None, "origin", &MIRROR).unwrap();
+            let filled = stage.refs();
+            let pids = hang(&stage);
+            let listing = repo.remote_refs(Some(short), "origin", &["refs/heads/main"]);
+            let fetch = repo.fetch_mirror(Some(short), "origin", &MIRROR);
+            let started = end(&pids);
+            match listing {
+                Err(Error::Stopped {
+                    command, seconds, ..
+                }) => assert_eq!((command.as_str(), seconds), ("git ls-remote", 1)),
+                other => panic!("{other:?}"),
+            }
+            match fetch {
+                Err(Error::Stopped {
+                    command, seconds, ..
+                }) => assert_eq!((command.as_str(), seconds), ("git fetch", 1)),
+                other => panic!("{other:?}"),
+            }
+            // A stand-in that a loaded machine had not started yet never is.
+            assert!(started <= 2);
+            assert_eq!(stage.refs(), filled);
+            stage.wrote_no_fetch_head();
+        }
+    }
+
     /// Worker threads share one `GitRepo` and clone it freely.
     #[test]
     fn a_repository_handle_can_be_shared_between_threads() {
@@ -4579,8 +5355,10 @@ mod tests {
     }
 
     /// Local read-only Git queries live behind `GitRepo`, so how one is
-    /// answered is decided in this file alone. This scan fails when production code in
-    /// another file names one of those commands again.
+    /// answered is decided in this file alone, and so do the commands that
+    /// read from a remote, which all run `git`. This scan fails when
+    /// production code in another file names one of those commands again.
+    /// Pushes are not scanned.
     mod boundary {
         use std::fs;
         use std::path::Path;
@@ -4603,8 +5381,19 @@ mod tests {
             "\"check-attr\"",
         ];
 
+        /// The commands that read from a remote. They all stay on `git`;
+        /// here they keep one argument list, one runner and one place where
+        /// the decision is written down.
+        const NETWORK_READS: &[&str] = &["\"ls-remote\"", "\"fetch\""];
+
         /// File, query, and the text of the one call that may use it there.
         const ALLOWED: &[(&str, &str, &str)] = &[
+            // The name of a storage transfer, not a Git command.
+            (
+                "native_engine.rs",
+                "\"fetch\"",
+                "Self::Fetch { pointers } => (\"fetch\", pointers.clone())",
+            ),
             // Reads a private index, not the object store.
             (
                 "storage.rs",
@@ -4664,7 +5453,7 @@ mod tests {
             let lines = production_lines(source);
             let mut found = Vec::new();
             for (position, (number, line)) in lines.iter().enumerate() {
-                for query in QUERIES {
+                for query in QUERIES.iter().chain(NETWORK_READS) {
                     let allowed = ALLOWED.iter().any(|(allowed, name, call)| {
                         *allowed == file && name == query && line.contains(call)
                     });
@@ -4685,7 +5474,7 @@ mod tests {
         }
 
         #[test]
-        fn local_read_only_queries_stay_in_this_file() {
+        fn local_queries_and_remote_reads_stay_in_this_file() {
             let directory = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
             let mut found = Vec::new();
             let mut scanned = 0;
@@ -4702,8 +5491,89 @@ mod tests {
             found.sort();
             assert!(
                 found.is_empty(),
-                "local read-only Git queries outside src/git.rs; add a typed helper to GitRepo:\n{}",
+                "local read-only Git queries or reads from a remote outside src/git.rs; add a typed helper to GitRepo:\n{}",
                 found.join("\n")
+            );
+        }
+
+        /// What the manifest says about `gix`: its features in order, and
+        /// whether the default ones are off. Reads the line of the
+        /// repository and the table `cargo package` rewrites it into.
+        fn library_features(manifest: &str) -> (Vec<String>, bool) {
+            let text = match manifest.split_once("\n[dependencies.gix]\n") {
+                Some((_, table)) => table.split("\n[").next().unwrap().to_owned(),
+                None => manifest
+                    .lines()
+                    .find(|line| line.starts_with("gix = "))
+                    .expect("Cargo.toml names gix")
+                    .to_owned(),
+            };
+            let list = text.split_once("features = [").expect("gix has features").1;
+            let features = list
+                .split_once(']')
+                .unwrap()
+                .0
+                .split(',')
+                .map(|feature| feature.trim().trim_matches('"').to_owned())
+                .filter(|feature| !feature.is_empty())
+                .collect();
+            (features, text.contains("default-features = false"))
+        }
+
+        // Reads from a remote stay on `git` (docs/architecture.md, "Network
+        // operations stay with git"). A feature of the library that brings
+        // its network client would show here before it shows anywhere else.
+        #[test]
+        fn the_git_library_is_built_without_its_network_client() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+            assert!(lock.contains("name = \"gix\"\n"), "Cargo.lock names gix");
+            for package in [
+                "gix-credentials",
+                "gix-prompt",
+                "gix-negotiate",
+                "curl-sys",
+                "reqwest",
+                "aws-lc-sys",
+                "openssl-sys",
+            ] {
+                assert!(
+                    !lock.contains(&format!("name = \"{package}\"\n")),
+                    "Cargo.lock holds {package}: a network client of the Git library came in"
+                );
+            }
+            let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+            let (features, plain) = library_features(&manifest);
+            assert_eq!(features, ["sha1", "sha256", "revision"]);
+            assert!(plain, "gix is built without its default features");
+            // The crates below `gix` that hold its clients are in
+            // `Cargo.lock` already, without them; they must not be named
+            // directly, where their client features could be switched on.
+            for package in ["gix-transport", "gix-protocol", "gix-packetline", "gix-url"] {
+                let named = manifest.lines().any(|line| {
+                    let line = line.trim_start();
+                    line.starts_with(&format!("{package} "))
+                        || line.starts_with(&format!("{package}="))
+                        || line.contains(&format!("dependencies.{package}]"))
+                });
+                assert!(!named, "Cargo.toml names {package}");
+            }
+        }
+
+        #[test]
+        fn the_features_of_the_library_are_read_from_both_manifest_forms() {
+            let line = "[dependencies]\ngix = { version = \"=1\", default-features = false, features = [\"sha1\", \"x\"] }\ngix-ignore = { version = \"=1\" }\n";
+            assert_eq!(
+                library_features(line),
+                (vec!["sha1".to_owned(), "x".to_owned()], true)
+            );
+            let table = "[dependencies.clap]\nfeatures = [\"derive\"]\n\n[dependencies.gix]\nversion = \"=1\"\nfeatures = [\n    \"sha1\",\n    \"blocking-network-client\",\n]\n\n[dependencies.gix-ignore]\ndefault-features = false\n";
+            assert_eq!(
+                library_features(table),
+                (
+                    vec!["sha1".to_owned(), "blocking-network-client".to_owned()],
+                    false
+                )
             );
         }
 
@@ -4815,6 +5685,15 @@ mod tests {
                 "    repo.run([\"log\", \"--all\"]);",
                 "    repo.run([\"diff\", \"--cached\", \"--quiet\"]);",
                 "}",
+                "",
+                "fn network(repo: &GitRepo) {",
+                "    repo.run([\"ls-remote\", \"--refs\", remote]);",
+                "    repo.run([\"fetch\", \"--quiet\", remote]);",
+                "    #[cfg(test)]",
+                "    repo.run([\"ls-remote\", remote]);",
+                "    repo.run([\"push\", remote]);",
+                "    Self::Fetch { pointers } => (\"fetch\", pointers.clone()),",
+                "}",
             ]
             .join("\n");
             assert_eq!(
@@ -4830,8 +5709,14 @@ mod tests {
                     "src/storage.rs:48: \"diff-tree\"",
                     "src/storage.rs:49: \"rev-list\"",
                     "src/storage.rs:50: \"log\"",
+                    "src/storage.rs:55: \"ls-remote\"",
+                    "src/storage.rs:56: \"fetch\"",
+                    "src/storage.rs:60: \"fetch\"",
                 ]
             );
+            let engine = violations("native_engine.rs", &source);
+            assert!(engine.contains(&"src/native_engine.rs:56: \"fetch\"".to_owned()));
+            assert!(!engine.contains(&"src/native_engine.rs:60: \"fetch\"".to_owned()));
             let elsewhere = violations("transaction.rs", &source);
             assert!(elsewhere.contains(&"src/transaction.rs:47: \"show\"".to_owned()));
             assert!(elsewhere.contains(&"src/transaction.rs:27: \"show\"".to_owned()));

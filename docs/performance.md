@@ -28,7 +28,11 @@ run independent computation or network requests concurrently.
   that the first `tree_changes` of a process, and the first after the index
   file changed, is one `git diff-tree`. The process counts of ref deletions,
   commits, index and work-tree operations and network operations are
-  unchanged.
+  unchanged. Every ref listing of a remote and every fetch is still one
+  `git` process: over `file://` the library saved 6 to 12 ms per listing
+  and 30 to 50 ms per fetch with nothing to fetch, and could not be
+  stopped at a limit; see
+  [Network operations stay with git](architecture.md#network-operations-stay-with-git).
 - Cache routing is discovered once per engine or verification phase. Every candidate still receives
   its path traversal, file type, size, and checksum checks. Directory manifests
   are parsed once and remote version inventories are shared across their entries.

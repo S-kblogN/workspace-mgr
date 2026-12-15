@@ -5,6 +5,68 @@ is based on Keep a Changelog, and this project follows Semantic Versioning.
 
 ## [Unreleased]
 
+The commands that read from a Git remote (`ls-remote`, `fetch`) were
+measured against the Git library and stay with the `git` executable, on
+every transport: the library could not be stopped at a limit when a remote
+stops answering, does not read all of the credentials and transport
+configuration `git` reads, and needs C code or a second HTTP and TLS stack
+for http(s). No command behaves differently, and no dependency changed.
+The measurements, their limits (gix 0.91.0, Git 2.54.0, macOS on Apple
+Silicon; Linux not run) and what would reopen the question are in
+`docs/architecture.md` under "Network operations stay with git". This
+closes the move to the library that 0.8.17 began.
+
+Known and not changed here: over http(s), Git reads an answer `200` with
+an empty body, or with one line that does not end in a newline, that is
+not of the smart content type as a remote without refs. A ref listing is
+then empty and a pruning fetch empties its local mirror with exit status
+0. Most checks refuse such an answer. A cleanup run does not when exactly
+its fetch of the live branches and tags is answered that way: it then
+permanently deletes a version that a live branch other than the shared
+one still names. A deletion request whose claims fetch and ref listings
+are all answered that way deletes the copies that only a registry claim
+keeps, and a release of an archive reservation or binding reports success
+while the claim stays on the remote. Read from the code and not run: an
+empty answer to the listing of `remote_branch_oid` reads as "the branch is
+not on the remote", which lifts the refusals that guard a cancel, a discard
+and a rename before they delete copied versions. Tests named
+`known_hazard_...` pin the cases that run; the guards (the shared branch
+must be in every such answer) are new refusals and wait for a release of
+their own.
+
+### Changed
+
+- Every `git ls-remote` and `git fetch` call is a function of `GitRepo`
+  that runs `git` (`remote_branch_oid`, `remote_refs`,
+  `remote_refs_bytes`, `remote_heads`, `remote_default_branch`,
+  `fetch_branch`, `fetch_branch_objects`, `fetch_objects`,
+  `fetch_mirror`), and the test that scans the other source files for raw
+  query commands covers both commands. Pushes are as they were.
+- Three ref listings now pass `--` before the remote name: the reviewed
+  head of an archive, the registry binding and the archive reservation.
+  Three others, in the archive code, now pass `-C <root>` instead of
+  running in that directory. The answers are tested to be the same, byte
+  for byte, for a ref that exists, one that does not, a wildcard, an empty
+  remote and a remote that is missing.
+
+### Added
+
+- Tests that pin what a failing remote is to the code, against listeners
+  on 127.0.0.1 inside the test process and stand-ins for `ssh` and a
+  credential helper: a refused port, a peer that closes, answers
+  something else or says nothing, HTTP 401, 403, 404, 500 and a page that
+  is no repository, a missing path, a failing ssh. They run at the
+  `GitRepo` functions (the error, the limit, and the state a stopped
+  fetch leaves), at the callers of a ref listing in the cleanup, archive,
+  registry and branch-cleanup code (what an empty answer leads to; the
+  callers of `remote_branch_oid` in scaffold, discard, transaction,
+  archive cancel, rename and adoption were read and not run) and at the
+  binary for ten of the failures (`refresh`, `plan` and `publish` fail
+  with Git's sentence and change nothing). `tests/e2e/COVERAGE.md` lists
+  what no test covers.
+- A test that fails when `Cargo.lock` gains a network client of the Git
+  library or the library's features change.
+
 ## [0.8.20] - 2026-12-14
 
 Every local Git operation now has exactly one implementation. An operation

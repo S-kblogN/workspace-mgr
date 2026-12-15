@@ -48,12 +48,10 @@ fn validate_remote(repo: &GitRepo, remote: &str) -> Result<()> {
 
 fn remote_oid(repo: &GitRepo, remote: &str, reference: &str) -> Result<Option<String>> {
     validate_remote(repo, remote)?;
-    let listing = repo.run(["ls-remote", "--refs", remote, reference])?;
+    let listing = repo.remote_refs(None, remote, &[reference])?;
     let mut found = None;
-    for line in listing.stdout.lines() {
-        let Some((oid, name)) = line.split_once('\t') else {
-            return Err(Error::message("invalid archive coordination ref response"));
-        };
+    for row in GitRepo::ref_rows(&listing, "invalid archive coordination ref response") {
+        let (oid, name) = row?;
         if name != reference
             || ![40, 64].contains(&oid.len())
             || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -592,5 +590,83 @@ mod tests {
         );
         release(&repo, &receipt).unwrap();
         assert!(remote_oid(&repo, "origin", &reference).unwrap().is_none());
+    }
+
+    /// What the claim of a registry does when the Git remote answers with
+    /// an HTTP `200` without a body, which Git reads as a remote without
+    /// refs. Each test runs in a process of its own.
+    #[cfg(unix)]
+    mod empty_answers {
+        use super::*;
+        use crate::git::empty_answer::{Remote, apart};
+
+        fn held(temp: &tempfile::TempDir, reference: &str) -> bool {
+            let bare = temp.path().join("remote.git");
+            !crate::process::run(
+                "git",
+                [
+                    "--git-dir",
+                    bare.to_str().unwrap(),
+                    "for-each-ref",
+                    reference,
+                ],
+                temp.path(),
+            )
+            .unwrap()
+            .stdout
+            .is_empty()
+        }
+
+        #[test]
+        fn an_empty_listing_shows_no_binding_and_no_claim_is_reported_as_taken() {
+            if !apart!() {
+                return;
+            }
+            let (temp, repo, receipt) = fixture();
+            let reference = binding_ref(&receipt).unwrap();
+            let Some(empty) = Remote::empty(&repo) else {
+                return;
+            };
+            empty.answer_for(&repo, "origin");
+            assert!(!has_binding(&repo, &receipt).unwrap());
+            assert_eq!(remote_oid(&repo, "origin", &reference).unwrap(), None);
+            let error = coordinate(&repo, &receipt, false).unwrap_err().to_string();
+            assert!(
+                error.contains("archive registry has no canonical Git coordination binding"),
+                "{error}"
+            );
+            // The push that would create the claim goes to the same
+            // destination, and the listing after it is empty again.
+            let error = coordinate(&repo, &receipt, true).unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "archive registry compare-and-create failed; no S3 registry write was authorized"
+                ),
+                "{error}"
+            );
+            assert!(!held(&temp, &reference));
+            assert!(empty.served() >= 4, "{}", empty.served());
+        }
+
+        // KNOWN HAZARD, pinned and not fixed here: see "Network operations
+        // stay with git" in docs/architecture.md. No S3 data is deleted on
+        // it: the claim stays on the remote, where it keeps the source
+        // from every later attempt, while its release is reported as done.
+        #[test]
+        fn known_hazard_an_empty_listing_makes_a_release_succeed_while_the_binding_remains() {
+            if !apart!() {
+                return;
+            }
+            let (temp, repo, receipt) = fixture();
+            let proof = coordinate(&repo, &receipt, true).unwrap();
+            let reference = proof["ref"].as_str().unwrap();
+            assert!(held(&temp, reference));
+            let Some(empty) = Remote::empty(&repo) else {
+                return;
+            };
+            empty.answer_for(&repo, "origin");
+            release(&repo, &receipt).unwrap();
+            assert!(held(&temp, reference));
+        }
     }
 }

@@ -54,6 +54,17 @@ variable, so these tests assume it sets nothing that changes how Git stores
 or reads a repository (such as `safe.bareRepository`, `pack.indexVersion` or
 `core.preferSymlinkRefs`).
 
+A read from a Git remote (`ls-remote`, `fetch`) is a function of `GitRepo`
+in `src/git.rs` that runs `git`; it has no library body, and the test that
+scans the other source files fails on a raw `ls-remote` or `fetch` there.
+The reasons are in `docs/architecture.md`, "Network operations stay with
+git". A test of a network failure uses the listeners and stand-in programs
+of `src/git/network_faults.rs`: they listen on 127.0.0.1 inside the test
+process, the test runs in a process of its own with an empty home and
+without a credential helper, proxy variables or an ssh agent, and it never
+contacts a real remote or reads the user's credentials. A test that pins
+behaviour nobody wants carries `known_hazard_` in its name.
+
 ## Information locality
 
 Keep information at its point of use. Default `instructions` and explicit
