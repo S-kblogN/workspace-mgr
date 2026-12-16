@@ -745,9 +745,10 @@ impl Repo {
         // names the value it replaced. The library reads `packed-refs`
         // before it locks the file; where `git pack-refs` replaces it in
         // between and prunes the loose ref, the library compares the ref
-        // with a value it no longer holds. The ref is therefore read anew
-        // under the locks, and an update the library alone saw a change for
-        // is tried again, as is one of any value that another writer
+        // with a value it no longer holds, or finds no ref at all where the
+        // file it read did not hold the ref yet. The ref is therefore read
+        // anew under the locks, and an update the library alone saw a change
+        // for is tried again, as is one of any value that another writer
         // changed.
         const ATTEMPTS: usize = 5;
         let mut attempt = 0;
@@ -817,8 +818,11 @@ impl Repo {
                         }
                     }
                     in_the_way()?;
+                    // Another value is a conflict to the library; no ref,
+                    // where it expected one, a ref not found.
                     let conflict = error.downcast_any_ref::<ReferenceOutOfDate>().is_some()
-                        || error.downcast_any_ref::<MustNotExist>().is_some();
+                        || error.downcast_any_ref::<MustNotExist>().is_some()
+                        || (against.is_some() && error.is_not_found());
                     if !(conflict && again) {
                         return Err(unlockable(with_causes(&error)));
                     }

@@ -106,6 +106,62 @@ fn of_two_writers_that_expect_one_value_one_wins() {
     }
 }
 
+/// `git pack-refs` packs a ref and removes its loose file under the lock of
+/// the ref while the program waits for that lock, having found no
+/// `packed-refs` before: the library then finds no ref, where a look anew
+/// finds the value expected, packed. The update is made all the same,
+/// whether it expects that value or takes any. Where `packed-refs` is there,
+/// the library holds its lock while it waits, and `git pack-refs` waits for
+/// the library.
+#[test]
+fn a_ref_packed_while_its_update_waits_for_the_lock_is_updated() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        for (case, expects) in [("expecting", true), ("taking-any", false)] {
+            let at = format!("{format} {case}");
+            let (repo, commits) = line_of_commits(&lab, case, 2);
+            let (repo, commits) = (&repo, &commits);
+            let git_dir = repo.root.join(".git");
+            assert!(!git_dir.join("packed-refs").exists(), "{at}");
+            // The program waits for the lock long enough for what follows.
+            git(repo, ["config", "core.filesRefLockTimeout", "30000"]);
+            let name = "refs/heads/waiting";
+            git(repo, ["update-ref", "-m", "start", name, &commits[0]]);
+            let expected = match expects {
+                true => Expected::Value(&commits[0]),
+                false => Expected::Any,
+            };
+            // The lock under which `git pack-refs` removes the loose ref.
+            let lock = git_dir.join(format!("{name}.lock"));
+            fs::write(&lock, b"").unwrap();
+            let (packed, updated) = std::thread::scope(|scope| {
+                let update = scope.spawn(move || {
+                    repo.update_ref(name, &commits[1], expected, Some("by the program"))
+                });
+                // Time for the program to look for `packed-refs` and to wait.
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let args = ["pack-refs", "--all", "--no-prune"];
+                let packed = repo.run_unchecked(args).unwrap().success();
+                if packed {
+                    fs::remove_file(git_dir.join(name)).unwrap();
+                }
+                fs::remove_file(&lock).unwrap();
+                (packed, update.join().unwrap())
+            });
+            assert!(packed, "{at}: git pack-refs");
+            updated.unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(git(repo, ["rev-parse", name]), commits[1], "{at}");
+            let lines = reflog(repo, name);
+            let (old, new, message) = lines.last().unwrap();
+            assert_eq!((old, new), (&commits[0], &commits[1]), "{at}");
+            assert_eq!(message, "by the program", "{at}");
+        }
+    }
+}
+
 /// Four threads of the program each take a branch of its own through a
 /// line of commits, while `git pack-refs` and `git gc` run over and over
 /// beside them: every update arrives, and every reflog has the steps in
