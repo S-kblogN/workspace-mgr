@@ -137,7 +137,7 @@ impl CacheTree {
     /// What `cache_tree_invalidate_path` does for a path that changed: the
     /// nodes on its way stop being valid, and a node of the path's own name
     /// goes, as a directory that became a file does.
-    fn invalidate(&mut self, path: &[u8]) {
+    pub(super) fn invalidate(&mut self, path: &[u8]) {
         self.count = None;
         match path.iter().position(|byte| *byte == b'/') {
             None => {
@@ -321,7 +321,7 @@ impl Index {
 
     /// Takes out the entries of `name`, every stage, as `remove_file_from_index`
     /// does.
-    fn remove_path(&mut self, name: &[u8]) {
+    pub(super) fn remove_path(&mut self, name: &[u8]) {
         let (gone, kept): (Vec<Entry>, Vec<Entry>) = std::mem::take(&mut self.entries)
             .into_iter()
             .partition(|entry| entry.path == name);
@@ -464,6 +464,16 @@ impl Repo {
     /// The index at `path` as this module reads it for a write, or a new
     /// one where there is no file. A split or a sparse index is refused.
     pub(super) fn index_for_write(&self, path: &Path) -> Result<Index> {
+        self.whole_index(path, true)
+    }
+
+    /// The index at `path` as [`Self::index_for_write`] reads it, for a
+    /// command that does not write it: a split index is read whole.
+    pub(super) fn index_for_read(&self, path: &Path) -> Result<Index> {
+        self.whole_index(path, false)
+    }
+
+    fn whole_index(&self, path: &Path, for_write: bool) -> Result<Index> {
         let hash = self.inner.object_hash();
         // Taken before the file is read: a file written meanwhile then
         // fails the write rather than having it pass over that change.
@@ -482,7 +492,7 @@ impl Repo {
         // The library joins the parts of a split index as it reads them and
         // keeps no trace of the split: the file is asked, where a shared
         // part Git would read is there.
-        if self.shared_index_beside(path) {
+        if for_write && self.shared_index_beside(path) {
             let bytes = std::fs::read(path).map_err(|source| Error::Io {
                 path: path.to_path_buf(),
                 source,
@@ -581,7 +591,7 @@ impl Repo {
     /// its read on, which no other write passes; the program holds it for
     /// the write alone, so that an interrupt leaves it behind for no longer
     /// than one write. Five times at most.
-    fn retried<T>(&self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    pub(super) fn retried<T>(&self, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
         let mut left = 5;
         loop {
             match attempt() {
@@ -838,7 +848,7 @@ impl Repo {
     }
 
     /// Fails as `verify_path` refuses a path Git does not put in an index.
-    fn checked_path(&self, path: &[u8], mode: u32) -> Result<()> {
+    pub(super) fn checked_path(&self, path: &[u8], mode: u32) -> Result<()> {
         let facts = self.facts();
         let options = gix::validate::path::component::Options {
             protect_windows: false,
@@ -951,7 +961,7 @@ impl Repo {
     }
 
     /// Refuses a checkout whose index Git reads through sparse patterns.
-    fn refuse_sparse_checkout(&self) -> Result<()> {
+    pub(super) fn refuse_sparse_checkout(&self) -> Result<()> {
         let sparse = self
             .facts()
             .boolean("core.sparseCheckout")

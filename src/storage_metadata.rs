@@ -1375,15 +1375,7 @@ pub fn prepare_revision(
         source,
     })?;
     let checkout = container.path().join("checkout");
-    repo.run([
-        "worktree",
-        "add",
-        "--quiet",
-        "--detach",
-        "--no-checkout",
-        &checkout.to_string_lossy(),
-        oid,
-    ])?;
+    repo.add_worktree(&checkout, oid)?;
     let result = (|| {
         let checkout_repo = GitRepo::at(checkout.clone());
         materialize_preparation_controls(&checkout_repo, oid, pointers)?;
@@ -1430,8 +1422,8 @@ pub fn prepare_revision(
 
 /// Prefetch reads storage controls, not ordinary Git payload. Keep the full
 /// revision index for historical binding checks while only checking out the
-/// requested metadata, remote configuration, and attribute files. Checkout
-/// still goes through Git so filters and file modes retain their semantics.
+/// requested metadata, remote configuration, and attribute files, through
+/// the filters and with the file modes `git checkout-index` gives them.
 fn materialize_preparation_controls(repo: &GitRepo, oid: &str, pointers: &[String]) -> Result<()> {
     repo.reset_index(oid)?;
     let requested = pointers.iter().map(String::as_str).collect::<BTreeSet<_>>();
@@ -1453,22 +1445,15 @@ fn materialize_preparation_controls(repo: &GitRepo, oid: &str, pointers: &[Strin
             controls.push(path.to_owned());
         }
     }
+    // Two commands, as with `git`: the controls are converted with the
+    // attribute files the first one wrote.
     for paths in [&attributes, &controls] {
         if !paths.is_empty() {
-            let input = paths
+            let paths = paths
                 .iter()
-                .flat_map(|path| path.as_bytes().iter().copied().chain([0]))
+                .map(|path| path.as_bytes().to_vec())
                 .collect::<Vec<_>>();
-            repo.run_bytes(
-                [
-                    "checkout-index",
-                    "--force",
-                    "--ignore-skip-worktree-bits",
-                    "--stdin",
-                    "-z",
-                ],
-                Some(&input),
-            )?;
+            repo.checkout_index(None, &paths, None, true)?;
         }
     }
     Ok(())
@@ -1532,25 +1517,12 @@ fn cleanup_preparation_worktree(
     checkout: &Path,
     container: tempfile::TempDir,
 ) -> Result<()> {
-    let removal = repo.run_unchecked([
-        "worktree",
-        "remove",
-        "--force",
-        "--force",
-        &checkout.to_string_lossy(),
-    ]);
-    let removal_detail = match removal {
-        Ok(output) if output.success() => None,
-        Ok(output) => Some(output.stderr.trim().to_owned()),
-        Err(error) => Some(error.to_string()),
-    };
+    let removal_detail = repo
+        .remove_worktree(checkout)
+        .err()
+        .map(|error| error.to_string());
     let close_error = container.close().err().map(|error| error.to_string());
-    let prune = repo.run_unchecked(["worktree", "prune"]);
-    let prune_error = match prune {
-        Ok(output) if output.success() => None,
-        Ok(output) => Some(output.stderr.trim().to_owned()),
-        Err(error) => Some(error.to_string()),
-    };
+    let prune_error = repo.prune_worktrees().err().map(|error| error.to_string());
     // The path is compared as Git printed it, so a checkout Git recorded
     // under another spelling of the same directory is not seen as registered.
     let (registered, listing_error) = match repo.worktrees() {

@@ -237,8 +237,9 @@ Why every command that talks to a remote runs `git` is under
   output. A test scans the other source files for raw query commands,
   `diff-tree`, `rev-list`, `log`, `show`, `check-ignore`, `check-attr`,
   `commit-tree`, `update-ref`, `var`, `read-tree`, `update-index`,
-  `write-tree`, `diff`, `reset` and `restore` among them, and fails when
-  one appears.
+  `write-tree`, `diff`, `reset`, `restore`, `ls-files`, `hash-object`,
+  `checkout-index` and `worktree` among them, and the options only `git
+  status` and `git add` take, and fails when one appears.
 - Each query has three outcomes: a value, absent (or "no"), and an error. A
   ref that cannot be read, an object that is not stored where one is needed,
   or a revision that is not a tree is an error and is never read as absent,
@@ -269,8 +270,9 @@ Why every command that talks to a remote runs `git` is under
 ### Helpers done in the process
 
 The `gix` library (pinned to one exact version, built without its network
-features and without C code) is named only in `src/git/library.rs` and
-`src/git/facts.rs`. These helpers use it and start no `git` process:
+features and without C code) is named only in `src/git/library.rs`, the
+files below `src/git/library/` and `src/git/facts.rs`. These helpers use it
+and start no `git` process:
 
 - names: `is_valid_branch`, `validate_branch`, `validate_remote_name`;
 - repository discovery and directories: `discover`, `common_dir`, `git_dir`;
@@ -294,7 +296,11 @@ features and without C code) is named only in `src/git/library.rs` and
   `write_tree`, `reset_paths` and `restore_staged`;
 - the index against a tree: `staged_changes`, `has_staged_changes`,
   `added_paths` and `check_staged`;
-- checkouts: `worktrees` and `primary_worktree_of`.
+- the work tree: `visible_paths`, `ignores_untracked`, `status`,
+  `shadow_ignore_rules` and `shadow_ignored`, `filtered_worktree_hashes`
+  and `filter_attribute`, and the writes `add_all` and `checkout_index`;
+- checkouts: `worktrees` and `primary_worktree_of`, and the writes
+  `add_worktree`, `remove_worktree` and `prune_worktrees`.
 
 How they work:
 
@@ -342,8 +348,10 @@ How they work:
   is made against the value the ref holds, so that its reflog line names
   the value it replaced. The library reads `packed-refs` before it locks
   the file, and `git pack-refs` or `git gc` can replace the file in
-  between; the ref is therefore read anew under the locks, and an update
-  for which only the library saw a change is tried again, five times at
+  between and prune the loose ref: the library then finds the value the
+  file it read holds, or no ref where that file did not hold the ref yet.
+  The ref is therefore read anew under the locks, and an update for which
+  only the library saw a change, or no ref, is tried again, five times at
   most.
 - `write_blob` and `hash_object -w` write a loose object through a
   temporary file and a rename and read it back, and so does every other
@@ -501,6 +509,85 @@ How they work:
   is not listed. `primary_worktree_of` gives the first of them for a Git
   directory known by its path alone, which goes before `GIT_DIR` and which
   `GIT_WORK_TREE` does not move, as with `git --git-dir`.
+- The work tree is walked as `dir.c` walks it for `git ls-files --others`,
+  `git status` and `git add`: names are read from each directory as they
+  stand, a name the index holds is passed over, a directory a rule ignores
+  is not entered unless ignored paths are asked for, a directory that
+  holds a repository of its own stands for itself, and the pathspecs
+  decide what is entered and what is shown. The walk starts at the
+  leading directories that the pathspecs that do not exclude share, found
+  from the first pathspec as Git 2.55 and earlier find them: where that
+  one excludes, the walk starts at the top, and a listing of ignored
+  directories (`--others --ignored --directory`) may then name one that
+  no pathspec names, as `git` lists it. Git 2.56 finds them from the
+  first pathspec that does not exclude. Under `core.ignoreCase` a
+  name is found in the index in any case; under `core.precomposeUnicode`
+  names are read in their composed form. `visible_paths` lists the files
+  of the index and those the walk adds, `ignores_untracked` asks whether
+  the walk hides a path the index does not hold, and `shadow_ignore_rules`
+  and `shadow_ignored` ask the rules of a directory that stands in for the
+  work tree, with the repository's `info/exclude` and settings.
+- `status` gives what `git status --short` or `--porcelain=v1 -z` gives:
+  the index against `HEAD`, with Git's rename detection where it is asked
+  for, the work tree against the index, and the paths the walk adds or
+  hides. The work tree is compared as `git status` compares it after it
+  refreshes the index: by the stat data the index keeps, to the second,
+  and by content, through the filters, where the stat data cannot decide
+  or the entry may have changed in the second the index was written. The
+  index file is read once for all of it and is not written. As `git`
+  preloads the index, the files of an index of 1,000 entries or more are
+  looked at in threads first, one for each 500 entries and 20 at most,
+  unless `core.preloadIndex` is false; `add_all` looks at them so too.
+  A file is hashed as `index_fd` hashes it: one that a filter cleans is
+  fed to it from the file, one above `core.bigFileThreshold` that nothing
+  converts is hashed as it is read, and the rest is read whole, its size
+  as it was found, so that a file that shrank meanwhile is a short read:
+  changed for a status, a failure for `add_all`.
+- `add_all` stages what the pathspecs select as `git add -A` does: an
+  entry whose file changed is hashed again through the filters, or goes
+  where its file went; an unresolved path becomes the file of the work
+  tree, or goes with it; the files the walk adds are added, a new file
+  under `core.ignoreCase` in the case of the directories and entries the
+  index already has. An index that changed is written whole, with the
+  entries that may look clean but are not marked for Git to look at
+  again. A path a pathspec names that a rule hides fails the command once
+  the rest is written, as it fails `git add`.
+- Content passes the filters as `convert.c` passes it: the `filter`
+  drivers of the configuration, each run once per file through the shell
+  or as one long-running process that speaks Git's protocol (version 2,
+  with `clean` and `smudge`; no file is ever delayed), with
+  `filter.<driver>.required`; the line ends of `text`, `eol`, `crlf`,
+  `core.autocrlf`, `core.eol` and `core.safecrlf`; and the `$Id$` of
+  `ident`, each in Git's order and with Git's rules for which failures are
+  passed over and which stop the command. `filtered_worktree_hashes` gives
+  the IDs `git hash-object --filters` gives, and `filter_attribute` the
+  attribute `git check-attr filter` gives.
+- `checkout_index` writes entries of an index as `git checkout-index
+  --force` writes them: a file the stat data shows unchanged is left,
+  anything else in the way goes, a directory with all it holds, the
+  directories that lead to the entry are made, and the content passes the
+  smudge filters, converted whole in memory, with the
+  attribute files of the work tree and of the index read as Git reads
+  them while it writes, so that an attribute file the command replaced is
+  read from the index. A file gets the mode 0777 or 0666 before the umask,
+  as it is executable or not; a link is made as a link, or as a file
+  under `core.symlinks=false`. An entry that is missing, unresolved or
+  marked to skip the work tree fails the command after the others are
+  written, as it fails `git`.
+- `add_worktree`, `remove_worktree` and `prune_worktrees` make, remove and
+  prune linked checkouts as `git worktree add --detach --no-checkout`,
+  `git worktree remove --force --force` and `git worktree prune` do. A new
+  checkout is registered in `worktrees/<name>`, the name of its directory
+  made a name of a ref and given a number where it is taken, with
+  `gitdir`, `commondir`, `HEAD` and its first reflog line where
+  `core.logAllRefUpdates` asks for one, the checkout's own settings under
+  `extensions.worktreeConfig`, the empty `refs` directory newer Git makes,
+  and the `.git` file of the checkout, all under a `locked` file that keeps
+  a prune away while they are written. A checkout to remove is found by
+  the end of its path, or by its real path, and has to lead back to its
+  registration. A registration is pruned when it is no directory, has no
+  readable `gitdir`, names a checkout that is gone, or names one that the
+  primary checkout or an earlier registration names, unless it is locked.
 
 ### Setups that are refused
 
@@ -608,6 +695,44 @@ not run instead.
   holds as a symbolic link or one in the work tree that is no file; and
   the patterns refused in an ignore file (see above). Refused where
   attributes are read.
+- A path of the work tree that is longer from the root of the file system
+  than the system takes (1,024 bytes on macOS, 4,096 elsewhere) while it
+  is shorter from the root of the work tree, from which `git` reaches it:
+  refused where the file may be there, so for a file to be written and
+  wherever the leading directories that can be looked at exist; one
+  below a missing directory, or below a file, is as absent as `git` finds
+  it.
+- A sparse checkout (`core.sparseCheckout`) where the work tree is walked,
+  compared, staged or given a new linked checkout, and a sparse index
+  where the work tree is compared.
+- A repository of its own at a path of the index, whose state `git status`
+  reads from its `HEAD` or by running `git` in it, and one that `git add`
+  would record as a submodule. Refused by `status` and `add_all`.
+- Names of the index that differ only in case under `core.ignoreCase`, of
+  which Git takes the one its hash table finds first, and a directory the
+  index spells in several ways in an index of 4000 entries or more, where
+  Git spells a new file in it by the order of its threads. Refused by
+  `add_all`.
+- Pathspecs whose answer depends on the version of Git: newer Git passes
+  over a pathspec for the entries after one it named exactly, so that an
+  exclusion that names an unresolved path drops only its first stage and
+  the others resolve it, where Git 2.39 leaves the path as it is. Refused
+  by `add_all`. So is a pathspec that names a prefix of its own or an
+  absolute path, where the work tree is walked.
+- A name under `core.precomposeUnicode` whose characters Unicode composes
+  otherwise than the system does.
+- `working-tree-encoding`, a conversion between encodings that `git`
+  makes with the converter of the system. Refused where content is
+  converted.
+- For a new linked checkout: links between checkouts written as relative
+  paths (`worktree.useRelativePaths`), which change the repository's
+  format; a `config.worktree` that may set `core.bare` or `core.worktree`,
+  which Git takes out of the copy by rewriting it; a
+  `reference-transaction` hook, which Git runs for the new `HEAD`; and a
+  checkout named `@`, whose registration Git puts in a directory of its
+  own. For a removal and a prune, a registration whose `gitdir` record is
+  relative, which Git 2.39 reads from the current directory and newer Git
+  from the registration.
 - A directory below the root of a checkout as the place of a `GitRepo`: the
   library opens a repository at its root (or at a bare repository) and
   does not search upwards. `discover` is the helper that searches.
@@ -622,28 +747,25 @@ unsupported setup; no caller passes either.
 These helpers always run the `git` executable, and nothing else does their
 work:
 
-- `filtered_worktree_hashes`, `filter_attribute`: clean filters and
-  attributes.
-- `visible_paths`, `ignores_untracked`: untracked files are found by Git's
-  walk of the work tree, with its rules for the index, ignored directories
-  and nested repositories, which the program does not repeat. A
-  publication asks `visible_paths` about the same scopes many times, so it
-  keeps Git's answer for each set of scopes while it runs and looks up
-  only the presence of each path again, which leaves out a file that is
-  gone. Every write of the program into a work tree on the way is
-  announced and drops what is kept: every call of the storage engine, even
-  one that only reads, a receipt or a record rewritten, metadata restored.
-  So does a staged path that a kept answer does not name, a file that
-  another process added meanwhile, and the placement that `publish`
-  applies lists the work tree anew.
-- `shadow_ignore_rules`, `shadow_ignored`: ignore rules asked against a
-  stand-in work tree without a repository of its own.
 - `changed_path_lines`: rename detection and Git's quoting of paths.
 - `manifest_history`, `ever_recorded`: `git log --all` with its history
   simplification over every ref.
+- The packed size of a publication that the cloud-usage limit reads (`git
+  pack-objects --stdout`): the library's packs search no deltas and
+  compress with another zlib, so its size could not be Git's. Whether it
+  moves waits for a decision.
 - Every network operation (`fetch`, `push`, `ls-remote`), for the reasons
-  under [Network operations stay with git](#network-operations-stay-with-git),
-  and everything that touches the work tree.
+  under [Network operations stay with git](#network-operations-stay-with-git).
+
+A publication asks `visible_paths` about the same scopes many times, so it
+keeps the listing for each set of scopes while it runs and looks up only
+the presence of each path again, which leaves out a file that is gone.
+Every write of the program into a work tree on the way is announced and
+drops what is kept: every call of the storage engine, even one that only
+reads, a receipt or a record rewritten, metadata restored. So does a
+staged path that a kept listing does not name, a file that another process
+added meanwhile, and the placement that `publish` applies lists the work
+tree anew.
 
 ### Known differences from `git`
 
@@ -706,6 +828,10 @@ and left:
   loose object being written leaves its temporary `.tmp*` file in
   `objects`, which `git prune` does not remove. Each window is the few
   milliseconds of one write; the program installs no handler of signals.
+  An interrupt while `add_worktree` makes a checkout leaves the new
+  registration with its `locked` file, which keeps `git worktree prune`
+  away, and the checkout's directory, where Git removes both on such a
+  signal; `git worktree remove --force --force` clears them.
 - `remote_urls` prints bytes of a URL that are not UTF-8 as the Unicode
   replacement character. `config_read` gives the last value of a key with
   several values where `git config --bool` would fail, and refuses a path
@@ -765,7 +891,36 @@ and left:
   them. A Git built for another prefix, such as Homebrew's, reads them
   below that prefix, and Apple's Git reads files of its installation as
   well.
-- `check_staged` gives Git's report without colors.
+- `check_staged` gives Git's report without colors, and `status` never
+  the branch header or the colors that settings may add to `git status
+  --short`.
+- `add_all` matches each path of the work tree with each pathspec as it is
+  written. `git add` before 2.56 first cuts the part that the pathspecs
+  that do not exclude share from each path, and from each exclusion as
+  well, so that an exclusion outside that part can drop a path it does not
+  name, or be read past its end; the program does not do that, and Git
+  2.56 matches every exclusion with the whole path.
+- The untracked cache and the file system monitor (`core.untrackedCache`,
+  `core.fsmonitor`) are neither read nor written: the work tree is walked
+  and its files are looked at each time, with the answer Git gives with
+  them. `checkout.workers` is not read either; the files written are those
+  Git writes in one worker.
+- `add_all` writes every new object loose: a file above
+  `core.bigFileThreshold` that nothing converts is streamed into a loose
+  object, where `git add` streams it into a pack of its own.
+  `checkout_index` converts every blob whole in memory, where Git streams
+  one that only line ends or `ident` change; the files written are the
+  same.
+- A long-running filter process is closed and waited for once the command
+  is done with it, as Git does. One that breaks the protocol is asked to
+  end with `SIGTERM`, as Git asks it, and killed if it is still there 2
+  seconds later, where Git waits for it; the filters are not given
+  `GIT_EXEC_PATH`.
+- `add_worktree` always makes the empty `refs` directory in a new
+  registration, as newer releases of Git do; Git 2.39 makes none. A linked
+  checkout whose `gitdir` record is relative is listed by `worktrees` as
+  newer Git lists it, but refused by `remove_worktree` and
+  `prune_worktrees`.
 - `merge_bases` gives every best common ancestor, sorted by ID, where
   `git merge-base --all` sorts them by date. A publication whose task
   branch and base branch cross, so that they share several, refuses when
@@ -781,9 +936,12 @@ same temporary repositories, in SHA-1 and SHA-256, on every supported
 shape of repository (loose, packed, loose over packed, linked checkout,
 separate Git directory, alternates, shallow, bare, replace refs, included
 configuration), on generated trees, histories, ignore patterns,
-attributes and staged changes (whitespace checks and renames), and for
-writes on two equal copies of a repository that have to be equal
-afterwards, index files byte for byte. `backend_tests/unsupported.rs` holds one test for each
+attributes and staged changes (whitespace checks and renames), on
+generated work trees for the walk, the filters, `status`, `git add` and
+`git checkout-index` (local filter drivers and a filter process written
+for the tests, never a real LFS server), and for writes on two equal
+copies of a repository, or of a repository with its linked checkouts,
+that have to be equal afterwards, index files byte for byte. `backend_tests/unsupported.rs` holds one test for each
 refused setup. Each test runs in a process of its own without `GIT_`
 variables, with `TZ=UTC` and with a home directory made for it that holds
 no configuration, so a variable set by `git bisect run` or a hook, the time
@@ -1213,11 +1371,13 @@ branch's history. 0.8.20 moved the ignore rule that decides a path into
 the process and gave every operation one implementation, with no fallback
 to `git` and no setting that chooses. This last stage is a decision without
 a release of its own. 0.8.23 read the index and the list of checkouts in
-the process. With `git` for good, as far as this library version goes:
-every write of an index, everything that touches the work tree, the
-history walks other than the one replay, ref listings, attributes, the
-ignore queries about a stand-in directory or the index, ref deletions and
-commits, pushes, and every read from a remote.
+the process. 0.8.25 added commits, identities, ref listings and deletions
+and the sizes of objects on disk; 0.8.26 the writes of an index, the
+comparisons of an index with a tree and attributes; 0.8.27 the work tree:
+its walk, `status`, staging, filters, writing files out and linked
+checkouts. With `git` still: the history walks with Git's simplification
+and the comparison with rename detection that the cloud usage reads, the
+packed size of a publication, pushes, and every read from a remote.
 
 ## Update observation boundary
 

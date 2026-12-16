@@ -393,6 +393,22 @@ pub(super) fn detected(
     settings: &Settings,
     contents: &mut dyn Contents,
 ) -> Result<Vec<Pair>> {
+    Ok(detected_with_uses(pairs, settings, contents)?.0)
+}
+
+/// How many changes each source of a rename or copy became, by its path.
+pub(super) type Uses = HashMap<Vec<u8>, usize>;
+
+/// [`detected`], with how often each source was used by the path it
+/// left: once for each change it became and, where copies are looked
+/// for, once for staying; Git's `rename_used`, which then tells copies
+/// from renames. A source taken by an unresolved path, which stays as it
+/// was, counts too.
+pub(super) fn detected_with_uses(
+    pairs: Vec<Pair>,
+    settings: &Settings,
+    contents: &mut dyn Contents,
+) -> Result<(Vec<Pair>, Uses)> {
     let count = pairs.len();
     let mut detection = Detection {
         pairs,
@@ -467,7 +483,14 @@ pub(super) fn detected(
             _ => out.push(pair.clone()),
         }
     }
-    Ok(out)
+    let uses = detection
+        .pairs
+        .iter()
+        .zip(&detection.used)
+        .filter(|(_, used)| **used > 0)
+        .filter_map(|(pair, used)| Some((pair.one.as_ref()?.path.clone(), *used as usize)))
+        .collect();
+    Ok((out, uses))
 }
 
 #[cfg(test)]

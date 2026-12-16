@@ -3,6 +3,81 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.27] - 2026-12-15
+
+The work tree is read, hashed, staged and written inside the process with
+the `gix` library: `git ls-files --others`, `git check-ignore`, `git
+status`, `git add -A`, `git hash-object --filters`, `git check-attr`, `git
+checkout-index` and `git worktree add`, `remove` and `prune` no longer
+start `git`.
+
+### Changed
+
+- The listing of the work tree a publication plans from, the check for
+  untracked ignored files and the ignore rules of a stand-in work tree
+  follow Git's walk of `dir.c`: the index, ignored directories that are
+  not entered, a repository of its own that stands for itself,
+  `core.ignoreCase`, `core.precomposeUnicode` and pathspecs as Git
+  matches them.
+- `status` is read in the process as `git status --short` and
+  `--porcelain=v1 -z` give it, with Git's comparison of the work tree by
+  the stat data of the index and by content where that cannot decide, and
+  Git's rename detection between the index and `HEAD`. The branch header
+  and the colors that settings could add to `--short` are no longer
+  printed by `task status`.
+- A publication stages its scopes as `git add -A` does, through the clean
+  filters and the line-end and `ident` conversions of the attributes,
+  long-running process filters such as `git-lfs` included, and hashes
+  files the same way. Files are written out (`refresh`, `discard`, the
+  preparation of a stored revision) as `git checkout-index` writes them,
+  through the smudge filters, with their modes and links.
+- Files are hashed as Git's `index_fd` hashes them: a file that a filter
+  cleans is fed to it from the file, a file above `core.bigFileThreshold`
+  that nothing converts is hashed, and staged, as it is read rather than
+  held in memory, and a file that shrank after it was found is a short
+  read, as in Git. The size the index keeps is cut to 32 bits as Git cuts
+  it.
+- A status reads the index file once. Before a status or `git add -A`
+  compares the files of an index of 1,000 entries or more, they are looked
+  at in threads, as Git preloads the index under `core.preloadIndex`.
+- `git add -A` in the process reads the index again, and stages anew, where
+  another process wrote it meanwhile, as the other index writes do.
+- A long-running filter that breaks the protocol is asked to end with
+  `SIGTERM`, as Git asks it, and killed 2 seconds later if it is still
+  there. An entry whose object is no blob is not written out, as Git
+  writes none.
+- The temporary checkout of a stored revision is registered, removed and
+  pruned in the process, as `git worktree` does it.
+- Refused as unsupported setups: a path of the work tree that is longer
+  from the root of the file system than the system takes, which Git
+  reaches from the root of the work tree, where the file may be there; a
+  sparse checkout where the work tree is
+  walked, staged or given a new checkout; a repository of its own at a
+  path of the index or one `git add` would record as a submodule; names
+  of the index that differ only in case under `core.ignoreCase`, or a
+  directory spelled in several ways in an index of 4000 entries or more,
+  where Git's answer depends on the order of its threads; pathspecs whose
+  answer depends on the version of Git; `working-tree-encoding`; an
+  attributes file with a NUL byte; and, for a new checkout, relative
+  links between checkouts (`worktree.useRelativePaths`), a
+  `config.worktree` that may set `core.bare` or `core.worktree`, a
+  `reference-transaction` hook and a checkout named `@`.
+
+### Fixed
+
+- Integer settings (`core.filesRefLockTimeout`, `core.packedRefsTimeout`,
+  `core.bigFileThreshold`) are read as Git reads them: in hexadecimal and
+  octal too, with the units `k`, `m` and `g`, within Git's range, and a
+  bad value stops the command with Git's error.
+- A `.gitattributes` of the work tree that cannot be read, or that is a
+  symbolic link, is warned of and the index's is read in its place, as
+  Git does, where the command used to fail.
+- A ref update no longer fails beside `git pack-refs` or `git gc` when
+  the ref is packed, and its loose file removed, between the library's
+  read of `packed-refs` and its lock of the ref, and the file it read did
+  not hold the ref yet: the update is tried again, as one for which the
+  library found an older value already was.
+
 ## [0.8.26] - 2026-12-15
 
 The indexes are written, and compared with a tree, inside the process with

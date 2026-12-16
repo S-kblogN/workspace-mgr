@@ -242,6 +242,87 @@ fn a_split_index_refuses_its_write() {
     assert!(entries.lines().any(|line| line == "new.txt"), "{entries}");
 }
 
+/// A path of the work tree whose whole path is longer than the system
+/// takes, while its path from the root of the work tree is not: `git`
+/// reads it from the root, the program refuses it rather than take it for
+/// absent.
+#[test]
+fn a_path_longer_than_the_system_takes_is_refused() {
+    use crate::git::library::{IgnoredFiles, StatusRequest, UntrackedFiles};
+    if !alone!() {
+        return;
+    }
+    let limit = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut root = directory.path().canonicalize().unwrap();
+    while root.as_os_str().len() < limit - 300 {
+        let room = limit - 300 - root.as_os_str().len();
+        root.push("r".repeat(room.clamp(1, 200)));
+    }
+    fs::create_dir_all(&root).unwrap();
+    let repo = GitRepo::init_with_ref_files(&root);
+    let blob = repo.write_blob(b"content\n").unwrap();
+    let long = format!("{}/{}/file.txt", "a".repeat(150), "b".repeat(150));
+    git(
+        &repo,
+        [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{long}"),
+        ],
+    );
+    git(&repo, ["checkout-index", "--all"]);
+    assert_eq!(git(&repo, ["status", "--porcelain"]), format!("A  {long}"));
+    assert!(fs::symlink_metadata(root.join(&long)).is_err());
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::All),
+        ignored: IgnoredFiles::No,
+        renames: false,
+        nul: false,
+    };
+    for error in [
+        refusal(repo.status(None, request, &[])),
+        refusal(repo.add_all(Path::new(".git/index"), std::slice::from_ref(&long))),
+    ] {
+        assert!(
+            error.contains("longer from the root of the file system"),
+            "{error}"
+        );
+    }
+    // Untracked below a directory of that length.
+    git(&repo, ["rm", "-q", "--cached", &long]);
+    let error = refusal(repo.visible_paths(&[]));
+    assert!(
+        error.contains("longer from the root of the file system"),
+        "{error}"
+    );
+
+    // Where a leading directory short enough to look at is missing, or is
+    // a file, the path is as absent as `git` finds it.
+    git(
+        &repo,
+        [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{long}"),
+        ],
+    );
+    let leading = root.join("a".repeat(150));
+    fs::remove_dir_all(&leading).unwrap();
+    let status = agree(&repo, Expect::Same, |side| side.status(None, request, &[])).unwrap();
+    assert_eq!(String::from_utf8(status).unwrap(), format!("AD {long}\n"));
+    fs::write(&leading, "a file\n").unwrap();
+    let status = agree(&repo, Expect::Same, |side| side.status(None, request, &[])).unwrap();
+    let status = String::from_utf8(status).unwrap();
+    assert!(status.starts_with(&format!("AD {long}\n")), "{status}");
+}
+
 /// A ref file that is a symbolic link to a name below `refs/`, as
 /// `core.preferSymlinkRefs` writes one: `git` reads it as a symbolic ref,
 /// the library would follow the link.
@@ -305,10 +386,6 @@ fn ignore_settings_git_reads_otherwise_are_refused() {
         git(&repo, ["config", "core.excludesFile", value]);
         let error = refusal(repo.ignore_rules(&[b"a"], "cannot ask"));
         assert!(error.contains(says), "{value}: {error}");
-        // Read as a path, the setting fails as well; it is not taken for
-        // one that is not set.
-        let read = refusal(repo.config_read(ConfigForm::Path, "core.excludesFile"));
-        assert!(read.contains(says), "{value}: {read}");
     }
 
     let repo = lab.copy("worktree-elsewhere");

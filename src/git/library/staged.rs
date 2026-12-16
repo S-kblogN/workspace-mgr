@@ -27,15 +27,41 @@ fn spec(path: &[u8], mode: u32, id: gix::ObjectId) -> Spec {
     }
 }
 
+/// How alike two files of the same name have to be for a rename, in
+/// hundredths of the way from the least score to an exact match, as
+/// `GIT_BASENAME_FACTOR` may say.
+pub(super) fn basename_factor() -> Result<i64> {
+    match std::env::var_os("GIT_BASENAME_FACTOR") {
+        None => Ok(50),
+        Some(value) => {
+            let factor = whitespace::leading_number(value.as_encoded_bytes());
+            if !(0..=100).contains(&factor) {
+                return unsupported("GIT_BASENAME_FACTOR outside of 0 to 100");
+            }
+            Ok(factor)
+        }
+    }
+}
+
 /// What the rename detection and the check read of the files: blobs, and
 /// the text `git` shows for a submodule.
-struct Blobs<'r> {
+pub(super) struct Blobs<'r> {
     repo: &'r Repo,
     index: PathBuf,
     attributes: Option<Attributes<'r>>,
 }
 
 impl<'r> Blobs<'r> {
+    /// The blobs of `repo`, with the attributes of the index file at
+    /// `index` and the work tree.
+    pub(super) fn new(repo: &'r Repo, index: PathBuf) -> Self {
+        Blobs {
+            repo,
+            index,
+            attributes: None,
+        }
+    }
+
     fn attributes(&mut self) -> Result<&mut Attributes<'r>> {
         if self.attributes.is_none() {
             self.attributes = Some(self.repo.attributes(&self.index)?);
@@ -116,7 +142,9 @@ impl Blobs<'_> {
 }
 
 impl Repo {
-    fn index_file(&self, index: Option<&Path>) -> PathBuf {
+    /// The index file `git` reads with `GIT_INDEX_FILE` set to `index`,
+    /// which is read from the root, and without it where there is none.
+    pub(super) fn index_file(&self, index: Option<&Path>) -> PathBuf {
         match index {
             Some(index) => self.root.join(index),
             None => self.index_path(),
@@ -193,23 +221,6 @@ impl Repo {
         base: Option<&str>,
         pathspecs: &[String],
     ) -> Result<Vec<Pair>> {
-        if self.facts().bytes("diff.orderFile").is_some() {
-            return unsupported("diff.orderFile, which orders what `git diff` lists");
-        }
-        let file = self.read_index(index)?;
-        let mut same = Vec::new();
-        let tree = match self.compared_tree(base)? {
-            Some(tree) => {
-                let cache = file.as_deref().and_then(|file| file.tree());
-                self.tree_files_beside(tree, cache, &mut same)?
-            }
-            None => Vec::new(),
-        };
-        same.sort();
-        let staged = match file.as_deref() {
-            Some(file) => self.compared_entries(file, &same)?,
-            None => Vec::new(),
-        };
         let mut search = super::pathspec_search(&self.root, pathspecs, false)?;
         let mut selected = |path: &[u8], mode: u32| match search.as_mut() {
             None => true,
@@ -220,6 +231,45 @@ impl Repo {
                     &mut |_, _, _, _| false,
                 )
                 .is_some_and(|found| !found.is_excluded()),
+        };
+        let file = self.read_index(index)?;
+        let pairs = self.compared_pairs(file.as_deref(), base, &mut selected)?;
+        let gitlink =
+            |side: &Option<Spec>| side.as_ref().is_some_and(|side| side.mode == MODE_GITLINK);
+        if pairs
+            .iter()
+            .any(|pair| gitlink(&pair.one) || gitlink(&pair.two))
+        {
+            self.refuse_submodule_settings()?;
+        }
+        Ok(pairs)
+    }
+
+    /// The changes `git diff --cached` queues from the tree of `base` (or
+    /// of `HEAD`) to the index `file` as read (none where there is no
+    /// file), among the paths `selected` takes by path and mode, before
+    /// renames are detected and whatever the settings of submodules say.
+    pub(super) fn compared_pairs(
+        &self,
+        file: Option<&gix::index::File>,
+        base: Option<&str>,
+        selected: &mut dyn FnMut(&[u8], u32) -> bool,
+    ) -> Result<Vec<Pair>> {
+        if self.facts().bytes("diff.orderFile").is_some() {
+            return unsupported("diff.orderFile, which orders what `git diff` lists");
+        }
+        let mut same = Vec::new();
+        let tree = match self.compared_tree(base)? {
+            Some(tree) => {
+                let cache = file.and_then(|file| file.tree());
+                self.tree_files_beside(tree, cache, &mut same)?
+            }
+            None => Vec::new(),
+        };
+        same.sort();
+        let staged = match file {
+            Some(file) => self.compared_entries(file, &same)?,
+            None => Vec::new(),
         };
         let mut pairs = Vec::new();
         let (mut one, mut two) = (0, 0);
@@ -274,20 +324,12 @@ impl Repo {
             }
             two = end;
         }
-        let gitlink =
-            |side: &Option<Spec>| side.as_ref().is_some_and(|side| side.mode == MODE_GITLINK);
-        if pairs
-            .iter()
-            .any(|pair| gitlink(&pair.one) || gitlink(&pair.two))
-        {
-            self.refuse_submodule_settings()?;
-        }
         Ok(pairs)
     }
 
     /// Refuses the settings by which `git diff` may leave out a change of a
     /// submodule (`ignore`), which the comparison here does not read.
-    fn refuse_submodule_settings(&self) -> Result<()> {
+    pub(super) fn refuse_submodule_settings(&self) -> Result<()> {
         let facts = self.facts();
         let configured =
             facts.bytes("diff.ignoreSubmodules").is_some() || facts.has_submodule_ignore();
@@ -351,21 +393,11 @@ impl Repo {
             .integer("diff.renameLimit")
             .map_err(Error::message)?
             .unwrap_or(1000);
-        let basename_factor = match std::env::var_os("GIT_BASENAME_FACTOR") {
-            None => 50,
-            Some(value) => {
-                let factor = whitespace::leading_number(value.as_encoded_bytes());
-                if !(0..=100).contains(&factor) {
-                    return unsupported("GIT_BASENAME_FACTOR outside of 0 to 100");
-                }
-                factor
-            }
-        };
         Ok(Some(renames::Settings {
             copies,
             limit,
             minimum: renames::DEFAULT_SCORE,
-            basename_factor,
+            basename_factor: basename_factor()?,
         }))
     }
 

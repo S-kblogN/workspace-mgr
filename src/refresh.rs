@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::branch_cleanup::{self, BranchCleanupReport};
 use crate::config::{CONFIG_NAME, Config};
 use crate::error::{Error, IoContext, Result};
-use crate::git::{ConfigForm, Expected, GitRepo};
+use crate::git::{ConfigForm, Expected, GitRepo, IgnoredFiles, StatusRequest, UntrackedFiles};
 use crate::lock::RepositoryLock;
 use crate::path::{reject_symlink_traversal, repo_path, resolved_under};
 use crate::s3_purge::{self, PurgeReport};
@@ -899,37 +899,32 @@ fn dirty_directory_paths(repo: &GitRepo, paths: &[String]) -> Result<BTreeSet<St
         .map(|path| format!(":(literal){path}"))
         .collect::<Vec<_>>();
     let mut dirty = BTreeSet::new();
-    for batch in crate::git::pathspec_batches(&literal) {
-        let mut args = vec![
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-        args.extend(batch.iter().cloned());
-        let output = repo.run_bytes(args, None)?;
-        let mut records = output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty());
-        while let Some(record) = records.next() {
-            if record.len() < 4 || record[2] != b' ' {
-                return Err(Error::message("unexpected Git working-tree status record"));
-            }
-            dirty.insert(String::from_utf8_lossy(&record[3..]).into_owned());
-            if record[..2]
-                .iter()
-                .any(|status| matches!(*status, b'R' | b'C'))
-            {
-                let source = records
-                    .next()
-                    .ok_or_else(|| Error::message("Git rename status omitted its source path"))?;
-                dirty.insert(String::from_utf8_lossy(source).into_owned());
-            }
+    if literal.is_empty() {
+        return Ok(dirty);
+    }
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::All),
+        ignored: IgnoredFiles::No,
+        renames: true,
+        nul: true,
+    };
+    let output = repo.status(None, request, &literal)?;
+    let mut records = output
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    while let Some(record) = records.next() {
+        if record.len() < 4 || record[2] != b' ' {
+            return Err(Error::message("unexpected Git working-tree status record"));
+        }
+        dirty.insert(String::from_utf8_lossy(&record[3..]).into_owned());
+        if record[..2]
+            .iter()
+            .any(|status| matches!(*status, b'R' | b'C'))
+        {
+            let source = records
+                .next()
+                .ok_or_else(|| Error::message("Git rename status omitted its source path"))?;
+            dirty.insert(String::from_utf8_lossy(source).into_owned());
         }
     }
     Ok(dirty)
@@ -1005,11 +1000,11 @@ fn materialize_git_paths(repo: &GitRepo, oid: &str, paths: &[String]) -> Result<
         }
     }
     if !present.is_empty() {
-        let input = present
+        let paths = present
             .iter()
-            .flat_map(|path| path.as_bytes().iter().copied().chain([0]))
+            .map(|path| path.as_bytes().to_vec())
             .collect::<Vec<_>>();
-        repo.run_bytes(["checkout-index", "--force", "--stdin", "-z"], Some(&input))?;
+        repo.checkout_index(None, &paths, None, false)?;
     }
     Ok(())
 }
@@ -1060,9 +1055,13 @@ fn prune_empty_parents(repo: &GitRepo, path: &str) -> Result<()> {
 }
 
 fn working_changes(repo: &GitRepo) -> Result<Vec<String>> {
-    Ok(repo
-        .run(["status", "--short", "--untracked-files=normal"])?
-        .stdout
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::Normal),
+        ignored: IgnoredFiles::No,
+        renames: true,
+        nul: false,
+    };
+    Ok(String::from_utf8_lossy(&repo.status(None, request, &[])?)
         .lines()
         .map(ToOwned::to_owned)
         .collect())

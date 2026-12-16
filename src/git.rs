@@ -4,13 +4,15 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
-use crate::error::{Error, IoContext, Result};
+use crate::error::{Error, Result};
 use crate::process::{Bound, ByteOutput, CommandOutput, run_bytes, run_with, run_within, stream};
 
 #[cfg(test)]
 mod backend_tests;
 mod facts;
 mod library;
+
+pub(crate) use library::{IgnoredFiles, StatusRequest, UntrackedFiles};
 #[cfg(all(test, unix))]
 mod network_faults;
 #[cfg(all(test, unix))]
@@ -333,8 +335,6 @@ pub(crate) enum ConfigForm {
     Text,
     /// `--bool`: `true` or `false`.
     Bool,
-    /// `--path --get`: a path, with `~` expanded.
-    Path,
 }
 
 /// Whose identity a commit names: its author's or its committer's.
@@ -620,6 +620,60 @@ impl GitRepo {
         )
     }
 
+    /// `git add -A --pathspec-from-file=- --pathspec-file-nul` on the
+    /// private index file `index`: the paths `pathspecs` select, every one
+    /// where there is none, as the work tree has them.
+    pub(crate) fn add_all(&self, index: &Path, pathspecs: &[String]) -> Result<()> {
+        self.library(library::Purpose::Replaced)?
+            .add_all(&self.root.join(index), index, pathspecs)
+    }
+
+    /// `git worktree add --quiet --detach --no-checkout <path> <commit>`: a
+    /// linked checkout at `path` registered with `commit`, which is the full
+    /// id of an object, detached as its `HEAD`, and none of its files
+    /// written.
+    pub(crate) fn add_worktree(&self, path: &Path, commit: &str) -> Result<()> {
+        self.library(library::Purpose::Replaced)?
+            .add_worktree(path, commit)
+    }
+
+    /// `git worktree remove --force --force <path>`: the linked checkout at
+    /// `path` and its registration go, whatever the checkout holds.
+    pub(crate) fn remove_worktree(&self, path: &Path) -> Result<()> {
+        self.library(library::Purpose::Unreplaced)?
+            .remove_worktree(path)
+    }
+
+    /// `git worktree prune`: the registrations of linked checkouts that are
+    /// gone, or that name a checkout another names too, go.
+    pub(crate) fn prune_worktrees(&self) -> Result<()> {
+        self.library(library::Purpose::Unreplaced)?
+            .prune_worktrees()
+    }
+
+    /// `git checkout-index --force --stdin -z` of `paths`, as the index
+    /// names them, from the checkout's index or the private index file
+    /// `index`: written to the work tree, or below `prefix` for
+    /// `--prefix=<prefix>/`, through the filters their attributes name;
+    /// entries marked to skip the work tree are written only with
+    /// `ignore_skip_worktree`, as `--ignore-skip-worktree-bits` asks.
+    pub(crate) fn checkout_index(
+        &self,
+        index: Option<&Path>,
+        paths: &[Vec<u8>],
+        prefix: Option<&Path>,
+        ignore_skip_worktree: bool,
+    ) -> Result<()> {
+        let file = index.map(|index| self.root.join(index));
+        self.library(library::Purpose::Replaced)?.checkout_index(
+            file.as_deref(),
+            index,
+            paths,
+            prefix,
+            ignore_skip_worktree,
+        )
+    }
+
     /// `git update-index --force-remove -z --stdin` of `paths` on the
     /// private index file `index`: every stage of each path goes.
     pub(crate) fn unstage(&self, index: &Path, paths: &[&str]) -> Result<()> {
@@ -892,7 +946,6 @@ impl GitRepo {
             ConfigForm::Bool => facts
                 .boolean(key)
                 .map(|value| value.map(|value| value.to_string())),
-            ConfigForm::Path => facts.path(key),
         };
         Ok(match found {
             Ok(found) => CommandOutput {
@@ -1085,10 +1138,12 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Runs `git` on the private index at `index`, which it writes whole
-    /// whatever `core.splitIndex` says: `git` would keep the shared part of
-    /// a split one in the Git directory, away from the index, where the
-    /// library that lists the index does not look for it.
+    /// Runs `git` on the private index at `index`, for the tests that set
+    /// up or check a private index. It writes the index whole whatever
+    /// `core.splitIndex` says: `git` would keep the shared part of a split
+    /// one in the Git directory, away from the index, where the library
+    /// that lists the index does not look for it.
+    #[cfg(test)]
     pub fn run_with_index<I, S>(
         &self,
         index: &Path,
@@ -1256,42 +1311,39 @@ impl GitRepo {
         Ok((kind.to_owned(), body))
     }
 
-    /// Hashes files using their own paths for attributes and clean filters.
-    /// Literal argv avoids the line-based stdin-paths filename protocol.
+    /// What `git status --short` (`-z` where `request` asks) prints with
+    /// the index file `index` (from the root; the checkout's own where there
+    /// is none) for the paths `pathspecs` select. Never the branch header
+    /// or the colors the user's settings may add to `--short`: the list is
+    /// read for changes.
+    pub(crate) fn status(
+        &self,
+        index: Option<&Path>,
+        request: StatusRequest,
+        pathspecs: &[String],
+    ) -> Result<Vec<u8>> {
+        self.library(library::Purpose::Replaced)?
+            .status(index, &request, pathspecs)
+    }
+
+    /// The ids `git hash-object --filters` gives the files of the work tree
+    /// at `paths`, which are paths from the root: of their content as the
+    /// repository would store it, through the clean filters and the
+    /// conversions their attributes name.
     pub(crate) fn filtered_worktree_hashes(
         &self,
         paths: &[String],
     ) -> Result<BTreeMap<String, String>> {
-        let mut found = BTreeMap::new();
-        for batch in pathspec_batches(paths) {
-            let mut args = vec![
-                "hash-object".to_owned(),
-                "--filters".to_owned(),
-                "--".to_owned(),
-            ];
-            args.extend(batch.iter().cloned());
-            let output = self.run_bytes(args, None)?;
-            let hashes = std::str::from_utf8(&output.stdout)
-                .map_err(|_| Error::message("Git working-tree hashes are not UTF-8"))?
-                .lines()
-                .collect::<Vec<_>>();
-            if hashes.len() != batch.len() {
-                return Err(Error::message(
-                    "Git working-tree hash batch omitted requested paths",
-                ));
-            }
-            for (path, hash) in batch.iter().zip(hashes) {
-                if !matches!(hash.len(), 40 | 64)
-                    || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                {
-                    return Err(Error::message(
-                        "Git working-tree hash batch returned an invalid object ID",
-                    ));
-                }
-                found.insert(path.clone(), hash.to_owned());
-            }
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
         }
-        Ok(found)
+        let names = paths.iter().map(String::as_bytes).collect::<Vec<_>>();
+        // Attribute files of the index are read through replace refs, as
+        // `git` reads them.
+        let ids = self
+            .library(library::Purpose::Replaced)?
+            .worktree_hashes(&names)?;
+        Ok(paths.iter().cloned().zip(ids).collect())
     }
 
     pub fn existing_paths(&self, revision: &str, paths: &[String]) -> Result<BTreeSet<String>> {
@@ -1435,7 +1487,7 @@ impl GitRepo {
     /// shared index or would add (`git ls-files --cached --others
     /// --exclude-standard`), present on disk, sorted, without the private
     /// state of the program. While the command keeps listings
-    /// ([`Self::keep_listings`]), Git's answer is kept for the same scopes
+    /// ([`Self::keep_listings`]), the answer is kept for the same scopes
     /// until a write into a work tree is announced, and only the presence
     /// of each path is looked up again.
     pub fn visible_paths(&self, scopes: &[String]) -> Result<Vec<String>> {
@@ -1446,7 +1498,7 @@ impl GitRepo {
         )
     }
 
-    /// Git's answer for [`Self::visible_paths`] before the presence check:
+    /// The listing of [`Self::visible_paths`] before the presence check:
     /// the kept one, or a new one that is kept.
     fn listed_paths(&self, scopes: &[String]) -> Result<std::sync::Arc<Vec<String>>> {
         let writes = {
@@ -1463,7 +1515,8 @@ impl GitRepo {
         };
         let listed = std::sync::Arc::new(self.list_visible_paths(scopes)?);
         let mut kept = KEPT_LISTINGS.lock().expect("kept listings");
-        // A write announced while Git listed may have changed what it saw.
+        // A write announced while the work tree was listed may have changed
+        // what the listing saw.
         if kept.writing == 0
             && kept.writes == writes
             && let Some(root) = kept.roots.get_mut(&self.root)
@@ -1536,32 +1589,54 @@ impl GitRepo {
         }
     }
 
+    /// `git ls-files --cached --others --exclude-standard -z -- <scopes>`,
+    /// answered in the process.
     fn list_visible_paths(&self, scopes: &[String]) -> Result<Vec<String>> {
-        let mut args = vec![
-            "ls-files".to_owned(),
-            "--cached".to_owned(),
-            "--others".to_owned(),
-            "--exclude-standard".to_owned(),
-            "-z".to_owned(),
-            "--".to_owned(),
-        ];
-        if scopes.is_empty() {
-            args.push(".".to_owned());
-        } else {
-            args.extend(scopes.iter().cloned());
-        }
-        let listed = self.run(args)?.stdout;
+        let everything = [".".to_owned()];
+        let pathspecs = match scopes.is_empty() {
+            true => &everything[..],
+            false => scopes,
+        };
+        let listing = library::Untracked {
+            cached: true,
+            others: true,
+            ..Default::default()
+        };
+        // No object is read, so replace refs do not matter.
+        let listed = self
+            .library(library::Purpose::Unreplaced)?
+            .ls_files(None, listing, pathspecs)?;
         let mut paths = listed
-            .split('\0')
-            .filter(|path| !path.is_empty())
+            .into_iter()
+            .map(|path| {
+                String::from_utf8(path)
+                    .map_err(|_| Error::message("Git listed a path that is not UTF-8"))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             // Private state stays outside content discovery even before an
             // upgraded checkout regenerates the root ignore rules.
             .filter(|path| !Path::new(path).starts_with(crate::local_state::LOCAL_STATE_PATH))
-            .map(ToOwned::to_owned)
             .collect::<Vec<_>>();
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+
+    /// The untracked paths the ignore rules hide, an untracked directory
+    /// as one entry with a slash at its end, as `git ls-files --others
+    /// --ignored --exclude-standard --directory -z -- <pathspecs>` lists
+    /// them.
+    pub(crate) fn ignored_untracked_paths(&self, pathspecs: &[String]) -> Result<Vec<Vec<u8>>> {
+        let listing = library::Untracked {
+            others: true,
+            ignored: true,
+            directory: true,
+            ..Default::default()
+        };
+        // No object is read.
+        self.library(library::Purpose::Unreplaced)?
+            .ls_files(None, listing, pathspecs)
     }
 
     pub fn common_dir(&self) -> Result<PathBuf> {
@@ -1867,19 +1942,7 @@ impl GitRepo {
         let repo = self
             .library(library::Purpose::Unreplaced)
             .map_err(refused)?;
-        let (home, xdg) = (
-            std::env::var_os("HOME"),
-            std::env::var_os("XDG_CONFIG_HOME"),
-        );
-        let settings = repo
-            .facts()
-            .ignore_settings(home.as_deref(), xdg.as_deref())
-            .map_err(refused)?;
-        let character_type = crate::process::git_character_type();
-        let character_type = character_type
-            .as_deref()
-            .map(std::ffi::OsStr::as_encoded_bytes);
-        library::character_type_refusal(settings.fold, character_type).map_err(refused)?;
+        let settings = self.ignore_settings(&repo).map_err(refused)?;
         let rules = repo.ignore_rules(&settings, paths).map_err(refused)?;
         let named = |(source, line, pattern)| DecidingRule {
             source,
@@ -1890,87 +1953,90 @@ impl GitRepo {
     }
 
     /// [`Self::ignore_rules`] for a directory that stands in for the work
-    /// tree, with this repository's `info/exclude` and configuration. Stays
-    /// on `git`: the stand-in has no `.git`, Git prints `info/exclude` under
-    /// an absolute name of its own there, and a relative `core.excludesFile`
-    /// is read below the stand-in.
+    /// tree, with this repository's `info/exclude` and configuration, as
+    /// `git -C <work_tree> --git-dir <real Git directory> --work-tree
+    /// <work_tree> check-ignore -v --non-matching --no-index` names them:
+    /// `info/exclude` under the real path of the common directory, and a
+    /// relative `core.excludesFile` read below the stand-in.
     pub(crate) fn shadow_ignore_rules(
         &self,
         work_tree: &Path,
         paths: &[&[u8]],
         failure: &str,
     ) -> Result<Vec<Option<DecidingRule>>> {
-        let Some(query) = ignore_query(paths, failure)? else {
+        if ignore_query(paths, failure)?.is_none() {
             return Ok(Vec::new());
+        }
+        let refused = |error: Error| Error::message(format!("{failure}: {error}"));
+        let rules = self
+            .stand_in_rules(work_tree, work_tree, paths)
+            .map_err(refused)?;
+        let named = |(source, line, pattern)| DecidingRule {
+            source,
+            line,
+            pattern,
         };
-        let git_dir = self.git_dir()?;
-        let git_dir = git_dir.canonicalize().at(&git_dir)?;
-        let work_tree_text = work_tree.to_string_lossy().into_owned();
-        let args = vec![
-            "-C".to_owned(),
-            work_tree_text.clone(),
-            "--git-dir".to_owned(),
-            git_dir.to_string_lossy().into_owned(),
-            "--work-tree".to_owned(),
-            work_tree_text,
-        ];
-        deciding_rules(args, work_tree, paths, &query, failure)
+        Ok(rules.into_iter().map(|rule| rule.map(named)).collect())
+    }
+
+    /// The rules that decide `paths` in `work_tree`, standing in for the
+    /// work tree, with a relative `core.excludesFile` read below
+    /// `global_from`.
+    fn stand_in_rules(
+        &self,
+        work_tree: &Path,
+        global_from: &Path,
+        paths: &[&[u8]],
+    ) -> Result<Vec<Option<library::IgnoreRule>>> {
+        // No object is read, so replace refs change nothing.
+        let repo = self.library(library::Purpose::Unreplaced)?;
+        let settings = self.ignore_settings(&repo)?;
+        repo.stand_in_ignore_rules(&settings, work_tree, global_from, paths)
+    }
+
+    /// The settings the ignore rules are read with, refused where the
+    /// folding of case would differ from `git`'s.
+    fn ignore_settings(&self, repo: &library::Repo) -> Result<facts::IgnoreSettings> {
+        let (home, xdg) = (
+            std::env::var_os("HOME"),
+            std::env::var_os("XDG_CONFIG_HOME"),
+        );
+        let settings = repo
+            .facts()
+            .ignore_settings(home.as_deref(), xdg.as_deref())?;
+        let character_type = crate::process::git_character_type();
+        let character_type = character_type
+            .as_deref()
+            .map(std::ffi::OsStr::as_encoded_bytes);
+        library::character_type_refusal(settings.fold, character_type)?;
+        Ok(settings)
     }
 
     /// The paths among `paths` that the ignore rules hide in a directory
     /// standing in for the work tree, where `core.excludesFile` names the
-    /// file it names in this checkout. Stays on `git` for the reasons of
-    /// [`Self::shadow_ignore_rules`]. An answer that hides something always
-    /// names at least one path.
+    /// file it names in this checkout, as `git --git-dir <real Git
+    /// directory> --work-tree <work_tree> -c core.excludesFile=<absolute>
+    /// check-ignore --no-index` lists them. An answer that hides something
+    /// always names at least one path.
     pub(crate) fn shadow_ignored(&self, work_tree: &Path, paths: &[String]) -> Result<Vec<String>> {
-        let mut input = paths.join("\0");
-        input.push('\0');
-        let git_dir = self.git_dir()?;
-        let git_dir = git_dir.canonicalize().at(&git_dir)?;
-        let mut args = vec![
-            "--git-dir".to_owned(),
-            git_dir.to_string_lossy().into_owned(),
-            "--work-tree".to_owned(),
-            work_tree.to_string_lossy().into_owned(),
-        ];
-        let excludes = self.config_read(ConfigForm::Path, "core.excludesFile")?;
-        if excludes.success() && !excludes.stdout.trim().is_empty() {
-            let configured = Path::new(excludes.stdout.trim());
-            let absolute = if configured.is_absolute() {
-                configured.to_path_buf()
-            } else {
-                self.root.join(configured)
-            };
-            args.extend([
-                "-c".to_owned(),
-                format!("core.excludesFile={}", absolute.display()),
-            ]);
+        let refused =
+            |error: Error| Error::message(format!("cannot validate Git ignore rules: {error}"));
+        if paths.is_empty() {
+            return Ok(Vec::new());
         }
-        args.extend(["check-ignore", "--no-index", "-z", "--stdin"].map(str::to_owned));
-        let output = run_with(
-            "git",
-            args,
-            work_tree,
-            &BTreeMap::new(),
-            Some(&input),
-            false,
-        )?;
-        match output.code {
-            0 => {
-                let printed = output.stdout.trim_end_matches('\0');
-                if printed.is_empty() {
-                    return Err(Error::message(
-                        "Git reported ignored paths without naming one",
-                    ));
-                }
-                Ok(printed.split('\0').map(str::to_owned).collect())
-            }
-            1 => Ok(Vec::new()),
-            _ => Err(Error::message(format!(
-                "cannot validate Git ignore rules: {}",
-                output.stderr.trim()
-            ))),
-        }
+        let queried = paths.iter().map(String::as_bytes).collect::<Vec<_>>();
+        let rules = self
+            .stand_in_rules(work_tree, &self.root, &queried)
+            .map_err(refused)?;
+        Ok(paths
+            .iter()
+            .zip(rules)
+            .filter(|(_, rule)| {
+                rule.as_ref()
+                    .is_some_and(|(_, _, pattern)| !pattern.starts_with(b"!"))
+            })
+            .map(|(path, _)| path.clone())
+            .collect())
     }
 
     /// Whether the ignore rules hide `path`, tracked or not: a rule decides
@@ -1984,27 +2050,28 @@ impl GitRepo {
         ))
     }
 
-    /// Whether `path` is untracked and hidden by the ignore rules. Stays on
-    /// `git`: the answer depends on the index. A Git failure reads as "not
-    /// hidden", which is the answer the diagnosis reports as an error.
+    /// Whether `path` is untracked and hidden by the ignore rules, as `git
+    /// check-ignore --quiet -- <path>` answers. What `git` would refuse,
+    /// such as an index it cannot read, reads as "not hidden", which is the
+    /// answer the diagnosis reports as an error; a setup the program does
+    /// not handle is refused.
     pub(crate) fn ignores_untracked(&self, path: &str) -> Result<bool> {
-        Ok(self
-            .run_unchecked(["check-ignore", "--quiet", "--", path])?
-            .code
-            == 0)
+        let answer = self.library(library::Purpose::Unreplaced).and_then(|repo| {
+            let settings = self.ignore_settings(&repo)?;
+            repo.ignores_untracked(&settings, path.as_bytes())
+        });
+        match answer {
+            Ok(answer) => Ok(answer.unwrap_or(false)),
+            Err(error) if error.to_string().contains(library::UNSUPPORTED) => Err(error),
+            Err(_) => Ok(false),
+        }
     }
 
-    /// The `filter` attribute of `path`: a filter name, `set`, `unset` or
-    /// `unspecified`. Stays on `git`: attributes come from the work tree,
-    /// the index and the installation's own attributes file.
+    /// What `git check-attr filter -- <path>` says of `path`: the value of
+    /// the attribute, or `set`, `unset` or `unspecified`.
     pub(crate) fn filter_attribute(&self, path: &str) -> Result<String> {
-        let attributes = self.run(["check-attr", "-z", "filter", "--", path])?;
-        Ok(attributes
-            .stdout
-            .split('\0')
-            .nth(2)
-            .unwrap_or("unspecified")
-            .to_owned())
+        self.library(library::Purpose::Replaced)?
+            .filter_attribute(path)
     }
 
     /// Fetches `branch` of `remote` into `refs/remotes/<remote>/<branch>`
@@ -2333,10 +2400,12 @@ fn ignore_query(paths: &[&[u8]], failure: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(query))
 }
 
-/// Asks `git check-ignore` for the deciding rule of every path. `args` are
-/// the options before the subcommand. `--no-index` keeps the index out of
-/// the answer, and `--non-matching` makes Git print one record per path, so a
-/// short answer is seen.
+/// Asks `git check-ignore` for the deciding rule of every path, for the
+/// tests that compare the program with `git`. `args` are the options before
+/// the subcommand. `--no-index` keeps the index out of the answer, and
+/// `--non-matching` makes Git print one record per path, so a short answer
+/// is seen.
+#[cfg(test)]
 fn deciding_rules(
     mut args: Vec<String>,
     cwd: &Path,
@@ -2370,6 +2439,7 @@ fn deciding_rules(
     parse_deciding_rules(&output.stdout, paths)
 }
 
+#[cfg(test)]
 fn parse_deciding_rules(stdout: &[u8], paths: &[&[u8]]) -> Result<Vec<Option<DecidingRule>>> {
     let incomplete = || Error::message("Git returned an incomplete ignore inventory");
     let fields = stdout.split(|byte| *byte == 0).collect::<Vec<_>>();
@@ -2399,10 +2469,14 @@ fn parse_deciding_rules(stdout: &[u8], paths: &[&[u8]]) -> Result<Vec<Option<Dec
     Ok(rules)
 }
 
-/// Bounds the argument payload on all supported platforms. Input protocols are
-/// used for content and index edits; `ls-tree` accepts pathspec arguments only.
+/// Bounds the argument payload of the `git` the tests compare with on all
+/// supported platforms.
+#[cfg(test)]
 const PATHSPEC_ARGUMENT_BYTES: usize = 96 * 1024;
 
+/// Splits pathspec arguments into lists that fit one command line of the
+/// `git` the tests compare with.
+#[cfg(test)]
 pub(crate) fn pathspec_batches(paths: &[String]) -> Vec<&[String]> {
     let mut batches = Vec::new();
     let mut start = 0;
@@ -2443,7 +2517,7 @@ struct Listings {
 #[derive(Default)]
 struct KeptRoot {
     holders: usize,
-    /// Git's answers by scopes, sorted, before the presence check.
+    /// The listings by scopes, sorted, before the presence check.
     listings: BTreeMap<Vec<String>, std::sync::Arc<Vec<String>>>,
 }
 
@@ -4297,8 +4371,8 @@ mod tests {
                 .unwrap();
             assert_eq!(names(&overlapping), ["d/f.txt", "d/sub/g.txt"]);
 
-            // Two absent prefixes long enough to split the request into
-            // separate Git calls, each of which lists `d/sub/g.txt`.
+            // Long absent prefixes beside ones that overlap list each path
+            // once.
             let filler = |name: &str| format!("{name}/{}", "x".repeat(60 * 1024));
             let split = vec![
                 "d".to_owned(),
@@ -4307,11 +4381,6 @@ mod tests {
                 "d/sub".to_owned(),
                 "a.txt".to_owned(),
             ];
-            let literal = split
-                .iter()
-                .map(|path| format!(":(literal){path}"))
-                .collect::<Vec<_>>();
-            assert!(pathspec_batches(&literal).len() > 1);
             assert_eq!(
                 names(&repo.list_tree("HEAD", &split, false, false).unwrap()),
                 ["a.txt", "d/f.txt", "d/sub/g.txt"]
@@ -5332,7 +5401,11 @@ mod tests {
                     .shadow_ignore_rules(shadow.path(), &[b"../x"], "cannot ask")
                     .unwrap_err()
                     .to_string();
-                assert!(error.starts_with("cannot ask: fatal: "), "{error}");
+                // A path outside the stand-in is refused as `git` refuses it.
+                assert!(
+                    error.starts_with("cannot ask: ") && error.contains("../x"),
+                    "{error}"
+                );
             }
         }
 
@@ -5424,7 +5497,8 @@ mod tests {
                     .unwrap_err()
                     .to_string();
                 assert!(
-                    error.starts_with("cannot validate Git ignore rules: fatal: "),
+                    error.starts_with("cannot validate Git ignore rules: ")
+                        && error.contains("../x"),
                     "{error}"
                 );
             }
@@ -6147,11 +6221,11 @@ mod tests {
         shared::<GitRepo>();
     }
 
-    /// Local read-only Git queries live behind `GitRepo`, so how one is
-    /// answered is decided in this file alone, and so do the commands that
-    /// read from a remote, which all run `git`. This scan fails when
-    /// production code in another file names one of those commands again.
-    /// Pushes are not scanned.
+    /// Local Git operations live behind `GitRepo`, so how one is done is
+    /// decided in this file alone, and so do the commands that read from a
+    /// remote, which all run `git`. This scan fails when production code in
+    /// another file names one of those commands again. Pushes are not
+    /// scanned.
     mod boundary {
         use std::fs;
         use std::path::Path;
@@ -6181,6 +6255,15 @@ mod tests {
             "\"diff\"",
             "\"restore\"",
             "\"reset\"",
+            "\"ls-files\"",
+            "\"hash-object\"",
+            "\"checkout-index\"",
+            "\"worktree\"",
+            // `git status` and `git add` by an option only they take: the
+            // words themselves name report fields and storage actions.
+            "\"--porcelain=v1\"",
+            "\"--untracked-files=all\"",
+            "\"--pathspec-from-file=-\"",
         ];
 
         /// The commands that read from a remote. They all stay on `git`;
@@ -6255,7 +6338,7 @@ mod tests {
         fn violations(file: &str, source: &str) -> Vec<String> {
             let lines = production_lines(source);
             let mut found = Vec::new();
-            for (position, (number, line)) in lines.iter().enumerate() {
+            for (number, line) in &lines {
                 for query in QUERIES.iter().chain(NETWORK_READS) {
                     let allowed = ALLOWED.iter().any(|(allowed, name, call)| {
                         *allowed == file && name == query && line.contains(call)
@@ -6263,14 +6346,6 @@ mod tests {
                     if line.contains(query) && !allowed {
                         found.push(format!("src/{file}:{number}: {query}"));
                     }
-                }
-                let listing = line.contains("\"worktree\"")
-                    && (line.contains("\"list\"")
-                        || lines
-                            .get(position + 1)
-                            .is_some_and(|(_, next)| next.contains("\"list\"")));
-                if listing {
-                    found.push(format!("src/{file}:{number}: \"worktree\" \"list\""));
                 }
             }
             found
@@ -6395,7 +6470,7 @@ mod tests {
         /// of the configuration, tests included, so the library can be
         /// replaced there.
         #[test]
-        fn the_git_library_is_named_in_two_files_only() {
+        fn the_git_library_is_named_in_its_own_files_only() {
             let directory = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
             let mut files = Vec::new();
             sources(directory, &mut files);
@@ -6510,7 +6585,8 @@ mod tests {
                 violations("storage.rs", &source),
                 [
                     "src/storage.rs:2: \"cat-file\"",
-                    "src/storage.rs:4: \"worktree\" \"list\"",
+                    "src/storage.rs:4: \"worktree\"",
+                    "src/storage.rs:7: \"worktree\"",
                     "src/storage.rs:8: \"rev-parse\"",
                     "src/storage.rs:12: \"merge-base\"",
                     "src/storage.rs:27: \"show\"",

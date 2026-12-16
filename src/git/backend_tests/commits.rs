@@ -196,10 +196,11 @@ fn identities_and_commits_are_the_ones_git_makes() {
                     false => identity.map(|identity| masked(&identity).0),
                 })
             });
-            let ended = seconds_now();
             if expect == Expect::Same && !dated(role) {
-                // Now, as `git` would take it.
+                // Now, as `git` would take it: between the start of the
+                // comparison and the end of this read.
                 if let Ok(Ok(identity)) = base.identity(role) {
+                    let ended = seconds_now();
                     let seconds = masked(&identity).1;
                     assert!((started - 1..=ended).contains(&seconds), "{at}: {identity}");
                 }

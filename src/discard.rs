@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::error::{Error, IoContext, Result};
-use crate::git::GitRepo;
+use crate::git::{GitRepo, IgnoredFiles, StatusRequest, UntrackedFiles};
 use crate::lock::RepositoryLock;
 use crate::manifest::{ResolvedTask, TaskKind};
 use crate::path::{repo_path, resolved_under};
@@ -311,21 +311,22 @@ fn reject_merged_task(repo: &GitRepo, task: &ResolvedTask, state: &DiscardSnapsh
 }
 
 fn working_changes(repo: &GitRepo, task: &ResolvedTask) -> Result<Vec<String>> {
-    let mut args = vec![
-        "status".to_owned(),
-        "--short".to_owned(),
-        "--untracked-files=all".to_owned(),
-    ];
-    if task.kind == TaskKind::Deliverable {
-        args.push("--".to_owned());
-        args.extend(task.scopes());
-    }
-    Ok(repo
-        .run(args)?
-        .stdout
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect())
+    let scopes = match task.kind {
+        TaskKind::Deliverable => task.scopes(),
+        _ => Vec::new(),
+    };
+    let request = StatusRequest {
+        untracked: Some(UntrackedFiles::All),
+        ignored: IgnoredFiles::No,
+        renames: true,
+        nul: false,
+    };
+    Ok(
+        String::from_utf8_lossy(&repo.status(None, request, &scopes)?)
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect(),
+    )
 }
 
 fn local_actions(
@@ -505,30 +506,13 @@ fn prepare_base_scopes(
         .iter()
         .map(|scope| scope.path.clone())
         .collect::<Vec<_>>();
-    let mut paths = String::new();
-    for path in repo.staged_paths(Some(&index), &pathspecs)? {
-        paths.push_str(&String::from_utf8_lossy(&path));
-        paths.push('\0');
-    }
+    let paths = repo.staged_paths(Some(&index), &pathspecs)?;
     if paths.is_empty() {
         return Ok(());
     }
     let base = quarantine.join("base");
     fs::create_dir_all(&base).at(&base)?;
-    let prefix = format!("{}/", base.to_string_lossy());
-    repo.run_with_index(
-        &index,
-        [
-            "checkout-index",
-            "--force",
-            "--stdin",
-            "-z",
-            &format!("--prefix={prefix}"),
-        ],
-        Some(&paths),
-        true,
-    )?;
-    Ok(())
+    repo.checkout_index(Some(&index), &paths, Some(&base), false)
 }
 
 fn backup_shared_index(repo: &GitRepo, quarantine: &Path) -> Result<()> {

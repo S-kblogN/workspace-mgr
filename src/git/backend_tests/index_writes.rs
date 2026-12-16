@@ -45,10 +45,10 @@ fn varint(bytes: &[u8]) -> (usize, usize) {
 /// read: the version, each entry with its stat data, and each extension,
 /// the cache of trees node by node.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Decoded {
+pub(in crate::git) struct Decoded {
     version: u32,
-    entries: Vec<String>,
-    extensions: Vec<String>,
+    pub(super) entries: Vec<String>,
+    pub(super) extensions: Vec<String>,
 }
 
 pub(super) fn decoded(bytes: &[u8], hash: usize) -> Decoded {
