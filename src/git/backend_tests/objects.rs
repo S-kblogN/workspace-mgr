@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::error::Error;
+use crate::git::Start;
 
 const MISSING: &str = "the library does not find the object";
 const OTHER_FORMAT: &str = "object id of the other format";
@@ -605,6 +606,179 @@ fn replaced_objects_are_read_as_stored_or_as_shown() {
             assert_eq!(kinds[tag].as_deref(), Some("tag"), "{at}");
             let commit = agree(&repo, replaced, |repo| repo.has_commit(third));
             assert_eq!(commit, Ok(true), "{at}");
+        }
+    }
+}
+
+/// A replacement that is replaced again is followed to its end, as `git`
+/// follows it, by every read through replace refs: of blobs, trees and
+/// commits, and of the histories they make. Four replacements in a row end
+/// where the last points; a fifth, two that come back to each other and one
+/// that replaces itself are past what `git` follows, and it refuses to read
+/// through them, also where a walk or a listing comes to them from another
+/// object, while every other object reads as before. A listing of objects
+/// does not read the files it lists, and lists those too.
+#[test]
+fn chained_replacements_are_followed_as_git_follows_them() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let repo = lab.copy("chained");
+        let tree_of = |commit: &str| git(&lab.repo, ["rev-parse", &format!("{commit}^{{tree}}")]);
+        let (first_tree, second_tree) = (tree_of(lab.id("first")), tree_of(lab.id("second")));
+        let blobs: Vec<String> = (0..10)
+            .map(|n| write_blob(&repo, format!("link {n}\n").as_bytes()))
+            .collect();
+        let kept = keep(&repo, "chained", &blobs);
+        let replace = |from: &str, to: &str| {
+            git(&repo, ["update-ref", &format!("refs/replace/{from}"), to]);
+        };
+        let (blob, binary, link) = (lab.id("blob"), lab.id("binary-blob"), lab.id("link-blob"));
+        let (first, second, third) = (lab.id("first"), lab.id("second"), lab.id("third"));
+        // Two in a row of each kind.
+        replace(blob, binary);
+        replace(binary, link);
+        replace(lab.id("tree"), &second_tree);
+        replace(&second_tree, &first_tree);
+        replace(third, second);
+        replace(second, first);
+        for pair in blobs[..5].windows(2) {
+            replace(&pair[0], &pair[1]);
+        }
+        replace(&blobs[5], &blobs[0]);
+        replace(&blobs[6], &blobs[7]);
+        replace(&blobs[7], &blobs[6]);
+        replace(&blobs[9], &blobs[9]);
+        // A commit whose parent, and a tree whose subtree, come back to
+        // themselves. `git commit-tree` and `git mktree` check what they are
+        // given through replace refs, so they are made before.
+        let commit = |parents: &[&str], message: &str| {
+            let mut args = vec!["commit-tree", first_tree.as_str(), "-m", message];
+            for parent in parents {
+                args.extend(["-p", parent]);
+            }
+            git_fed(&repo, &args, b"")
+        };
+        let (round, trip) = (commit(&[], "round"), commit(&[], "trip"));
+        let child = commit(&[&round], "child");
+        let tree = |listing: String| git_fed(&repo, &["mktree"], listing.as_bytes());
+        let subtree = |n: usize| tree(format!("100644 blob {}\tfile\n", blobs[n]));
+        let (left, right) = (subtree(0), subtree(8));
+        let holder = tree(format!("040000 tree {left}\tsub\n"));
+        let held = git_fed(&repo, &["commit-tree", &holder, "-m", "held"], b"");
+        git(&repo, ["update-ref", "refs/heads/looped", &child]);
+        git(&repo, ["update-ref", "refs/heads/held", &held]);
+        for (from, to) in [
+            (&round, &trip),
+            (&trip, &round),
+            (&left, &right),
+            (&right, &left),
+        ] {
+            replace(from, to);
+        }
+        let main = "refs/heads/main";
+        for packed in [false, true] {
+            let at = format!("{format} packed: {packed}");
+            if packed {
+                // `git gc` itself refuses the chains past its limit.
+                git(&repo, ["--no-replace-objects", "gc", "-q", "--prune=now"]);
+                assert_eq!(count(&repo, "count"), 0, "{at}");
+            }
+            let ids = owned(&[blob, binary, link]);
+            let read = agree(&repo, Expect::Same, |repo| repo.read_blobs(&ids));
+            let read = read.unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(read[blob], b"top.txt", "{at}");
+            let objects = owned(&[blob, lab.id("tree"), third, lab.id("merge")]);
+            let kinds = agree(&repo, Expect::Same, |repo| repo.object_types(&objects));
+            assert!(kinds.is_ok(), "{at}: {kinds:?}");
+            let paths = owned(&["top.txt", "d/file.txt", "d", "bin", "absent"]);
+            let entries = agree(&repo, Expect::Same, |repo| repo.tree_entries(main, &paths));
+            assert!(entries.is_ok(), "{at}: {entries:?}");
+            let listing = agree(&repo, Expect::Same, |repo| {
+                repo.list_tree(main, &[], true, true)
+            });
+            assert!(listing.is_ok(), "{at}: {listing:?}");
+            let revisions = owned(&[third, lab.id("merge")]);
+            let peeled = agree(&repo, Expect::Same, |repo| repo.peel(&revisions, true));
+            assert!(peeled.is_ok(), "{at}: {peeled:?}");
+            let message = agree(&repo, Expect::Same, |repo| repo.commit_message(third));
+            assert_eq!(message.as_deref().map(str::trim), Ok("first"), "{at}");
+            // `third` reads as `first`, which has no parent.
+            let descends = agree(&repo, Expect::Same, |repo| repo.is_ancestor(first, third));
+            assert_eq!(descends, Ok(false), "{at}");
+            let bases = agree(&repo, Expect::Same, |repo| {
+                repo.merge_bases(third, lab.id("side"))
+            });
+            assert!(bases.is_ok(), "{at}: {bases:?}");
+            let walked = agree(&repo, Expect::Same, |repo| repo.range(&[main], &[]));
+            assert!(walked.is_ok(), "{at}: {walked:?}");
+            let changed = agree(&repo, Expect::Same, |repo| repo.changed_paths(first, main));
+            assert!(changed.is_ok(), "{at}: {changed:?}");
+
+            let one = |at_blob: usize| owned(&[blobs[at_blob].as_str()]);
+            let read = |ids: &[String]| agree(&repo, Expect::Same, |repo| repo.read_blobs(ids));
+            let four = read(&one(0)).unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(four[blobs[0].as_str()], b"link 4\n", "{at}");
+            let alone = read(&one(8)).unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(alone[blobs[8].as_str()], b"link 8\n", "{at}");
+            // `git rev-list --objects` looks for the files it lists as
+            // stored, without their replace refs: those past the limit too.
+            let listed = agree(&repo, Expect::Same, |repo| {
+                repo.new_objects(&[Start::Commit(&kept)], &[])
+            });
+            assert_eq!(listed.map(|objects| objects.len()), Ok(12), "{at}");
+            let looped = agree(&repo, Expect::Same, |repo| {
+                repo.range(&[child.as_str()], &[])
+            });
+            assert!(looped.is_err(), "{at}: {looped:?}");
+            let holding = agree(&repo, Expect::Same, |repo| {
+                repo.list_tree(&holder, &[], true, false)
+            });
+            assert!(holding.is_err(), "{at}: {holding:?}");
+            for past in [5, 6, 7, 9] {
+                assert!(read(&one(past)).is_err(), "{at} {past}");
+                let kinds = agree(&repo, Expect::Same, |repo| repo.object_types(&one(past)));
+                assert!(kinds.is_err(), "{at} {past}: {kinds:?}");
+            }
+        }
+    }
+}
+
+/// A file that an object listing names is looked for as `git rev-list
+/// --objects` looks for it: as stored, without its replace refs. One that is
+/// stored is listed though its replacement is not stored, and one that is
+/// not stored fails the listing though its replacement is stored.
+#[test]
+fn listed_files_are_looked_for_without_replace_refs() {
+    if !alone!() {
+        return;
+    }
+    for format in FORMATS {
+        let lab = Lab::new(format);
+        let repo = lab.copy("listed");
+        let (stored, other) = (
+            write_blob(&repo, b"stored\n"),
+            write_blob(&repo, b"other\n"),
+        );
+        let gone = absent(&stored);
+        let missing = git_fed(&repo, &["hash-object", "--stdin"], b"never written\n");
+        // `git update-ref` writes no ref to an object that is not stored.
+        let replaced = repo.root.join(".git/refs/replace");
+        fs::create_dir_all(&replaced).unwrap();
+        fs::write(replaced.join(&stored), format!("{gone}\n")).unwrap();
+        git(
+            &repo,
+            ["update-ref", &format!("refs/replace/{missing}"), &other],
+        );
+        for (file, listed) in [(&stored, true), (&missing, false)] {
+            let listing = format!("100644 blob {file}\tfile\n");
+            let tree = git_fed(&repo, &["mktree", "--missing"], listing.as_bytes());
+            let found = agree(&repo, Expect::Same, |repo| {
+                repo.new_objects(&[Start::Tree(&tree)], &[])
+            });
+            assert_eq!(found.is_ok(), listed, "{format} {file}: {found:?}");
         }
     }
 }

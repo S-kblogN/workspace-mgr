@@ -36,6 +36,7 @@ mod log;
 mod pathspec;
 mod ref_listing;
 mod renames;
+mod replaced;
 mod sizes;
 mod staged;
 mod status;
@@ -120,8 +121,12 @@ pub(super) struct Repo {
     root: PathBuf,
     /// What `git -c` handed down when the repository was opened.
     handed: String,
-    /// The repository opened once more after an object was not found.
-    reopened: OnceCell<gix::Repository>,
+    /// The repository opened once more after an object was not found,
+    /// with the objects its replace refs take past what `git` follows.
+    reopened: OnceCell<(gix::Repository, HashSet<gix::ObjectId>)>,
+    /// The objects whose replace refs go on past what `git` follows, which
+    /// it refuses to read through them.
+    too_deep: HashSet<gix::ObjectId>,
     facts: OnceCell<Facts>,
     /// The commits at which a shallow history ends, once they were asked
     /// for.
@@ -145,6 +150,18 @@ const EXTENSIONS: &[&str] = &[
 /// How a repository is opened, with what `git -c` handed down.
 fn opening(handed: &str) -> gix::open::Options {
     gix::open::Options::default().cli_overrides(config_parameters(handed))
+}
+
+/// Has `repo` read objects as `purpose` says; gives the objects `git` does
+/// not read through replace refs.
+fn read_as(repo: &mut gix::Repository, purpose: Purpose) -> Result<HashSet<gix::ObjectId>> {
+    match purpose {
+        Purpose::Replaced => replaced::follow(repo),
+        Purpose::Unreplaced => {
+            repo.objects.ignore_replacements = true;
+            Ok(HashSet::new())
+        }
+    }
 }
 
 impl Repo {
@@ -171,9 +188,7 @@ impl Repo {
                 root.display()
             ))
         })?;
-        if purpose == Purpose::Unreplaced {
-            inner.objects.ignore_replacements = true;
-        }
+        let too_deep = read_as(&mut inner, purpose)?;
         // `GIT_NAMESPACE` moves the refs a transfer shows, not the ones
         // `git rev-parse` or `git update-ref` name.
         inner.refs.namespace = None;
@@ -182,6 +197,7 @@ impl Repo {
             root: root.to_path_buf(),
             handed,
             reopened: OnceCell::new(),
+            too_deep,
             facts: OnceCell::new(),
             shallow: OnceCell::new(),
             freshening: std::cell::RefCell::new(None),
@@ -403,7 +419,7 @@ impl Repo {
         let kind = self.hashable(kind, bytes)?;
         let id = gix::objs::compute_hash(self.inner.object_hash(), kind, bytes).lib()?;
         let hex = id.to_hex().to_string();
-        if self.header(id)?.is_some() && self.freshened(&id) {
+        if self.stored(id)? && self.freshened(&id) {
             return Ok(hex);
         }
         // A collection that runs meanwhile removes a directory it finds
@@ -418,8 +434,7 @@ impl Repo {
                 }
             }
         };
-        let stored = self.header(id)?;
-        if written != id || stored.is_none_or(|header| header.kind() != kind) {
+        if written != id || !self.stored(id)? {
             return failed(format!(
                 "Git object {hex} written by the Git library cannot be read back"
             ));
@@ -440,7 +455,7 @@ impl Repo {
         size: u64,
         id: gix::ObjectId,
     ) -> Result<std::result::Result<gix::ObjectId, filters::Unindexed>> {
-        if self.header(id)?.is_some() && self.freshened(&id) {
+        if self.stored(id)? && self.freshened(&id) {
             return Ok(Ok(id));
         }
         let mut tries = 0;
@@ -458,7 +473,7 @@ impl Repo {
                 Err(error) => return failed(format!("cannot write Git object {id}: {error}")),
             }
         };
-        if self.header(written)?.is_none() {
+        if !self.stored(written)? {
             return failed(format!(
                 "Git object {written} written by the Git library cannot be read back"
             ));
@@ -1050,10 +1065,16 @@ impl Repo {
     /// The kind and the body of an object; `None` for one that is not
     /// stored.
     fn try_read(&self, id: gix::ObjectId) -> Result<Option<(gix::objs::Kind, Vec<u8>)>> {
+        if self.too_deep.contains(&id) {
+            return replaced::too_deep(&id);
+        }
         if let Ok(Some(object)) = self.inner.try_find_object(id) {
             return Ok(Some((object.kind, object.detach().data)));
         }
-        let again = self.reopened()?;
+        let (again, too_deep) = self.reopened()?;
+        if too_deep.contains(&id) {
+            return replaced::too_deep(&id);
+        }
         let found = again
             .try_find_object(id)
             .map_err(|error| Error::message(format!("cannot read Git object {id}: {error}")))?;
@@ -1064,23 +1085,45 @@ impl Repo {
     /// first object that was not found. A `git repack` or `git gc` that
     /// ran since the packs were listed has replaced them, and an object
     /// the old packs held is then found by a handle that lists them anew.
-    /// One query opens it once; its store looks for new packs itself.
-    fn reopened(&self) -> Result<&gix::Repository> {
-        if let Some(again) = self.reopened.get() {
-            return Ok(again);
+    /// One query opens it once; its store looks for new packs itself. Its
+    /// replace refs are read anew with it, and so are the objects they
+    /// take past what `git` follows.
+    fn reopened(&self) -> Result<(&gix::Repository, &HashSet<gix::ObjectId>)> {
+        if let Some((again, too_deep)) = self.reopened.get() {
+            return Ok((again, too_deep));
         }
         let mut again = gix::open_opts(self.inner.git_dir(), opening(&self.handed)).lib()?;
-        again.objects.ignore_replacements = self.inner.objects.ignore_replacements;
+        let purpose = match self.inner.objects.ignore_replacements {
+            true => Purpose::Unreplaced,
+            false => Purpose::Replaced,
+        };
+        let too_deep = read_as(&mut again, purpose)?;
         again.refs.namespace = None;
-        Ok(self.reopened.get_or_init(|| again))
+        let (again, too_deep) = self.reopened.get_or_init(|| (again, too_deep));
+        Ok((again, too_deep))
     }
 
     /// The header of an object; `None` for one that is not stored.
     fn header(&self, id: gix::ObjectId) -> Result<Option<gix::odb::find::Header>> {
+        if self.too_deep.contains(&id) {
+            return replaced::too_deep(&id);
+        }
         if let Ok(Some(header)) = self.inner.try_find_header(id) {
             return Ok(Some(header));
         }
-        self.reopened()?.try_find_header(id).lib()
+        let (again, too_deep) = self.reopened()?;
+        if too_deep.contains(&id) {
+            return replaced::too_deep(&id);
+        }
+        again.try_find_header(id).lib()
+    }
+
+    /// Whether the object is stored, as `git` looks for one before it
+    /// writes it, under the files of a tree it lists, and under the entries
+    /// of an index it writes trees of: without its replace refs, the empty
+    /// tree being built in.
+    fn stored(&self, id: gix::ObjectId) -> Result<bool> {
+        Ok(self.inner.has_object(id) || self.reopened()?.0.has_object(id))
     }
 
     /// The kind and the body of an object that has to be stored.
@@ -1853,9 +1896,10 @@ impl Repo {
             listing.list(*tree, &mut Vec::new(), 0)?;
         }
         // `git` fails when a file it lists is not stored. It does not read
-        // the file, and neither is it read here.
+        // the file, nor look for it through its replace refs, and neither
+        // is it here.
         for file in &listing.files {
-            if self.header(*file)?.is_none() {
+            if !self.stored(*file)? {
                 return self.missing(file);
             }
         }

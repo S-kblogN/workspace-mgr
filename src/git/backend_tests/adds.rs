@@ -539,3 +539,47 @@ fn a_large_index_is_compared_as_git_compares_it() {
         assert!(status.is_err(), "{status:?}");
     }
 }
+
+/// A file is added as `git add` adds it, whatever the replace refs of its
+/// blob say: `git` looks for the blob without them before it writes it. A
+/// blob whose replacements come back to it is stored already, small or
+/// streamed, and one that is not stored is written, though a tree replaces
+/// it.
+#[test]
+fn blobs_are_looked_for_without_replace_refs() {
+    if !alone!() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = based(directory.path(), format, &[("base.txt", b"base\n")]);
+        let tree = git(&repo, ["rev-parse", "HEAD^{tree}"]);
+        let blob = |content: &[u8]| git_fed(&repo, &["hash-object", "-w", "--stdin"], content);
+        let replace = |from: &str, to: &str| {
+            git(&repo, ["update-ref", &format!("refs/replace/{from}"), to]);
+        };
+        let (wide, wider) = (vec![b'w'; 64], vec![b'v'; 64]);
+        for (one, two) in [
+            (blob(b"one\n"), blob(b"two\n")),
+            (blob(&wide), blob(&wider)),
+        ] {
+            replace(&one, &two);
+            replace(&two, &one);
+        }
+        let fresh = git_fed(&repo, &["hash-object", "--stdin"], b"fresh\n");
+        replace(&fresh, &tree);
+        // The wide file is written as it is read.
+        git(&repo, ["config", "core.bigFileThreshold", "32"]);
+        file(&repo, "one.txt", b"one\n");
+        file(&repo, "wide.txt", &wide);
+        file(&repo, "fresh.txt", b"fresh\n");
+        let paths = ["one.txt", "wide.txt", "fresh.txt"];
+        let pathspecs = paths.map(|path| format!(":(literal){path}"));
+        let pathspecs: Vec<&str> = pathspecs.iter().map(String::as_str).collect();
+        let (entries, failed) = added(&repo, &pathspecs);
+        assert!(!failed, "{format}: {entries:?}");
+        for path in paths {
+            assert!(holds(&entries, path), "{format} {path}: {entries:?}");
+        }
+    }
+}

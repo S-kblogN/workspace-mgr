@@ -344,7 +344,19 @@ How they work:
   `packed-refs` files of any size, linked checkouts, a separate Git
   directory, SHA-1 and SHA-256, shallow repositories and replace refs are
   read by the library. `unreplaced_object` ignores replace refs by
-  definition; every other read follows them as `git` does.
+  definition; every other read follows them as `git` does, also a
+  replacement that is replaced again, to the end of the chain. Git makes
+  five lookups at most for one object and refuses to read one whose chain
+  goes on past them, as one that comes back to itself does, and so does
+  the program. The library looks up one replacement for an object it
+  reads, so where a repository has such a chain, its object database is
+  opened anew with each object replaced by the end of its chain, and an
+  object past the limit by one no repository stores. Where `git` only
+  looks for an object as stored, before it writes one, for the files of a
+  tree it lists and for the entries of an index it writes trees of, it
+  does not follow replace refs, and neither does the program. Which refs
+  replace an object differs a little (see
+  [Known differences from `git`](#known-differences-from-git)).
 - A comparison of two trees is made over the trees themselves, in Git's
   entry order, without rename detection; a selection of changed paths is a
   list of plain suffixes, one plain file name, or one literal path, which
@@ -425,7 +437,7 @@ How they work:
   held an object before the rest, then the loose file. The size of an
   object in a pack is the distance to the next object of the pack; a loose
   object is the size of its file. The empty tree has size 0 on disk, as
-  Git has it built in. Replace refs are followed as Git follows them, five
+  Git has it built in. Replace refs are followed as Git follows them, four
   in a row at most. An object replaced by the empty tree is sized as the
   built-in one too, as Git 2.54 and earlier size it; Git 2.56 sizes it as
   the loose file of the empty tree where one is stored (`git mktree`
@@ -615,12 +627,11 @@ How they work:
   streams it (`streaming_write_entry`); where the file cannot be made or
   the stream breaks off, a file begun goes and the blob is read whole, as
   Git goes on, and so is a blob whose copy the program does not look for,
-  as beside an incremental multi-pack index, or whose replacement is
-  replaced again. A file gets the mode 0777 or 0666 before the umask,
-  as it is executable or not; a link is made as a link, or as a file
-  under `core.symlinks=false`. An entry that is missing, unresolved or
-  marked to skip the work tree fails the command after the others are
-  written, as it fails `git`.
+  as beside an incremental multi-pack index. A file gets the mode 0777 or
+  0666 before the umask, as it is executable or not; a link is made as a
+  link, or as a file under `core.symlinks=false`. An entry that is
+  missing, unresolved or marked to skip the work tree fails the command
+  after the others are written, as it fails `git`.
 - `add_worktree`, `remove_worktree` and `prune_worktrees` make, remove and
   prune linked checkouts as `git worktree add --detach --no-checkout`,
   `git worktree remove --force --force` and `git worktree prune` do. A new
@@ -863,6 +874,12 @@ and left:
   prefix. `existing_paths` gives nothing for a directory whose tree is not
   stored, where `git` fails. `new_objects` fails where a tree of the base
   is not stored, where `git` passes over it.
+- A replace ref is one named by the full ID of the object it replaces,
+  right below `refs/replace/`, that names an object itself, as gix reads
+  them; `git` also reads one in a directory below, one whose name goes on
+  after the ID, and a symbolic one. A read of the empty tree gives the one
+  the library has built in, where `git` follows a replace ref of it, as
+  `object_sizes` does.
 - A comparison of two trees (`changed_paths`, `tree_changes`,
   `changes_within`) does not read `.gitmodules` (`ignore = all` hides
   nothing), `diff.orderFile`, `core.maxTreeDepth`, the index or the
