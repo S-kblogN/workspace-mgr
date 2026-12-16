@@ -331,14 +331,20 @@ impl Repo {
 
     /// The copy `git` reads of the object `id`, through its replacements
     /// unless the repository is read without them; `None` for an object
-    /// that is not stored.
+    /// that is not stored, and for one whose replacement is replaced again:
+    /// `git` follows that one too, where the library's reads stop at the
+    /// first.
     pub(super) fn first_copy(&self, id: gix::ObjectId) -> Result<Option<Copy>> {
         let real = match self.inner.objects.ignore_replacements {
             true => id,
             false => {
                 let replacements: HashMap<gix::ObjectId, gix::ObjectId> =
                     self.inner.objects.store_ref().replacements().collect();
-                self.replaced_by(id, &replacements)?
+                let real = self.replaced_by(id, &replacements)?;
+                if replacements.get(&id).is_some_and(|first| *first != real) {
+                    return Ok(None);
+                }
+                real
             }
         };
         let mut stores = self.stores()?;

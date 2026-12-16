@@ -206,6 +206,40 @@ mod tests {
         assert!(repo.stream_of(absent, 6).is_none());
     }
 
+    /// A replaced blob streams its replacement, and an unreplaced read its
+    /// own content. Where the replacement is replaced again, which `git`
+    /// follows and the library's reads do not, nothing streams: the blob is
+    /// read whole, as the library reads it.
+    #[test]
+    fn a_replaced_blob_streams_what_the_library_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = GitRepo::init_with_ref_files(root);
+        let blobs: Vec<Vec<u8>> = (10..13).map(|seed| noise(seed, 1000)).collect();
+        let ids: Vec<String> = blobs
+            .iter()
+            .map(|content| {
+                let output = git
+                    .run_bytes(["hash-object", "-w", "--stdin"], Some(content.as_slice()))
+                    .unwrap();
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            })
+            .collect();
+        let read = |purpose, at: usize| {
+            let repo = Repo::open(root, purpose).unwrap();
+            streamed(&repo, &ids[at], 1000).map(|read| read.unwrap())
+        };
+
+        git.run(["replace", &ids[0], &ids[1]]).unwrap();
+        assert!(read(Purpose::Replaced, 0) == Some(blobs[1].clone()));
+        assert!(read(Purpose::Unreplaced, 0) == Some(blobs[0].clone()));
+
+        git.run(["replace", &ids[1], &ids[2]]).unwrap();
+        assert!(read(Purpose::Replaced, 0).is_none());
+        assert!(read(Purpose::Replaced, 1) == Some(blobs[2].clone()));
+        assert!(read(Purpose::Unreplaced, 0) == Some(blobs[0].clone()));
+    }
+
     /// A loose file cut short fails the write rather than give another
     /// content, and so does one cut before the checksum that ends its
     /// stream, though every byte of the blob is there.

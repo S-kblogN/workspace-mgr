@@ -615,8 +615,8 @@ How they work:
   streams it (`streaming_write_entry`); where the file cannot be made or
   the stream breaks off, a file begun goes and the blob is read whole, as
   Git goes on, and so is a blob whose copy the program does not look for,
-  as beside an incremental multi-pack index. A file gets the mode 0777 or
-  0666 before the umask,
+  as beside an incremental multi-pack index, or whose replacement is
+  replaced again. A file gets the mode 0777 or 0666 before the umask,
   as it is executable or not; a link is made as a link, or as a file
   under `core.symlinks=false`. An entry that is missing, unresolved or
   marked to skip the work tree fails the command after the others are
