@@ -133,6 +133,11 @@ start `git`.
 - A `.gitattributes` of the work tree that cannot be read, or that is a
   symbolic link, is warned of and the index's is read in its place, as
   Git does, where the command used to fail.
+- A ref update no longer fails beside `git pack-refs` or `git gc` when
+  the ref is packed, and its loose file removed, between the library's
+  read of `packed-refs` and its lock of the ref, and the file it read did
+  not hold the ref yet: the update is tried again, as one for which the
+  library found an older value already was.
 
 ## [0.8.26] - 2026-12-15
 

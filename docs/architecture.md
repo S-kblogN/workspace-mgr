@@ -387,8 +387,10 @@ How they work:
   is made against the value the ref holds, so that its reflog line names
   the value it replaced. The library reads `packed-refs` before it locks
   the file, and `git pack-refs` or `git gc` can replace the file in
-  between; the ref is therefore read anew under the locks, and an update
-  for which only the library saw a change is tried again, five times at
+  between and prune the loose ref: the library then finds the value the
+  file it read holds, or no ref where that file did not hold the ref yet.
+  The ref is therefore read anew under the locks, and an update for which
+  only the library saw a change, or no ref, is tried again, five times at
   most.
 - `write_blob` and `hash_object -w` write a loose object through a
   temporary file and a rename and read it back, and so does every other
