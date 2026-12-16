@@ -258,12 +258,33 @@ impl Repo {
         }
         // `read_blob_entry`: an object that is no blob is not written.
         let header = self.header(entry.id)?;
-        if header.is_none_or(|header| header.kind() != gix::objs::Kind::Blob) {
+        let Some(header) = header.filter(|header| header.kind() == gix::objs::Kind::Blob) else {
             return Ok(Err(format!(
                 "unable to read sha1 file of {} ({})",
                 shown(&entry.path),
                 entry.id
             )));
+        };
+        // `streaming_write_entry`: a big blob that goes to the work tree as
+        // it is stored is written as it is read, from its loose file or a
+        // pack entry that is no delta. Where the file cannot be made, or the
+        // stream breaks off, the blob is read whole, as `git` goes on, and a
+        // file begun goes first.
+        let size = header.size();
+        if kind == S_IFREG
+            && examination
+                .converter()?
+                .written_as_read(&entry.path, size)?
+            && let Some(stream) = self.stream_of(entry.id, size)
+            && let Ok(mut created) = created_file(file, entry.mode & 0o100 != 0)
+        {
+            if stream.write_to(size, &mut created).is_ok() {
+                #[cfg(test)]
+                STREAMED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Ok(()));
+            }
+            drop(created);
+            let _ = fs::remove_file(file);
         }
         let (_, blob) = self.read(entry.id)?;
         let (content, executable) = match kind {
@@ -294,6 +315,11 @@ impl Repo {
             .map_err(|error| format!("unable to write file {shown_file}: {error}")))
     }
 }
+
+/// How many blobs were written as they were read, for the tests.
+#[cfg(test)]
+pub(in crate::git) static STREAMED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// `create_file`: a new file, executable by all or by none, as the mask
 /// of the process allows.

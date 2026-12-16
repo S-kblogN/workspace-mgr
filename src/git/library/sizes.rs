@@ -140,6 +140,20 @@ pub(super) struct Store {
     packs: Vec<Pack>,
 }
 
+/// The copy of an object `git` finds first: the entry of a pack, at an
+/// offset, or a loose file.
+enum Found<'a> {
+    Packed(&'a Pack, u64),
+    Loose(PathBuf, std::fs::Metadata),
+}
+
+/// Where an object is read from: a pack file and the offset of the
+/// object's entry in it, or a loose file.
+pub(super) enum Copy {
+    Packed(PathBuf, u64),
+    Loose(PathBuf),
+}
+
 /// Where the packs of an object directory hold an object.
 enum InPack {
     /// In the pack of this number in the multi-pack index, at an offset.
@@ -285,23 +299,54 @@ impl Repo {
         failed(format!("replace depth too high for object {id}"))
     }
 
-    /// The size on disk of the copy of `id` that `git` finds first, which
-    /// moves a pack it was found in to the front of its directory's packs;
-    /// `None` for an object that is not stored.
-    fn disk_size(&self, stores: &mut [Store], id: &gix::oid) -> Result<Option<u64>> {
+    /// The copy of `id` that `git` finds first, which moves a pack it was
+    /// found in to the front of its directory's packs; `None` for an
+    /// object that is not stored.
+    fn found<'a>(&self, stores: &'a mut [Store], id: &gix::oid) -> Result<Option<Found<'a>>> {
         let kind = self.inner.object_hash();
         let hex = id.to_hex().to_string();
         for store in stores {
             if let Some(found) = store.in_packs(id, kind)? {
                 let (pack, offset) = store.pack(&found);
-                return pack.entry_size(offset, kind).map(Some);
+                return Ok(Some(Found::Packed(pack, offset)));
             }
             let loose = store.objects.join(&hex[..2]).join(&hex[2..]);
-            if let Ok(metadata) = std::fs::symlink_metadata(loose) {
-                return Ok(Some(metadata.len()));
+            if let Ok(metadata) = std::fs::symlink_metadata(&loose) {
+                return Ok(Some(Found::Loose(loose, metadata)));
             }
         }
         Ok(None)
+    }
+
+    /// The size on disk of the copy of `id` that `git` finds first; `None`
+    /// for an object that is not stored.
+    fn disk_size(&self, stores: &mut [Store], id: &gix::oid) -> Result<Option<u64>> {
+        let kind = self.inner.object_hash();
+        match self.found(stores, id)? {
+            Some(Found::Packed(pack, offset)) => pack.entry_size(offset, kind).map(Some),
+            Some(Found::Loose(_, metadata)) => Ok(Some(metadata.len())),
+            None => Ok(None),
+        }
+    }
+
+    /// The copy `git` reads of the object `id`, through its replacements
+    /// unless the repository is read without them; `None` for an object
+    /// that is not stored.
+    pub(super) fn first_copy(&self, id: gix::ObjectId) -> Result<Option<Copy>> {
+        let real = match self.inner.objects.ignore_replacements {
+            true => id,
+            false => {
+                let replacements: HashMap<gix::ObjectId, gix::ObjectId> =
+                    self.inner.objects.store_ref().replacements().collect();
+                self.replaced_by(id, &replacements)?
+            }
+        };
+        let mut stores = self.stores()?;
+        Ok(match self.found(&mut stores, &real)? {
+            Some(Found::Packed(pack, offset)) => Some(Copy::Packed(pack.pack_file(), offset)),
+            Some(Found::Loose(path, _)) => Some(Copy::Loose(path)),
+            None => None,
+        })
     }
 
     /// The kind, the size and the size on disk of each object, in order,
