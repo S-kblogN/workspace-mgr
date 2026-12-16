@@ -166,6 +166,82 @@ fn a_reference_transaction_hook_refuses_the_update_of_a_ref() {
     update(&configured);
 }
 
+/// `git` runs the post-index-change hook after each write of an index, a
+/// private one as well; the program runs no hooks and writes no index.
+#[cfg(unix)]
+#[test]
+fn a_post_index_change_hook_refuses_the_write_of_an_index() {
+    use std::os::unix::fs::PermissionsExt;
+    if !alone!() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    let write = |repo: &GitRepo| {
+        let index = repo.root.join(".git/private-index");
+        let error = refusal(repo.read_tree_into(&index, "HEAD"));
+        assert!(error.contains("a post-index-change hook"), "{error}");
+        assert!(!index.exists());
+    };
+
+    let by_file = lab.copy("index-hook-file");
+    let hooks = by_file.root.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-index-change");
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    // A file that cannot run is no hook.
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+    let index = by_file.root.join(".git/other-index");
+    by_file.read_tree_into(&index, "HEAD").unwrap();
+    assert!(index.is_file());
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    write(&by_file);
+
+    let configured = lab.copy("index-hook-configured");
+    git(&configured, ["config", "hook.audit.command", "true"]);
+    git(
+        &configured,
+        ["config", "hook.audit.event", "post-index-change"],
+    );
+    write(&configured);
+}
+
+/// A split index keeps its shared part in a file of its own, which a write
+/// of the whole index would not keep: such an index is read, and not
+/// written. A private index beside it is written.
+#[test]
+fn a_split_index_refuses_its_write() {
+    if !alone!() {
+        return;
+    }
+    let lab = Lab::new("sha1");
+    let repo = lab.copy("split-index-write");
+    git(&repo, ["update-index", "--split-index"]);
+    let index = repo.root.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    let blob = repo.write_blob(b"new\n").unwrap();
+    let main = Path::new(".git/index");
+    for error in [
+        refusal(repo.reset_index("HEAD")),
+        refusal(repo.stage_entry(main, "100644", &blob, "new.txt")),
+        refusal(repo.write_tree(main)),
+    ] {
+        assert!(error.contains("a split index"), "{error}");
+    }
+    assert_eq!(fs::read(&index).unwrap(), before);
+    let all = [".".to_owned()];
+    assert_eq!(
+        repo.staged_entries(None, &all).unwrap().len(),
+        git(&repo, ["ls-files", "--stage"]).lines().count()
+    );
+    let private = Path::new(".git/private-index");
+    repo.read_tree_into(private, "HEAD").unwrap();
+    repo.stage_entry(private, "100644", &blob, "new.txt")
+        .unwrap();
+    let written = repo.write_tree(private).unwrap();
+    let entries = git(&repo, ["ls-tree", "-r", "--name-only", &written]);
+    assert!(entries.lines().any(|line| line == "new.txt"), "{entries}");
+}
+
 /// A ref file that is a symbolic link to a name below `refs/`, as
 /// `core.preferSymlinkRefs` writes one: `git` reads it as a symbolic ref,
 /// the library would follow the link.

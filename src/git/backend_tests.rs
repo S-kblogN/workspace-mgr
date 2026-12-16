@@ -16,6 +16,8 @@ use crate::error::Result;
 pub(crate) use oracle::{Oracle, Queries};
 
 mod ancestry;
+#[cfg(unix)]
+mod attributes_generated;
 mod commits;
 mod diffs;
 mod environment;
@@ -27,6 +29,7 @@ mod ignore_sources;
 mod ignores;
 #[cfg(unix)]
 mod ignores_generated;
+mod index_writes;
 mod indexes;
 mod listings;
 mod objects;
@@ -51,18 +54,24 @@ pub(super) const FORMATS: [&str; 2] = ["sha1", "sha256"];
 /// that process, where the test then runs its body. Run where it was
 /// started, a test would depend on a variable that `git bisect run` or a
 /// hook sets, and on the settings of whoever runs it.
-pub(crate) fn alone_at(here: &str) -> bool {
+pub(crate) fn alone_at(here: &str, environment: &[(&str, &str)]) -> bool {
     let (module, name) = here
         .strip_suffix("::here")
         .and_then(|test| test.rsplit_once("::"))
         .unwrap();
-    rerun_apart_with(module, name, &[&[]])
+    rerun_apart_with(module, name, &[environment])
 }
 
+/// [`alone_at`] for the test it stands in: with nothing more, or with the
+/// variables given.
 macro_rules! alone {
     () => {{
         fn here() {}
-        $crate::git::backend_tests::alone_at(std::any::type_name_of_val(&here))
+        $crate::git::backend_tests::alone_at(std::any::type_name_of_val(&here), &[])
+    }};
+    ($environment:expr) => {{
+        fn here() {}
+        $crate::git::backend_tests::alone_at(std::any::type_name_of_val(&here), $environment)
     }};
 }
 pub(super) use alone;

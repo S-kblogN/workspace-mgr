@@ -19,9 +19,17 @@ use std::rc::Rc;
 use super::facts::{Facts, IgnoreSettings};
 use crate::error::{Error, Result};
 
+mod attributes;
+#[cfg(test)]
+pub(in crate::git) use attributes::Value;
 mod commits;
+mod index_writes;
 mod ref_listing;
+mod renames;
 mod sizes;
+mod staged;
+mod whitespace;
+mod xdiff;
 
 /// How the error for a setup the library does not handle starts.
 pub(super) const UNSUPPORTED: &str = "unsupported Git setup: ";
@@ -164,6 +172,7 @@ impl Repo {
             freshening: std::cell::RefCell::new(None),
         };
         repo.is_supported(as_is)?;
+        whitespace::configured(repo.facts())?;
         Ok(repo)
     }
 
@@ -2749,6 +2758,12 @@ pub(super) fn character_type_refusal(fold: bool, character_type: Option<&[u8]>) 
 fn ignore_line_refusal(line: &[u8], fold: bool) -> Option<&'static str> {
     let trimmed = trim_trailing_spaces(line);
     let core = trimmed.strip_prefix(b"!").unwrap_or(trimmed);
+    pattern_refusal(core, fold)
+}
+
+/// Why `git` and the library would match `core`, a pattern without its
+/// `!`, differently.
+fn pattern_refusal(core: &[u8], fold: bool) -> Option<&'static str> {
     // The library passes over a pattern of white space; `git` takes it
     // as it is. Spaces alone are dropped from the end by both.
     if !core.is_empty() && core.iter().all(u8::is_ascii_whitespace) {

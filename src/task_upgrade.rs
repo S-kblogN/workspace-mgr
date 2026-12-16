@@ -81,19 +81,10 @@ pub fn upgrade(options: &TaskUpgradeOptions) -> Result<TaskUpgradeReport> {
                 "task upgrade refuses unpublished task manifest changes; publish or refresh them first",
             ));
         }
-        let staged = repo.run_unchecked(["diff", "--cached", "--quiet", "--", &path])?;
-        match staged.code {
-            0 => {}
-            1 => {
-                return Err(Error::message(
-                    "task upgrade refuses staged task manifest changes; unstage them first",
-                ));
-            }
-            _ => {
-                return Err(Error::message(
-                    "failed to inspect staged task manifest changes",
-                ));
-            }
+        if repo.has_staged_changes(std::slice::from_ref(&path))? {
+            return Err(Error::message(
+                "task upgrade refuses staged task manifest changes; unstage them first",
+            ));
         }
         // Only current shared control metadata supplies branch association
         // hints. Upgrade never evaluates ordinary task trees or reconstructs

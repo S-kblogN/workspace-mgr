@@ -3,6 +3,55 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.26] - 2026-12-15
+
+The indexes are written, and compared with a tree, inside the process with
+the `gix` library: `git read-tree`, `git update-index`, `git write-tree`,
+`git diff --cached`, `git reset -- <paths>` and `git restore --staged` no
+longer start `git`.
+
+### Changed
+
+- A publication fills its private index from the base tree, stages and
+  removes entries, compares the index with the base and writes its tree
+  in the process, with Git's cache of trees, the record of resolved
+  merges and the format the index had. So do the cancellation of an
+  archive, `discard`, `refresh`, `task rename`, `task upgrade` and the
+  storage commands where they reset the index of the checkout, stage an
+  entry or ask whether anything is staged.
+- The check of a publication for whitespace errors and conflict markers
+  (`git diff --cached --check`) runs in the process: Git's line
+  comparison, the rules of `core.whitespace` and of the attributes
+  `whitespace` and `conflict-marker-size`, and Git's binary detection.
+  The report is Git's, without colors. The added paths of a publication
+  are found with Git's rename and copy detection, as `git diff
+  --find-renames` finds them.
+- Attributes are read in the process as `git check-attr` reads them for a
+  change that is checked in. The system's file is `/etc/gitattributes`, as
+  for a Git built for `/usr`.
+- Refused as unsupported setups: a split or sparse index that would be
+  written, a sparse checkout whose index is reset, `diff.orderFile` for a
+  staged comparison, submodule settings that hide a changed submodule
+  from `git diff`, a `diff` driver Git may know by itself while
+  `diff.default.binary` is set, the whitespace rule `incomplete-line`
+  for an added last line without a line feed, which Git releases check
+  differently, and a `post-index-change` hook, which Git runs after every
+  write of an index and the process does not run.
+- The index written in the process holds its checksum also under
+  `index.skipHash` and `feature.manyFiles`, and no untracked cache; Git
+  rebuilds the cache when it next looks at the work tree.
+- An index is read without its lock, which is taken for the write alone;
+  where another process wrote the index in between, the update is made
+  again from a new read, so that its write is not lost. A lock file that
+  is there stops the writes where Git stops, `git write-tree` included.
+- `git diff --cached` in the process passes over the directories whose
+  cache of trees holds the tree compared with, as Git does, which spares
+  the comparison of their entries.
+- An entry that may be racily clean is marked by the second of its time,
+  as Git compares it, and not by the nanosecond.
+- A split index is told from its file, so that its write is refused as
+  documented; the library had joined its parts as it read them.
+
 ## [0.8.25] - 2026-12-15
 
 Commits, identities, ref listings and deletions, and the sizes of objects

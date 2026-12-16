@@ -235,6 +235,35 @@ impl Facts {
         self.found(key).flatten()
     }
 
+    /// Every value of `key`, which is spelt as a user spells it, in the
+    /// order they were read; the inner `None` is a key without a value.
+    pub(super) fn every(&self, key: &str) -> Vec<Option<&[u8]>> {
+        match canonical(key) {
+            Some(key) => self
+                .entries
+                .iter()
+                .filter(|entry| entry.key == key)
+                .map(|entry| entry.value.as_deref())
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether any variable of the subsection `subsection` of `section` is
+    /// set.
+    pub(super) fn has_subsection(&self, section: &str, subsection: &[u8]) -> bool {
+        let mut prefix = section.to_ascii_lowercase().into_bytes();
+        prefix.push(b'.');
+        prefix.extend_from_slice(subsection);
+        prefix.push(b'.');
+        self.entries.iter().any(|entry| {
+            entry
+                .key
+                .strip_prefix(prefix.as_slice())
+                .is_some_and(|name| !name.is_empty() && !name.contains(&b'.'))
+        })
+    }
+
     /// The value of `key` as text; `Err` for a name that is no key.
     pub(super) fn text(&self, key: &str) -> std::result::Result<Option<String>, String> {
         let found = self.found(key).ok_or_else(|| invalid_key(key))?;
@@ -253,6 +282,30 @@ impl Facts {
                 String::from_utf8_lossy(value.unwrap_or_default())
             )),
         }
+    }
+
+    /// The value of `key` as a number as `git_config_int` reads it, with a
+    /// unit of `k`, `m` or `g`; `Err` for a value that is none.
+    pub(super) fn integer(&self, key: &str) -> std::result::Result<Option<i64>, String> {
+        let Some(value) = self.found(key).ok_or_else(|| invalid_key(key))? else {
+            return Ok(None);
+        };
+        let text = String::from_utf8_lossy(value.unwrap_or_default()).into_owned();
+        let bad = || format!("fatal: bad numeric config value '{text}' for '{key}'");
+        let trimmed = text.trim_start();
+        let digits = trimmed
+            .char_indices()
+            .find(|(at, c)| !(c.is_ascii_digit() || (*at == 0 && (*c == '-' || *c == '+'))))
+            .map_or(trimmed.len(), |(at, _)| at);
+        let number = trimmed[..digits].parse::<i64>().map_err(|_| bad())?;
+        let factor = match trimmed[digits..].to_ascii_lowercase().as_str() {
+            "" => 1,
+            "k" => 1 << 10,
+            "m" => 1 << 20,
+            "g" => 1 << 30,
+            _ => return Err(bad()),
+        };
+        number.checked_mul(factor).map(Some).ok_or_else(bad)
     }
 
     /// The value of `key` as a path, a leading `~` expanded.
@@ -399,6 +452,16 @@ impl Facts {
         names
     }
 
+    /// Whether any `submodule.<name>.ignore` is set.
+    pub(super) fn has_submodule_ignore(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry
+                .key
+                .strip_prefix(b"submodule.")
+                .is_some_and(|rest| rest.ends_with(b".ignore") && rest.len() > b".ignore".len())
+        })
+    }
+
     /// The names of the remotes as `git remote` lists them: every
     /// `remote.<name>.<variable>` makes one, whatever the variable, but for
     /// a name that begins with `/`; in byte order, each once.
@@ -486,6 +549,37 @@ impl Facts {
             }
         };
         Ok(IgnoreSettings { fold, global })
+    }
+
+    /// The attributes file of the user, as `git` finds it: the one
+    /// `core.attributesFile` names, else `git/attributes` in the XDG
+    /// directory of configuration.
+    pub(super) fn attributes_file(
+        &self,
+        home: Option<&OsStr>,
+        xdg: Option<&OsStr>,
+    ) -> Result<Option<PathBuf>> {
+        Ok(match self.last("core.attributesfile") {
+            Some(None) => {
+                return Err(Error::message(
+                    "missing value for 'core.attributesfile' in the Git configuration",
+                ));
+            }
+            Some(Some(value)) => Some(expanded(value, home).map_err(Error::message)?)
+                .filter(|path| !path.as_os_str().is_empty()),
+            None => {
+                let joined = match (xdg.filter(|value| !value.is_empty()), home) {
+                    (Some(base), _) => Some((base, "/git/attributes")),
+                    (None, Some(base)) => Some((base, "/.config/git/attributes")),
+                    (None, None) => None,
+                };
+                joined.map(|(base, rest)| {
+                    let mut joined = base.to_owned();
+                    joined.push(rest);
+                    PathBuf::from(cleaned(joined))
+                })
+            }
+        })
     }
 }
 

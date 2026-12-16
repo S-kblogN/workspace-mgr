@@ -380,7 +380,7 @@ pub fn execute(options: &RefreshOptions) -> Result<RefreshReport> {
         Some(&format!("workspace-mgr refresh from {remote}/{branch}")),
     )?;
     let refreshed = (|| {
-        repo.run(["read-tree", "--reset", &new_oid])?;
+        repo.reset_index(&new_oid)?;
         materialize_git_paths(&repo, &new_oid, &materialized_git_paths)?;
         if !incoming_storage.is_empty() {
             report.storage.materialized = materialize_metadata(&repo, &new_oid, &incoming_storage)?;
@@ -584,21 +584,12 @@ fn ensure_shared_index_clean(repo: &GitRepo) -> Result<()> {
     {
         return Err(Error::message("shared index has unresolved merge entries"));
     }
-    let cached = repo.run_unchecked(["diff", "--cached", "--quiet"])?;
-    match cached.code {
-        0 => Ok(()),
-        1 => Err(Error::message(
+    if repo.has_staged_changes(&[])? {
+        return Err(Error::message(
             "shared index has staged changes; refresh will not discard them",
-        )),
-        _ => {
-            let detail = cached.stderr.trim();
-            Err(Error::message(if detail.is_empty() {
-                "failed to inspect shared index".to_owned()
-            } else {
-                detail.to_owned()
-            }))
-        }
+        ));
     }
+    Ok(())
 }
 
 fn file_at(repo: &GitRepo, oid: &str, path: &str) -> Result<Option<String>> {
@@ -720,7 +711,7 @@ fn rollback(
         Expected::Value(new_oid),
         Some("workspace-mgr refresh rollback"),
     )?;
-    repo.run(["read-tree", "--reset", old_oid])?;
+    repo.reset_index(old_oid)?;
     materialize_git_paths(repo, old_oid, materialized_git_paths)?;
     let mut restored = Vec::new();
     for (path, overlay) in overlays {

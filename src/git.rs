@@ -360,7 +360,7 @@ pub(crate) enum Expected<'a> {
 pub(crate) mod twin {
     /// [`super::backend_tests::alone_at`] for a test outside this module.
     pub(crate) fn alone_at(here: &str) -> bool {
-        super::backend_tests::alone_at(here)
+        super::backend_tests::alone_at(here, &[])
     }
 
     macro_rules! alone {
@@ -586,6 +586,121 @@ impl GitRepo {
             }
         }
         Ok(paths)
+    }
+
+    /// `git read-tree <tree>` into the private index file `index`: the
+    /// entries of the tree, which know nothing about the work tree, and the
+    /// tree's cache of trees. What the file held before goes.
+    pub(crate) fn read_tree_into(&self, index: &Path, tree: &str) -> Result<()> {
+        self.library(library::Purpose::Replaced)?
+            .read_tree_into(&self.root.join(index), tree)
+    }
+
+    /// `git read-tree --reset <tree>` on the index of the checkout: the
+    /// entries of the tree, those equal to the index's keeping what Git
+    /// knows about their files.
+    pub(crate) fn reset_index(&self, tree: &str) -> Result<()> {
+        self.library(library::Purpose::Replaced)?.reset_index(tree)
+    }
+
+    /// `git update-index --add --cacheinfo <mode>,<oid>,<path>` on the
+    /// private index file `index`.
+    pub(crate) fn stage_entry(
+        &self,
+        index: &Path,
+        mode: &str,
+        oid: &str,
+        path: &str,
+    ) -> Result<()> {
+        self.library(library::Purpose::Unreplaced)?.stage_entry(
+            &self.root.join(index),
+            mode,
+            oid,
+            path,
+        )
+    }
+
+    /// `git update-index --force-remove -z --stdin` of `paths` on the
+    /// private index file `index`: every stage of each path goes.
+    pub(crate) fn unstage(&self, index: &Path, paths: &[&str]) -> Result<()> {
+        self.library(library::Purpose::Unreplaced)?
+            .unstage(&self.root.join(index), paths)
+    }
+
+    /// `git write-tree` of the private index file `index`: the tree of its
+    /// entries, written with the trees below it.
+    pub(crate) fn write_tree(&self, index: &Path) -> Result<String> {
+        self.library(library::Purpose::Unreplaced)?
+            .write_tree(&self.root.join(index))
+    }
+
+    /// The paths at which the checkout's index, or the private index file
+    /// `index`, differs from the tree of `base` (of `HEAD` without one), as
+    /// `git diff --cached --name-only --no-renames -z [<base>] --
+    /// <pathspecs>` lists them; every path where no pathspec is given.
+    pub(crate) fn staged_changes(
+        &self,
+        index: Option<&Path>,
+        base: Option<&str>,
+        pathspecs: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        self.library(library::Purpose::Replaced)?
+            .staged_changes(index, base, pathspecs)
+    }
+
+    /// Whether the checkout's index differs from `HEAD` at a path
+    /// `pathspecs` select (at any path without one), which `git diff
+    /// --cached --quiet -- <pathspecs>` answers with its exit code.
+    pub(crate) fn has_staged_changes(&self, pathspecs: &[String]) -> Result<bool> {
+        Ok(!self.staged_changes(None, None, pathspecs)?.is_empty())
+    }
+
+    /// `git diff --cached --check <base>` of the private index file
+    /// `index`: an error that holds Git's report where what the index adds
+    /// to the tree of `base` has whitespace errors or conflict markers.
+    pub(crate) fn check_staged(&self, index: &Path, base: &str) -> Result<()> {
+        let report = self
+            .library(library::Purpose::Replaced)?
+            .staged_check(Some(index), base)?;
+        if report.is_empty() {
+            return Ok(());
+        }
+        Err(Error::message(format!(
+            "the staged changes add whitespace errors or conflict markers, as `git diff --check` \
+             reports them:\n{}",
+            report.trim_end()
+        )))
+    }
+
+    /// The paths the private index file `index` adds to the tree of
+    /// `base`, a renamed file not counted, as `git diff --cached
+    /// --name-only --find-renames --diff-filter=A -z <base>` lists them.
+    pub(crate) fn added_paths(&self, index: &Path, base: &str) -> Result<Vec<String>> {
+        Ok(self
+            .library(library::Purpose::Replaced)?
+            .staged_additions(Some(index), base)?
+            .iter()
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    /// `git reset -q <tree> -- <pathspecs>` on the checkout's index: the
+    /// entries the pathspecs select become the tree's.
+    pub(crate) fn reset_paths(&self, tree: &str, pathspecs: &[String]) -> Result<()> {
+        self.library(library::Purpose::Replaced)?
+            .reset_paths(None, tree, pathspecs, false)
+    }
+
+    /// `git restore --source <tree> --staged -- <pathspecs>` on the private
+    /// index file `index`, which fails for a pathspec that selects nothing.
+    pub(crate) fn restore_staged(
+        &self,
+        index: &Path,
+        tree: &str,
+        pathspecs: &[String],
+    ) -> Result<()> {
+        self.library(library::Purpose::Replaced)?
+            .reset_paths(Some(index), tree, pathspecs, true)
     }
 
     pub fn discover_for_manifest(path: &Path) -> Result<Self> {
@@ -6060,6 +6175,12 @@ mod tests {
             "\"commit-tree\"",
             "\"update-ref\"",
             "\"var\"",
+            "\"read-tree\"",
+            "\"update-index\"",
+            "\"write-tree\"",
+            "\"diff\"",
+            "\"restore\"",
+            "\"reset\"",
         ];
 
         /// The commands that read from a remote. They all stay on `git`;
@@ -6075,6 +6196,13 @@ mod tests {
                 "\"fetch\"",
                 "Self::Fetch { pointers } => (\"fetch\", pointers.clone())",
             ),
+            // What a report says is done, not Git commands.
+            (
+                "discard.rs",
+                "\"restore\"",
+                "action: \"restore\".to_owned()",
+            ),
+            ("storage.rs", "\"reset\"", "operation: \"reset\".to_owned()"),
         ];
 
         fn is_test_only(attribute: &str) -> bool {
@@ -6392,6 +6520,7 @@ mod tests {
                     "src/storage.rs:48: \"diff-tree\"",
                     "src/storage.rs:49: \"rev-list\"",
                     "src/storage.rs:50: \"log\"",
+                    "src/storage.rs:51: \"diff\"",
                     "src/storage.rs:55: \"ls-remote\"",
                     "src/storage.rs:56: \"fetch\"",
                     "src/storage.rs:60: \"fetch\"",

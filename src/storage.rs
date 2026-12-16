@@ -1420,19 +1420,7 @@ pub(crate) fn reconcile_archived_lfs_index(
 ) -> Result<()> {
     for entry in entries {
         if entry.unchanged {
-            repo.run_with_index(
-                index,
-                [
-                    "update-index",
-                    "--add",
-                    "--cacheinfo",
-                    &entry.mode,
-                    &entry.blob,
-                    &entry.path,
-                ],
-                None,
-                true,
-            )?;
+            repo.stage_entry(index, &entry.mode, &entry.blob, &entry.path)?;
         } else {
             // What `git rev-parse :<path>` names: the entry of the path at
             // stage 0.

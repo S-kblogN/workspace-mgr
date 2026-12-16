@@ -55,6 +55,14 @@ pub enum Error {
         locked: bool,
     },
 
+    /// An index file that another process wrote between the program's read
+    /// of it and its write under the lock: the write would lose what that
+    /// process wrote, and the update is made again from a new read.
+    #[error(
+        "the Git index {path} was written by another process while this command updated it; run the command again"
+    )]
+    IndexChanged { path: PathBuf },
+
     /// A child that a signal ended has no exit code, and its partial output
     /// answers nothing, so no caller may read it as a result.
     #[error("{command} did not exit normally ({status}): {detail}")]

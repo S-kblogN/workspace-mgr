@@ -142,14 +142,14 @@ fn a_publication_lists_the_work_tree_and_stages_one_private_index_once() {
         );
         // Nothing is written into the work tree, so one private index is
         // staged and checked, and its content is copied for every later
-        // step that needs the same.
+        // step that needs the same. The index is filled from the base tree,
+        // checked and written as a tree in the process.
         for (wanted, times) in [
-            (&["read-tree"][..], 1),
             (&["add"][..], 1),
-            (&["write-tree"][..], 1),
-            (&["diff", "--check"][..], 1),
             (&["status", "--ignored"][..], 1),
-            // The configuration the index holds is left as it is.
+            (&["read-tree"][..], 0),
+            (&["write-tree"][..], 0),
+            (&["diff"][..], 0),
             (&["update-index"][..], 0),
         ] {
             assert_eq!(

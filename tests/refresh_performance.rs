@@ -144,11 +144,13 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
         "diff-tree",
         "merge-base",
         "check-ignore",
+        // The index is reset and compared with its tree in the process.
+        "read-tree",
+        "reset",
+        "diff",
     ] {
         assert_eq!(count(&commands, name), 0, "{name}: {commands:?}");
     }
-    // The two comparisons of the index are `git`'s.
-    assert_eq!(count(&commands, "diff"), 2, "{commands:?}");
     println!(
         "refresh of {} paths: {} git processes",
         paths.len(),
