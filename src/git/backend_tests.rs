@@ -465,6 +465,8 @@ impl Lab {
 
         let replace = self.copy("replace");
         git(&replace, ["replace", self.id("third"), self.id("second")]);
+        // Replaced again: `third` reads as `first`.
+        git(&replace, ["replace", self.id("second"), self.id("first")]);
         shape("replace", replace);
 
         let include = self.copy("include");

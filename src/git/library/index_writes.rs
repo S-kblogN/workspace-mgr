@@ -1132,11 +1132,6 @@ impl Repo {
         Ok(id.to_hex().to_string())
     }
 
-    /// Whether the object is stored, the empty tree being built in.
-    fn stored(&self, id: gix::ObjectId) -> Result<bool> {
-        Ok(id.is_empty_tree() || self.header(id)?.is_some())
-    }
-
     fn fully_valid(&self, tree: &CacheTree) -> Result<bool> {
         let (Some(_), Some(id)) = (tree.count, tree.id) else {
             return Ok(false);

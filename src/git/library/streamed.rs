@@ -206,12 +206,14 @@ mod tests {
         assert!(repo.stream_of(absent, 6).is_none());
     }
 
-    /// A replaced blob streams its replacement, and an unreplaced read its
-    /// own content. Where the replacement is replaced again, which `git`
-    /// follows and the library's reads do not, nothing streams: the blob is
-    /// read whole, as the library reads it.
+    /// A replaced blob streams the end of its replacements, as `git` reads
+    /// it, and an unreplaced read its own content. Replacements that come
+    /// back to the blob are past what `git` follows: nothing streams.
     #[test]
     fn a_replaced_blob_streams_what_the_library_reads() {
+        if !crate::git::backend_tests::alone!() {
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let git = GitRepo::init_with_ref_files(root);
@@ -235,8 +237,13 @@ mod tests {
         assert!(read(Purpose::Unreplaced, 0) == Some(blobs[0].clone()));
 
         git.run(["replace", &ids[1], &ids[2]]).unwrap();
-        assert!(read(Purpose::Replaced, 0).is_none());
+        assert!(read(Purpose::Replaced, 0) == Some(blobs[2].clone()));
         assert!(read(Purpose::Replaced, 1) == Some(blobs[2].clone()));
+        assert!(read(Purpose::Unreplaced, 0) == Some(blobs[0].clone()));
+
+        let back = format!("refs/replace/{}", ids[2]);
+        git.run(["update-ref", &back, &ids[0]]).unwrap();
+        assert!(read(Purpose::Replaced, 0).is_none());
         assert!(read(Purpose::Unreplaced, 0) == Some(blobs[0].clone()));
     }
 

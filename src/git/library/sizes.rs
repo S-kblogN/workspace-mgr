@@ -17,11 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::super::ObjectSize;
-use super::{Lib, Repo, failed, kind_name, unsupported};
+use super::{Lib, Repo, failed, kind_name, replaced, unsupported};
 use crate::error::Result;
-
-/// How many replacements `git` follows for one object.
-const REPLACE_DEPTH: usize = 5;
 
 /// One pack as `git` keeps it in its list.
 struct Pack {
@@ -283,22 +280,6 @@ impl Repo {
         Ok(stores)
     }
 
-    /// The object `git` reads for `id`: the end of its replacements.
-    fn replaced_by(
-        &self,
-        id: gix::ObjectId,
-        replacements: &HashMap<gix::ObjectId, gix::ObjectId>,
-    ) -> Result<gix::ObjectId> {
-        let mut current = id;
-        for _ in 0..REPLACE_DEPTH {
-            match replacements.get(&current) {
-                Some(next) => current = *next,
-                None => return Ok(current),
-            }
-        }
-        failed(format!("replace depth too high for object {id}"))
-    }
-
     /// The copy of `id` that `git` finds first, which moves a pack it was
     /// found in to the front of its directory's packs; `None` for an
     /// object that is not stored.
@@ -331,21 +312,19 @@ impl Repo {
 
     /// The copy `git` reads of the object `id`, through its replacements
     /// unless the repository is read without them; `None` for an object
-    /// that is not stored, and for one whose replacement is replaced again:
-    /// `git` follows that one too, where the library's reads stop at the
-    /// first.
+    /// that is not stored, or that `git` does not read through them.
     pub(super) fn first_copy(&self, id: gix::ObjectId) -> Result<Option<Copy>> {
         let real = match self.inner.objects.ignore_replacements {
             true => id,
-            false => {
-                let replacements: HashMap<gix::ObjectId, gix::ObjectId> =
-                    self.inner.objects.store_ref().replacements().collect();
-                let real = self.replaced_by(id, &replacements)?;
-                if replacements.get(&id).is_some_and(|first| *first != real) {
-                    return Ok(None);
-                }
-                real
-            }
+            // One lookup: `replaced::follow` has the store replace an
+            // object by the end of its chain.
+            false => self
+                .inner
+                .objects
+                .store_ref()
+                .replacements()
+                .find_map(|(from, to)| (from == id).then_some(to))
+                .unwrap_or(id),
         };
         let mut stores = self.stores()?;
         Ok(match self.found(&mut stores, &real)? {
@@ -360,6 +339,8 @@ impl Repo {
     /// the empty tree as one `git` always has, of no size on disk. An
     /// object that is not stored is an error.
     pub(in crate::git) fn object_sizes(&self, oids: &[String]) -> Result<Vec<ObjectSize>> {
+        // As they are written: the repository is opened `Unreplaced` for
+        // this, which leaves the replace refs of its store as gix read them.
         let replacements: HashMap<gix::ObjectId, gix::ObjectId> =
             self.inner.objects.store_ref().replacements().collect();
         let empty_tree = gix::ObjectId::empty_tree(self.inner.object_hash());
@@ -369,7 +350,9 @@ impl Repo {
             let Some(id) = self.id(hex) else {
                 return failed(format!("invalid Git object ID {hex:?}"));
             };
-            let real = self.replaced_by(id, &replacements)?;
+            let Some(real) = replaced::end_of(id, &replacements) else {
+                return replaced::too_deep(&id);
+            };
             let size = |kind: &str, size: u64, disk_size: u64| ObjectSize {
                 oid: id.to_hex().to_string(),
                 kind: kind.to_owned(),

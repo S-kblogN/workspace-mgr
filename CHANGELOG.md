@@ -3,6 +3,24 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.30] - 2026-12-15
+
+### Fixed
+
+- A replace ref whose replacement is replaced again is followed to the end
+  of the chain, as Git follows it, by every read through replace refs:
+  the reads in the process looked up one replacement and read the object
+  it named as stored. An object whose chain goes on past the five lookups
+  Git makes, as one that comes back to itself does, is refused with Git's
+  error (`replace depth too high`), and a big blob that a chain replaces
+  is written out as it is read, as other big blobs are.
+- `git add -A` in the process and the object listing (`git rev-list
+  --objects`) look for an object as stored without its replace refs, as
+  Git does. A file whose blob was replaced by an object of another kind,
+  or by one that is not stored, could not be staged, and a listed file was
+  taken as stored where its replacement was, and as missing where its
+  replacement was missing.
+
 ## [0.8.29] - 2026-12-15
 
 ### Changed
