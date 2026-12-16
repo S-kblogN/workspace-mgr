@@ -1088,7 +1088,7 @@ fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::message(format!("path has no parent: {}", path.display())))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     use std::io::Write;
     temporary.write_all(content).at(path)?;
     temporary.flush().at(path)?;

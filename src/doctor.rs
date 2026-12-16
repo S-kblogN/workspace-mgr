@@ -42,8 +42,9 @@ impl DoctorReport {
 }
 
 pub fn inspect(path: &Path, selector: Option<&str>) -> Result<DoctorReport> {
-    // Asked before anything else needs Git, so that a missing or too old Git
-    // is a reported check instead of the failure of the first Git command.
+    // Asked first, so that a missing or too old Git is a reported check
+    // instead of the failure of the first command that reaches a remote,
+    // where Git runs.
     let located = which::which("git").ok();
     let version = located.as_ref().map(|_| {
         let cwd = if path.is_dir() { path } else { Path::new(".") };
@@ -438,17 +439,14 @@ fn retired_scopes(repo: &GitRepo, tasks: &[DoctorTask], all: bool) -> Result<Vec
             collect_retired_receipt(&receipt, &mut retired, 0)?;
         }
     }
-    let history = repo.manifest_history()?;
-    let mut records = history.split(|byte| *byte == 0);
+    // Every change to a task manifest in the history of every ref.
+    let history = repo.logged_commits(crate::git::Changed::Named(".workspace-mgr-task.toml"))?;
+    let records = history
+        .iter()
+        .flat_map(|logged| logged.changes.iter().zip(&logged.paths));
     let mut seen = BTreeSet::new();
     let mut historical = Vec::new();
-    while let Some(header) = records.next() {
-        let header = String::from_utf8_lossy(header);
-        let fields = header.split_whitespace().collect::<Vec<_>>();
-        if fields.len() != 5 || !fields[0].starts_with(':') {
-            continue;
-        }
-        let Some(path) = records.next() else { break };
+    for (change, path) in records {
         let path = std::str::from_utf8(path)
             .map_err(|_| crate::error::Error::message("historical task path is not UTF-8"))?;
         if !Path::new(path)
@@ -459,7 +457,7 @@ fn retired_scopes(repo: &GitRepo, tasks: &[DoctorTask], all: bool) -> Result<Vec
         {
             continue;
         }
-        let blob = fields[3];
+        let blob = change.new_oid.as_str();
         if blob.bytes().all(|byte| byte == b'0') || !seen.insert((blob.to_owned(), path.to_owned()))
         {
             continue;

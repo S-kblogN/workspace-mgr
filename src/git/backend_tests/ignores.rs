@@ -124,14 +124,15 @@ fn check(ground: &Ground, case: &Case, fold: bool) {
     let label = format!("{} ({}, fold {fold})", case.label, ground.format());
     // A `git` before 2.52 reads two asterisks beside other text, or more
     // than two in a row (`a**b`, `a**`, `***`), in another way, and the
-    // program refuses a file that holds them there. Below an excluded
-    // directory such a file is not read at all.
+    // program, which asks no `git` which release it is, refuses a file that
+    // holds them there. Below an excluded directory such a file is not
+    // read at all.
     let read_otherwise = case.label != "no file is read below an excluded directory"
         && case
             .files
             .iter()
             .any(|(_, bytes)| crate::git::library::odd_asterisks_line(bytes).is_some());
-    let route = match read_otherwise && !git_at_least(2, 52) {
+    let route = match read_otherwise {
         true => Expect::Unsupported,
         false => case.route,
     };

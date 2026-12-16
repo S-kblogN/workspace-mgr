@@ -267,6 +267,58 @@ pub fn document_task(task: &Path) {
     .expect("write task record");
 }
 
+/// The subcommands Git runs for: the remote, which it fetches from, lists
+/// and pushes to, and the check of its version before that.
+pub const REMOTE_SUBCOMMANDS: [&str; 4] = ["version", "fetch", "ls-remote", "push"];
+
+/// The `git` command lines the program itself started, from the trace Git
+/// wrote for them into `trace` (`GIT_TRACE2_EVENT`), which is missing where
+/// it started none. A process Git started for one of them is not among
+/// them: its session names that of its parent first.
+pub fn git_started(trace: &Path) -> Vec<Vec<String>> {
+    let Ok(text) = std::fs::read_to_string(trace) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "start")
+        .filter(|event| !event["sid"].as_str().unwrap_or_default().contains('/'))
+        .map(|event| {
+            event["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|arg| arg.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The subcommand of a `git` command line: the first argument that is
+/// neither an option nor the value of `-C` or `-c`.
+pub fn git_subcommand(argv: &[String]) -> &str {
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-C" | "-c" => drop(args.next()),
+            option if option.starts_with('-') => {}
+            name => return name,
+        }
+    }
+    ""
+}
+
+/// Fails unless every `git` command line of `commands` is one the remote
+/// is the reason for.
+pub fn assert_remote_only(label: &str, commands: &[Vec<String>]) {
+    for argv in commands {
+        assert!(
+            REMOTE_SUBCOMMANDS.contains(&git_subcommand(argv)),
+            "{label} started a local `git` process {argv:?}: {commands:?}"
+        );
+    }
+}
+
 pub fn json(output: &Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(

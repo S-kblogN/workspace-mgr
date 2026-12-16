@@ -486,10 +486,15 @@ fn doctor_refuses_orphan_storage_metadata_without_s3_and_preserves_task_isolatio
 }
 
 #[cfg(unix)]
+/// A Git older than the minimum is the one reported check of `doctor`, is
+/// refused by `setup`, and is refused with the same clear error before a
+/// command uses it to reach the remote. Nothing asks it to work: the
+/// repository is read in the process.
 #[test]
 fn a_git_older_than_the_minimum_is_one_reported_check_and_one_clear_error() {
     use std::os::unix::fs::PermissionsExt;
 
+    let fixture = managed_fixture();
     let temp = tempfile::tempdir().unwrap();
     let tools = temp.path().join("tools");
     std::fs::create_dir(&tools).unwrap();
@@ -522,6 +527,13 @@ fn a_git_older_than_the_minimum_is_one_reported_check_and_one_clear_error() {
     );
 
     let output = workspace_env_unchecked(temp.path(), ["setup"], &[("PATH", path)]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(refusal), "{stderr}");
+    assert!(stderr.contains("Upgrade Git and retry."), "{stderr}");
+
+    // A command that reaches the remote checks the version first.
+    let output = workspace_env_unchecked(&fixture.seed, ["refresh"], &[("PATH", path)]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(refusal), "{stderr}");

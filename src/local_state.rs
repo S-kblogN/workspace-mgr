@@ -184,7 +184,7 @@ pub fn migrate(repo: &GitRepo, destination: &Path) -> Result<Vec<File>> {
     }
     if aliases != previous_aliases {
         let path = destination.join(MANIFEST_ALIASES);
-        let mut temporary = tempfile::NamedTempFile::new_in(destination).at(destination)?;
+        let mut temporary = crate::git::TemporaryFile::new_in(destination).at(destination)?;
         serde_json::to_writer(&mut temporary, &aliases).map_err(|error| {
             Error::message(format!("failed to encode legacy manifest paths: {error}"))
         })?;
@@ -371,7 +371,7 @@ fn move_file(source: &Path, target: &Path) -> Result<()> {
             ));
         } else if fs::hard_link(source, target).is_err() {
             // Separate Git directories may be on a different filesystem.
-            let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+            let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
             fs::copy(source, temporary.path()).at(source)?;
             temporary.flush().at(target)?;
             temporary.as_file().sync_all().at(target)?;

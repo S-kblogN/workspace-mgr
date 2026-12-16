@@ -699,7 +699,7 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::message("task manifest has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     temporary.write_all(contents.as_bytes()).at(path)?;
     if let Ok(metadata) = fs::metadata(path) {
         temporary

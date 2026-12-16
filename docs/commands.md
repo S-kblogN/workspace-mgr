@@ -1472,10 +1472,11 @@ global excludes, so a carried repository or task rule that also matches is the
 reported source and does not trigger the refusal. An ignore file this
 publication itself adds already counts as carried.
 
-`git status --ignored` collapses a directory whose every entry is ignored into
-a single entry, which a file-level rule such as `*.log` does not itself match.
-Those directories, and only those, are re-listed with `--ignored=matching` so
-the individual files resolve to their rule; a directory a directory rule already
+The listing of ignored files, made in the process as `git status --ignored`
+makes it, collapses a directory whose every entry is ignored into a single
+entry, which a file-level rule such as `*.log` does not itself match. Those
+directories, and only those, are listed again as `--ignored=matching` lists
+them, so the individual files resolve to their rule; a directory a directory rule already
 covers stays collapsed and is never walked. The same rule applies to an
 infrastructure task over its declared scopes.
 

@@ -24,17 +24,20 @@ mod checkout;
 #[cfg(test)]
 pub(in crate::git) use attributes::Value;
 pub(crate) use status::{IgnoredFiles, StatusRequest, UntrackedFiles};
+pub(crate) use temporary::{TemporaryFile, TemporaryPath, remove_temporary_files_on_termination};
 pub(in crate::git) use walk::Untracked;
 mod adding;
 mod commits;
 mod filters;
 mod index_writes;
+mod log;
 mod pathspec;
 mod ref_listing;
 mod renames;
 mod sizes;
 mod staged;
 mod status;
+mod temporary;
 mod walk;
 mod whitespace;
 mod worktrees;
@@ -879,6 +882,13 @@ fn entry_text(kind: EntryKind) -> (&'static str, &'static str) {
     }
 }
 
+/// A literal path without the slashes at its end, and whether it had any:
+/// then it selects a directory or a submodule only.
+fn literal_path(path: &str) -> (&str, bool) {
+    let core = path.trim_end_matches('/');
+    (core, core.len() < path.len())
+}
+
 /// Whether a path names an entry as it stands: no component is empty, `.`
 /// or `..`. No tree has an entry at another path.
 fn clean_path(path: &str) -> bool {
@@ -1289,29 +1299,67 @@ type Changed<'a> = super::Changed<'a>;
 
 /// The comparisons of one call, each tree parsed once. It walks two trees
 /// as `git diff-tree -r` does: in the order of their entries, into every
-/// directory that differs or that only one side has, and never into a
-/// submodule or a blob.
+/// directory that differs or that only one side has and that may hold a
+/// kept path, and never into a submodule or a blob.
 struct Comparison<'a> {
     repo: &'a Repo,
-    keep: Changed<'a>,
+    keep: Keep,
     trees: HashMap<gix::ObjectId, Rc<Vec<Entry>>>,
+    /// The entries of the trees kept, which are let go of all at once past
+    /// [`KEPT_ENTRIES`].
+    kept_entries: usize,
     zero: String,
     records: Vec<super::TreeChange>,
+    /// The path of each record as stored, which the record gives lossily.
+    paths: Vec<Vec<u8>>,
+    /// Stops at the first record, as `git` stops when it only asks whether
+    /// two trees differ.
+    quick: bool,
+}
+
+/// The entries of trees a [`Comparison`] keeps at most: a walk of a long
+/// history compares each commit with the one before, so the trees of a
+/// few commits are what it reads again.
+const KEPT_ENTRIES: usize = 1 << 18;
+
+/// What a [`Comparison`] keeps: [`Changed`] with its texts as `git` reads
+/// them from its command line, composed under `core.precomposeUnicode`.
+#[derive(Debug)]
+enum Keep {
+    All,
+    Ending(Vec<String>),
+    Named(String),
+    Literal(String),
 }
 
 impl<'a> Comparison<'a> {
     /// `keep` is matched as text. A word with a character that `git`
     /// reads as a pattern or as pathspec magic is refused: what it would
     /// select is not what the text says.
-    fn new(repo: &'a Repo, keep: Changed<'a>) -> Result<Self> {
+    fn new(repo: &'a Repo, keep: Changed<'_>) -> Result<Self> {
         let word = |text: &str| {
             !text.is_empty() && !text.starts_with(':') && !text.contains(['*', '?', '[', '\\', '/'])
         };
-        let plain = match keep {
-            Changed::All => true,
-            Changed::Ending(suffixes) => suffixes.iter().all(|suffix| word(suffix)),
+        let one = |text: &str| -> Result<String> {
+            Ok(repo.arguments(&[text])?.pop().expect("one argument"))
+        };
+        let keep = match keep {
+            Changed::All => Keep::All,
+            Changed::Ending(suffixes) => Keep::Ending(repo.arguments(suffixes)?),
+            Changed::Named(name) => Keep::Named(one(name)?),
+            Changed::Literal(path) => Keep::Literal(one(path)?),
+        };
+        let plain = match &keep {
+            Keep::All => true,
+            Keep::Ending(suffixes) => suffixes.iter().all(|suffix| word(suffix)),
             // `git` reads a dot or two of them as a directory.
-            Changed::Named(name) => word(name) && !matches!(name, "." | ".."),
+            Keep::Named(name) => word(name) && !matches!(name.as_str(), "." | ".."),
+            // `git` makes a path of a pathspec before it reads it literally;
+            // a slash at its end is kept.
+            Keep::Literal(path) => {
+                let (core, _) = literal_path(path);
+                !core.is_empty() && clean_path(core)
+            }
         };
         if !plain {
             return failed(format!("unsupported selection of changed paths: {keep:?}"));
@@ -1320,35 +1368,68 @@ impl<'a> Comparison<'a> {
             repo,
             keep,
             trees: HashMap::new(),
+            kept_entries: 0,
             zero: "0".repeat(repo.hex_length()),
             records: Vec::new(),
+            paths: Vec::new(),
+            quick: false,
         })
     }
 
-    /// Whether `git` selects the path of a file with the pathspecs that
-    /// `keep` stands for. A directory whose own name is the pattern is
-    /// matched as a prefix, with all that is below it.
-    fn keeps(&self, path: &[u8]) -> bool {
+    /// Whether a directory, given with its slash, may hold a path `keep`
+    /// selects: `git` reads no other.
+    fn descends(&self, directory: &[u8]) -> bool {
+        match &self.keep {
+            Keep::Literal(path) => {
+                let path = [literal_path(path).0.as_bytes(), b"/"].concat();
+                path.starts_with(directory) || directory.starts_with(&path)
+            }
+            Keep::All | Keep::Ending(_) | Keep::Named(_) => true,
+        }
+    }
+
+    /// The records and their paths as stored, taken.
+    fn taken(&mut self) -> (Vec<super::TreeChange>, Vec<Vec<u8>>) {
+        (
+            std::mem::take(&mut self.records),
+            std::mem::take(&mut self.paths),
+        )
+    }
+
+    /// Whether `git` selects the path of a file of the kind given with the
+    /// pathspecs that `keep` stands for. A directory whose own name is the
+    /// pattern is matched as a prefix, with all that is below it.
+    fn keeps(&self, path: &[u8], kind: EntryKind) -> bool {
         let below = |path: &[u8], stars: &[u8], name: &[u8]| {
             path.strip_prefix(stars)
                 .and_then(|rest| rest.strip_prefix(name))
                 .is_some_and(|rest| rest.starts_with(b"/"))
         };
-        match self.keep {
-            Changed::All => true,
-            Changed::Ending(suffixes) => {
+        match &self.keep {
+            Keep::All => true,
+            Keep::Ending(suffixes) => {
                 suffixes.is_empty()
                     || suffixes.iter().any(|suffix| {
                         path.ends_with(suffix.as_bytes()) || below(path, b"*", suffix.as_bytes())
                     })
             }
-            Changed::Named(name) => {
+            Keep::Named(name) => {
                 let name = name.as_bytes();
                 path == name
                     || path
                         .strip_suffix(name)
                         .is_some_and(|before| before.ends_with(b"/"))
                     || below(path, b"**/", name)
+            }
+            // A path with a slash at its end selects no file of its own
+            // path but a submodule.
+            Keep::Literal(kept) => {
+                let (core, directory) = literal_path(kept);
+                match path.strip_prefix(core.as_bytes()) {
+                    Some([]) => !directory || kind == EntryKind::Commit,
+                    Some(rest) => rest.starts_with(b"/"),
+                    None => false,
+                }
             }
         }
     }
@@ -1361,6 +1442,11 @@ impl<'a> Comparison<'a> {
             return Ok(Rc::clone(entries));
         }
         let entries = Rc::new(self.repo.tree(tree)?);
+        if self.kept_entries + entries.len() > KEPT_ENTRIES {
+            self.trees.clear();
+            self.kept_entries = 0;
+        }
+        self.kept_entries += entries.len();
         self.trees.insert(tree, Rc::clone(&entries));
         Ok(entries)
     }
@@ -1371,6 +1457,7 @@ impl<'a> Comparison<'a> {
             None => ("000000", self.zero.clone()),
         };
         let ((old_mode, old_oid), (new_mode, new_oid)) = (side(old), side(new));
+        self.paths.push(path.to_vec());
         self.records.push(super::TreeChange {
             old_mode: old_mode.to_owned(),
             new_mode: new_mode.to_owned(),
@@ -1397,8 +1484,10 @@ impl<'a> Comparison<'a> {
                 true => (None, Some(entry.id)),
                 false => (Some(entry.id), None),
             };
-            self.compare(old, new, path, depth + 1)?;
-        } else if self.keeps(path) {
+            if self.descends(path) {
+                self.compare(old, new, path, depth + 1)?;
+            }
+        } else if self.keeps(path, entry.kind) {
             match added {
                 true => self.record(None, Some(entry), 'A', path),
                 false => self.record(Some(entry), None, 'D', path),
@@ -1421,6 +1510,9 @@ impl<'a> Comparison<'a> {
         let (before, after) = (self.entries(old)?, self.entries(new)?);
         let (mut left, mut right) = (before.iter().peekable(), after.iter().peekable());
         loop {
+            if self.quick && !self.records.is_empty() {
+                return Ok(());
+            }
             let order = match (left.peek(), right.peek()) {
                 (None, None) => return Ok(()),
                 (Some(_), None) => std::cmp::Ordering::Less,
@@ -1445,11 +1537,21 @@ impl<'a> Comparison<'a> {
                     path.extend_from_slice(&one.name);
                     if one.kind == EntryKind::Tree {
                         path.push(b'/');
-                        self.compare(Some(one.id), Some(other.id), path, depth + 1)?;
-                    } else if self.keeps(path) {
-                        let (from, to) = (entry_text(one.kind).0, entry_text(other.kind).0);
-                        let status = if from[..3] == to[..3] { 'M' } else { 'T' };
-                        self.record(Some(one), Some(other), status, path);
+                        if self.descends(path) {
+                            self.compare(Some(one.id), Some(other.id), path, depth + 1)?;
+                        }
+                    } else {
+                        // `git` selects the entries of each side alone.
+                        match (self.keeps(path, one.kind), self.keeps(path, other.kind)) {
+                            (true, true) => {
+                                let (from, to) = (entry_text(one.kind).0, entry_text(other.kind).0);
+                                let status = if from[..3] == to[..3] { 'M' } else { 'T' };
+                                self.record(Some(one), Some(other), status, path);
+                            }
+                            (true, false) => self.record(Some(one), None, 'D', path),
+                            (false, true) => self.record(None, Some(other), 'A', path),
+                            (false, false) => {}
+                        }
                     }
                     path.truncate(start);
                 }
@@ -1476,6 +1578,74 @@ impl Repo {
         keep: Changed<'_>,
     ) -> Result<Vec<super::TreeChange>> {
         self.compared(old, new, keep)
+    }
+
+    /// What `git diff --name-only <old> <new>` prints: the path of each
+    /// change a line, in Git's order once renames (and with
+    /// `diff.renames=copies` copies) are detected, quoted as `core.quotePath`
+    /// says. A rename is listed by its new path alone.
+    pub(super) fn changed_path_lines(&self, old: &str, new: &str) -> Result<Vec<u8>> {
+        use renames::{Pair, Spec};
+        if self.facts().bytes("diff.orderFile").is_some() {
+            return unsupported("diff.orderFile, which orders what `git diff` lists");
+        }
+        let (old, new) = (self.root_tree(old)?, self.root_tree(new)?);
+        let mut comparison = Comparison::new(self, Changed::All)?;
+        comparison.compare(Some(old), Some(new), &mut Vec::new(), 0)?;
+        let (records, paths) = comparison.taken();
+        let side = |mode: &str, id: &str, path: &[u8]| -> Result<Option<Spec>> {
+            if mode == "000000" {
+                return Ok(None);
+            }
+            let mode = u32::from_str_radix(mode, 8)
+                .map_err(|error| Error::message(format!("odd mode {mode}: {error}")))?;
+            let id = gix::ObjectId::from_hex(id.as_bytes())
+                .map_err(|error| Error::message(format!("odd id {id}: {error}")))?;
+            Ok(Some(Spec {
+                path: path.to_vec(),
+                mode,
+                id,
+            }))
+        };
+        let mut pairs = Vec::new();
+        for (record, path) in records.iter().zip(paths) {
+            pairs.push(Pair {
+                one: side(&record.old_mode, &record.old_oid, &path)?,
+                two: side(&record.new_mode, &record.new_oid, &path)?,
+                path,
+                unmerged: false,
+            });
+        }
+        let gitlink = |side: &Option<Spec>| {
+            side.as_ref()
+                .is_some_and(|side| side.mode == index_writes::MODE_GITLINK)
+        };
+        let submodule = pairs
+            .iter()
+            .any(|pair| gitlink(&pair.one) || gitlink(&pair.two));
+        if submodule {
+            self.refuse_submodule_settings(&self.index_path())?;
+        }
+        let pairs = match self.rename_settings(false)? {
+            Some(settings) => {
+                // `git` reads no index here, and so the attributes of the
+                // work tree alone, unless a change of a submodule made it
+                // read the index for the settings of submodules.
+                let mut blobs = match submodule {
+                    true => staged::Blobs::new(self, self.index_path()),
+                    false => staged::Blobs::of_trees(self),
+                };
+                renames::detected(pairs, &settings, &mut blobs)?
+            }
+            None => pairs,
+        };
+        let fully = status::last_boolean(self, "core.quotePath", true)?;
+        let mut lines = Vec::new();
+        for pair in pairs {
+            lines.extend(status::quoted_path(&pair.path, fully, false));
+            lines.push(b'\n');
+        }
+        Ok(lines)
     }
 
     /// The paths of `git diff --name-only --no-renames <old> <new> --`,
@@ -2008,16 +2178,24 @@ impl Repo {
     ) -> Result<Vec<(String, Vec<super::TreeChange>)>> {
         let mut comparison = Comparison::new(self, keep)?;
         self.history_as_stored()?;
+        if self.follows(keep)? {
+            return unsupported(
+                "log.follow, with which `git log` follows the renames of the one path it is \
+                 given",
+            );
+        }
+        // A commit without parents shows no records where this is false.
+        let show_root = status::last_boolean(self, "log.showRoot", true)?;
         let (tip, base) = (self.commit(tip)?, self.commit(base)?);
         let mut compare = |old: Option<gix::ObjectId>, new: gix::ObjectId| {
             comparison.compare(old, Some(new), &mut Vec::new(), 0)?;
-            Ok::<_, Error>(std::mem::take(&mut comparison.records))
+            Ok::<_, Error>(comparison.taken().0)
         };
         // Without paths `git` shows every commit of the range.
         let pruned = match keep {
             Changed::All => false,
             Changed::Ending(suffixes) => !suffixes.is_empty(),
-            Changed::Named(_) => true,
+            Changed::Named(_) | Changed::Literal(_) => true,
         };
         let mut same: HashSet<gix::ObjectId> = HashSet::new();
         let mut merges: HashMap<gix::ObjectId, Vec<bool>> = HashMap::new();
@@ -2086,6 +2264,7 @@ impl Repo {
             }
             let records = match (range.parents(&commit), changes.remove(&commit)) {
                 ([_, _, ..], _) => Vec::new(),
+                ([], _) if !show_root => Vec::new(),
                 (_, Some(records)) => records,
                 (parents, None) => {
                     let old = match parents.first() {
@@ -2095,11 +2274,20 @@ impl Repo {
                     compare(old, range.tree(&commit)?)?
                 }
             };
+            if records.iter().any(of_submodule) {
+                self.refuse_submodule_settings(&self.index_path())?;
+            }
             groups.push((commit.to_hex().to_string(), records));
         }
         groups.reverse();
         Ok(groups)
     }
+}
+
+/// Whether a record `git` prints is of a submodule on either side, which
+/// its settings may tell `git` to leave out.
+fn of_submodule(record: &super::TreeChange) -> bool {
+    record.old_mode == "160000" || record.new_mode == "160000"
 }
 
 impl Repo {
@@ -2601,7 +2789,9 @@ impl Repo {
         let Some(file) = self.read_index(&path)? else {
             return Ok(Vec::new());
         };
-        let mut search = pathspec_search(&self.root, pathspecs, literal)?;
+        // Composed as `git ls-files` reads its command line.
+        let pathspecs = self.arguments(pathspecs)?;
+        let mut search = pathspec_search(&self.root, &pathspecs, literal)?;
         let mut selected = |path: &[u8], is_dir: bool| match search.as_mut() {
             None => true,
             Some(search) => search
@@ -2929,14 +3119,9 @@ fn pattern_refusal(core: &[u8], fold: bool) -> Option<&'static str> {
     folded_line_refusal(core)
 }
 
-/// The first release of `git` that reads two asterisks beside other text
-/// as the library does.
-pub(super) const ASTERISKS_ALIKE: (u32, u32, u32) = (2, 52, 0);
-
 /// Whether `core`, a pattern without its `!`, has two asterisks beside
-/// other text, or more than two in a row, which `git` before
-/// [`ASTERISKS_ALIKE`] reads in another way than later versions and the
-/// library do.
+/// other text, or more than two in a row, which `git` before 2.52 reads
+/// in another way than later versions and the library do.
 fn odd_asterisks(core: &[u8]) -> bool {
     let mut at = 0;
     while at < core.len() {
@@ -2956,7 +3141,7 @@ fn odd_asterisks(core: &[u8]) -> bool {
 }
 
 /// The first line of an ignore file with a pattern [`odd_asterisks`]
-/// holds; only a `git` older than [`ASTERISKS_ALIKE`] reads it otherwise.
+/// holds; only a `git` older than 2.52 reads it otherwise.
 pub(super) fn odd_asterisks_line(bytes: &[u8]) -> Option<usize> {
     ignore_lines(bytes)
         .position(|(line, _)| {
@@ -3163,17 +3348,11 @@ impl IgnoreFile {
                 None => unsupported(format!("the ignore file {shown} has {reason}")),
             };
         }
+        // Which Git reads the file is not asked: no `git` runs for it.
         if let Some(line) = odd_asterisks_line(&bytes) {
-            // Only then is `git` asked for its version, once in a process.
-            let directory = file.parent().unwrap_or(Path::new("."));
-            let version = crate::process::git_version(directory)?;
-            if version < ASTERISKS_ALIKE {
-                return unsupported(format!(
-                    "line {line} of the ignore file {shown} holds {ASTERISKS}, and this Git \
-                     is {}",
-                    crate::process::git_version_text(version)
-                ));
-            }
+            return unsupported(format!(
+                "line {line} of the ignore file {shown} holds {ASTERISKS}"
+            ));
         }
         let parse = gix_ignore::search::Ignore {
             support_precious: false,

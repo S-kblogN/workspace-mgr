@@ -1515,7 +1515,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> Result<(
         .parent()
         .ok_or_else(|| Error::message("manage output has no parent"))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

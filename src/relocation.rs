@@ -188,7 +188,7 @@ impl ReferenceSnapshot {
             return Ok(());
         }
         let parent = path.parent().expect("reference parent");
-        let mut file = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+        let mut file = crate::git::TemporaryFile::new_in(parent).at(parent)?;
         file.write_all(contents).at(path)?;
         #[cfg(unix)]
         if let Some(mode) = self.unix_mode {

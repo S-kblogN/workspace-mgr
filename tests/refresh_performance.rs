@@ -9,34 +9,8 @@ fn managed_fixture() -> GitFixture {
     fixture
 }
 
-/// The arguments of every `git` process a command started, from the trace
-/// Git writes for it.
-fn started(trace: &std::path::Path) -> Vec<Vec<String>> {
-    std::fs::read_to_string(trace)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == "start")
-        .map(|event| {
-            event["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|arg| arg.as_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-fn count(commands: &[Vec<String>], name: &str) -> usize {
-    commands
-        .iter()
-        .filter(|argv| argv.iter().any(|arg| arg == name))
-        .count()
-}
-
 /// Refreshes the checkout and gives what the command printed and the `git`
-/// processes it started. No `GIT_` variable and no configuration of
+/// processes it started itself. No `GIT_` variable and no configuration of
 /// whoever runs the tests reaches the command.
 fn refresh_traced(checkout: &std::path::Path) -> (serde_json::Value, Vec<Vec<String>>) {
     refresh_traced_as(checkout, "")
@@ -75,11 +49,11 @@ fn refresh_traced_as(
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    (json(&output), started(&trace))
+    (json(&output), git_started(&trace))
 }
 
 #[test]
-fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
+fn refresh_of_many_literal_paths_keeps_overlays_and_runs_git_for_the_remote_alone() {
     let fixture = managed_fixture();
     let mut paths = (0..1_200)
         .map(|index| format!("{}-{index:04}.txt", "long-name-".repeat(10)))
@@ -123,30 +97,14 @@ fn refresh_batches_large_literal_path_sets_and_keeps_overlays() {
             .stdout
             .is_empty()
     );
-    // The files are hashed and written, what is read from trees, objects,
-    // refs and the configuration, the move of the branch and the names of
-    // the changed paths start no `git` process: they are answered
-    // in-process.
-    for name in [
-        "hash-object",
-        "checkout-index",
-        "ls-files",
-        "status",
-        "ls-tree",
-        "cat-file",
-        "rev-parse",
-        "config",
-        "update-ref",
-        "diff-tree",
-        "merge-base",
-        "check-ignore",
-        // The index is reset and compared with its tree in the process.
-        "read-tree",
-        "reset",
-        "diff",
-    ] {
-        assert_eq!(count(&commands, name), 0, "{name}: {commands:?}");
-    }
+    // The files are hashed and written, the index is reset and compared
+    // with its tree, and refs, objects and the configuration are read in
+    // the process: `git` runs to fetch alone.
+    assert_remote_only("refresh", &commands);
+    assert!(
+        commands.iter().any(|argv| git_subcommand(argv) == "fetch"),
+        "{commands:?}"
+    );
     println!(
         "refresh of {} paths: {} git processes",
         paths.len(),
@@ -318,7 +276,6 @@ fn refresh_reads_a_configuration_with_includes_in_process() {
 
         let (refreshed, commands) = refresh_traced_as(&fixture.shared, settings);
         assert_eq!(refreshed["status"], "updated");
-        assert_eq!(count(&commands, "config"), 0, "{settings}: {commands:?}");
-        assert_eq!(count(&commands, "remote"), 0, "{settings}: {commands:?}");
+        assert_remote_only(settings, &commands);
     }
 }

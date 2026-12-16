@@ -12,41 +12,10 @@ fn managed_fixture() -> GitFixture {
     fixture
 }
 
-/// The arguments of every `git` process a command started, from the trace
-/// Git writes for it.
-fn started(trace: &Path) -> Vec<Vec<String>> {
-    std::fs::read_to_string(trace)
-        .unwrap()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["event"] == "start")
-        .map(|event| {
-            event["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|arg| arg.as_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// How many of `commands` carry every argument of `wanted`.
-fn count(commands: &[Vec<String>], wanted: &[&str]) -> usize {
-    commands
-        .iter()
-        .filter(|argv| {
-            wanted
-                .iter()
-                .all(|arg| argv.iter().any(|given| given == arg))
-        })
-        .count()
-}
-
 /// Runs the command in `cwd` and gives what it printed and the `git`
-/// processes it started, traced into `trace` outside the work tree. No
-/// `GIT_` variable and no configuration of whoever runs the tests reaches
-/// the command.
+/// processes it started itself, traced into `trace` outside the work tree.
+/// No `GIT_` variable and no configuration of whoever runs the tests
+/// reaches the command.
 fn traced(cwd: &Path, args: &[&str], trace: &Path) -> (serde_json::Value, Vec<Vec<String>>) {
     let home = trace.with_extension("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -71,11 +40,11 @@ fn traced(cwd: &Path, args: &[&str], trace: &Path) -> (serde_json::Value, Vec<Ve
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    (json(&output), started(trace))
+    (json(&output), git_started(trace))
 }
 
 #[test]
-fn a_publication_lists_the_work_tree_and_stages_one_private_index_once() {
+fn a_publication_starts_git_for_the_remote_alone() {
     let fixture = managed_fixture();
     workspace(
         &fixture.shared,
@@ -133,24 +102,64 @@ fn a_publication_lists_the_work_tree_and_stages_one_private_index_once() {
         );
     }
     // The work tree is listed, staged into a private index, checked and
-    // written as a tree in the process: nothing is written into the work
-    // tree and no local step starts `git`.
-    for (command, commands) in [("plan", &planning), ("publish", &publishing)] {
-        for (wanted, times) in [
-            (&["ls-files"][..], 0),
-            (&["add"][..], 0),
-            (&["status"][..], 0),
-            (&["hash-object"][..], 0),
-            (&["read-tree"][..], 0),
-            (&["write-tree"][..], 0),
-            (&["diff"][..], 0),
-            (&["update-index"][..], 0),
-        ] {
-            assert_eq!(
-                count(commands, wanted),
-                times,
-                "{command}, {wanted:?}: {commands:?}"
-            );
-        }
+    // written as a tree in the process: `git` runs to fetch, list and push
+    // alone.
+    for (command, commands, pushes) in [("plan", &planning, 0), ("publish", &publishing, 1)] {
+        assert_remote_only(command, commands);
+        let started = |name: &str| {
+            let named = commands.iter().filter(|argv| git_subcommand(argv) == name);
+            named.count()
+        };
+        assert!(started("ls-remote") >= 1, "{command}: {commands:?}");
+        assert_eq!(started("push"), pushes, "{command}: {commands:?}");
+    }
+}
+
+/// Commands that read and change local state alone start no `git`
+/// process, but for `doctor`, which asks for Git's version alone.
+#[test]
+fn local_commands_start_no_git() {
+    let fixture = managed_fixture();
+    workspace(
+        &fixture.shared,
+        [
+            "task",
+            "create",
+            "local",
+            "--title",
+            "Local",
+            "--purpose",
+            "Read local state without Git.",
+            "--timestamp",
+            "20260829-170400",
+        ],
+    );
+    let task = fixture.shared.join("20260829-170400-local");
+    document_task(&task);
+    std::fs::write(task.join("notes.txt"), "notes\n").unwrap();
+    for (index, args) in [
+        &["instructions", "--repo", "."][..],
+        &["config", "show"],
+        &["doctor"],
+        &["task", "list"],
+        &["task", "show", "20260829-170400-local"],
+        &["task", "status"],
+        &["storage", "status"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let trace = fixture.root.join(format!("local-{index}.trace.jsonl"));
+        let (_, commands) = traced(&task, args, &trace);
+        let asked = commands.iter().map(|argv| git_subcommand(argv));
+        let expected: &[&str] = match args {
+            ["doctor"] => &["version"],
+            _ => &[],
+        };
+        assert_eq!(
+            asked.collect::<Vec<_>>(),
+            expected,
+            "{args:?}: {commands:?}"
+        );
     }
 }

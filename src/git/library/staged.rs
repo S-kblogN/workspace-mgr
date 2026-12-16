@@ -47,7 +47,9 @@ pub(super) fn basename_factor() -> Result<i64> {
 /// the text `git` shows for a submodule.
 pub(super) struct Blobs<'r> {
     repo: &'r Repo,
-    index: PathBuf,
+    /// The index file whose attributes count, none for a comparison of two
+    /// commits, for which `git` does not read the index.
+    index: Option<PathBuf>,
     attributes: Option<Attributes<'r>>,
 }
 
@@ -57,14 +59,23 @@ impl<'r> Blobs<'r> {
     pub(super) fn new(repo: &'r Repo, index: PathBuf) -> Self {
         Blobs {
             repo,
-            index,
+            index: Some(index),
+            attributes: None,
+        }
+    }
+
+    /// The blobs of `repo`, with the attributes of the work tree alone.
+    pub(super) fn of_trees(repo: &'r Repo) -> Self {
+        Blobs {
+            repo,
+            index: None,
             attributes: None,
         }
     }
 
     fn attributes(&mut self) -> Result<&mut Attributes<'r>> {
         if self.attributes.is_none() {
-            self.attributes = Some(self.repo.attributes(&self.index)?);
+            self.attributes = Some(self.repo.attributes_from(self.index.as_deref())?);
         }
         Ok(self.attributes.as_mut().expect("set above"))
     }
@@ -240,7 +251,7 @@ impl Repo {
             .iter()
             .any(|pair| gitlink(&pair.one) || gitlink(&pair.two))
         {
-            self.refuse_submodule_settings()?;
+            self.refuse_submodule_settings(index)?;
         }
         Ok(pairs)
     }
@@ -328,19 +339,50 @@ impl Repo {
     }
 
     /// Refuses the settings by which `git diff` may leave out a change of a
-    /// submodule (`ignore`), which the comparison here does not read.
-    pub(super) fn refuse_submodule_settings(&self) -> Result<()> {
+    /// submodule (`ignore`), which the comparison here does not read:
+    /// `diff.ignoreSubmodules`, a `submodule.<name>.ignore` setting, and a
+    /// .gitmodules file, which `git` reads from the work tree, else from
+    /// the index at `index`, else from the tree of `HEAD`.
+    pub(super) fn refuse_submodule_settings(&self, index: &Path) -> Result<()> {
         let facts = self.facts();
         let configured =
             facts.bytes("diff.ignoreSubmodules").is_some() || facts.has_submodule_ignore();
-        let listed = self.root.join(".gitmodules");
-        if configured || listed.symlink_metadata().is_ok() {
+        if configured || self.lists_submodules(index)? {
             return unsupported(
                 "a change of a submodule where `diff.ignoreSubmodules`, a `submodule.<name>.ignore` \
                  setting or a .gitmodules file may tell `git diff` to leave it out",
             );
         }
         Ok(())
+    }
+
+    /// Whether `git` finds a .gitmodules file to read: in the work tree,
+    /// else in the index at `index`, else in the tree of `HEAD`. A `HEAD`
+    /// whose tree cannot be read has none, as `git` then reads none.
+    fn lists_submodules(&self, index: &Path) -> Result<bool> {
+        const LISTED: &[u8] = b".gitmodules";
+        if self.root.join(".gitmodules").symlink_metadata().is_ok() {
+            return Ok(true);
+        }
+        if let Some(file) = self.read_index(index)? {
+            let indexed = file.entries().iter().any(|entry| {
+                let path: &[u8] = entry.path(&file);
+                path == LISTED
+            });
+            if indexed {
+                return Ok(true);
+            }
+        }
+        let Ok(Some(_)) = self.resolve("HEAD") else {
+            return Ok(false);
+        };
+        let Ok(head) = self.root_tree("HEAD") else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.lookup().entry(head, ".gitmodules"),
+            Ok(Some(_))
+        ))
     }
 
     /// The paths at which the index file at `index` (or the checkout's)
@@ -365,7 +407,7 @@ impl Repo {
     /// How `git diff` detects renames: `None` where it does not. `forced`
     /// is `--find-renames`, which detects renames and not copies whatever
     /// `diff.renames` says.
-    fn rename_settings(&self, forced: bool) -> Result<Option<renames::Settings>> {
+    pub(super) fn rename_settings(&self, forced: bool) -> Result<Option<renames::Settings>> {
         let facts = self.facts();
         let mut copies = false;
         if !forced {
@@ -412,11 +454,7 @@ impl Repo {
         let index = self.index_file(index);
         let pairs = self.staged_pairs(&index, Some(base), &[])?;
         let settings = self.rename_settings(true)?.expect("renames are asked for");
-        let mut blobs = Blobs {
-            repo: self,
-            index,
-            attributes: None,
-        };
+        let mut blobs = Blobs::new(self, index);
         let pairs = renames::detected(pairs, &settings, &mut blobs)?;
         Ok(pairs
             .into_iter()
@@ -432,11 +470,7 @@ impl Repo {
         let configured = whitespace::configured(self.facts())?;
         let index = self.index_file(index);
         let pairs = self.staged_pairs(&index, Some(base), &[])?;
-        let mut blobs = Blobs {
-            repo: self,
-            index,
-            attributes: None,
-        };
+        let mut blobs = Blobs::new(self, index);
         let pairs = match self.rename_settings(false)? {
             Some(settings) => renames::detected(pairs, &settings, &mut blobs)?,
             None => pairs,

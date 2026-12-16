@@ -277,7 +277,7 @@ pub(crate) fn fetch_cas_to_cache(
         cache_path_with_algorithm(repo, &source.checksum.digest, &source.checksum.algorithm)?;
     let root = cache_root(repo)?;
     fs::create_dir_all(&root).at(&root)?;
-    let temporary = tempfile::NamedTempFile::new_in(&root).at(&root)?;
+    let temporary = crate::git::TemporaryPath::new_in(&root).at(&root)?;
     let fetched = client.get_to_file(&request, temporary.path())?;
     if !matches(&fetched.value)
         || fs::metadata(temporary.path()).at(temporary.path())?.len() != source.size
@@ -3853,7 +3853,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::message("storage path has no parent"))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut file = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     file.write_all(bytes).at(path)?;
     if let Ok(metadata) = fs::metadata(path) {
         file.as_file()
@@ -3873,7 +3873,7 @@ fn atomic_copy(source: &Path, destination: &Path) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::message("storage object has no parent"))?;
     fs::create_dir_all(parent).at(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut file = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     let mut input = fs::File::open(source).at(source)?;
     std::io::copy(&mut input, &mut file).at(destination)?;
     let metadata = fs::metadata(destination)

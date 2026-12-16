@@ -671,10 +671,6 @@ impl Facts {
     }
 }
 
-/// The first release of `git` in which an empty URL of a remote clears the
-/// list of its URLs.
-const CLEARED_URLS: (u32, u32, u32) = (2, 46, 0);
-
 /// The URLs of a remote.
 impl Facts {
     /// Refuses as `git`'s `remote.c` does a key without a value among those
@@ -730,15 +726,12 @@ impl Facts {
             let key = format!("remote.{remote}.{variable}");
             self.all(&key).any(|value| value == Some(&[][..]))
         };
+        // Which Git reads it is not asked: no `git` runs for it.
         if emptied("url") || emptied("pushurl") {
-            let version = crate::process::git_version(common_dir)?;
-            if version < CLEARED_URLS {
-                return super::library::unsupported(format!(
-                    "an empty URL of the remote {remote:?} clears the list since Git 2.46, \
-                     and this Git is {}",
-                    crate::process::git_version_text(version)
-                ));
-            }
+            return super::library::unsupported(format!(
+                "an empty URL of the remote {remote:?}, which clears the list since Git 2.46 \
+                 and is a URL of its own before"
+            ));
         }
         // For each kind of rule the bases in the order in which a rule of
         // that kind first names them, as `git` keeps and walks them.

@@ -271,11 +271,12 @@ impl Storage for S3Client {
         parallel_heads(self, requests)
     }
     fn read_registry(&self, args: &Value) -> Result<Value> {
-        let scratch = tempfile::tempdir().at(std::env::temp_dir())?;
-        let path = scratch.path().join("receipt.json");
-        let response = self.get_to_file(args, &path)?;
-        let input = fs::File::open(&path).at(&path)?;
-        validate_registry_get(&response.value, args, input.metadata().at(&path)?.len())?;
+        let directory = std::env::temp_dir();
+        let received = crate::git::TemporaryPath::new_in(&directory).at(&directory)?;
+        let path = received.path();
+        let response = self.get_to_file(args, path)?;
+        let input = fs::File::open(path).at(path)?;
+        validate_registry_get(&response.value, args, input.metadata().at(path)?.len())?;
         serde_json::from_reader(BufReader::new(input))
             .map_err(|error| message(format!("invalid archive registry JSON: {error}")))
     }
@@ -592,7 +593,7 @@ fn save_journal(path: &Path, journal: &Value) -> Result<()> {
     let mut upgraded = journal.clone();
     upgraded["schema_version"] = crate::policy::ARCHIVE_COPY_JOURNAL_SCHEMA_VERSION.into();
     fs::create_dir_all(parent).at(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     let mut body =
         serde_json::to_vec_pretty(&upgraded).map_err(|error| message(error.to_string()))?;
     body.push(b'\n');

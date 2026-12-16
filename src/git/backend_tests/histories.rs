@@ -23,19 +23,19 @@ fn history(repo: &GitRepo, expect: Expect, tip: &str, base: &str, keep: Changed<
     agree(repo, expect, |repo| repo.history_commits(tip, base, keep))
 }
 
-type Files<'a> = &'a [(&'a str, &'static str, usize)];
+pub(super) type Files<'a> = &'a [(&'a str, &'static str, usize)];
 
 /// A history built commit by commit, each under a short name and with the
 /// files given.
-struct Story<'a> {
-    repo: &'a GitRepo,
-    store: Store<'a>,
-    label: &'static str,
+pub(super) struct Story<'a> {
+    pub(super) repo: &'a GitRepo,
+    pub(super) store: Store<'a>,
+    pub(super) label: &'static str,
     ids: BTreeMap<String, String>,
 }
 
 impl<'a> Story<'a> {
-    fn new(repo: &'a GitRepo, label: &'static str) -> Self {
+    pub(super) fn new(repo: &'a GitRepo, label: &'static str) -> Self {
         Self {
             repo,
             store: Store::new(repo),
@@ -58,7 +58,13 @@ impl<'a> Story<'a> {
 
     /// A commit with the parents given by their ids, stored as it is:
     /// `git commit-tree` drops a parent that is named twice.
-    fn odd(&mut self, name: &str, parents: &[String], time: i64, files: Files<'_>) -> String {
+    pub(super) fn odd(
+        &mut self,
+        name: &str,
+        parents: &[String],
+        time: i64,
+        files: Files<'_>,
+    ) -> String {
         let tree = self.store.tree(&Node::of(files));
         let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
         let message = format!("{} {name}", self.label);
@@ -68,15 +74,21 @@ impl<'a> Story<'a> {
         id
     }
 
-    fn add(&mut self, name: &str, parents: &[&str], time: i64, files: Files<'_>) -> String {
+    pub(super) fn add(
+        &mut self,
+        name: &str,
+        parents: &[&str],
+        time: i64,
+        files: Files<'_>,
+    ) -> String {
         self.node(name, parents, time, &Node::of(files))
     }
 
-    fn id(&self, name: &str) -> &str {
+    pub(super) fn id(&self, name: &str) -> &str {
         &self.ids[name]
     }
 
-    fn name(&self, id: &str) -> &str {
+    pub(super) fn name(&self, id: &str) -> &str {
         let found = self.ids.iter().find(|(_, known)| *known == id);
         found.unwrap_or_else(|| panic!("{}: {id}", self.label)).0
     }
@@ -469,8 +481,8 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
 
         // A submodule that comes and one that goes. `git log` hides both
         // when a `.gitmodules` file of the work tree says `ignore = all`;
-        // the program reads the trees and neither that file nor the
-        // index.
+        // the program reads neither that file nor the index, and refuses
+        // where it finds one.
         let mut links = Story::new(&repo, "links");
         links.add("r", &[], 0, &[("a.dvc", "100644", 0)]);
         let with = [("a.dvc", "100644", 0), ("s.dvc", "160000", 0)];
@@ -483,8 +495,8 @@ fn constructed_changes_of_a_history_are_recorded_the_same() {
         let ignored = "[submodule \"s\"]\n\tpath = s.dvc\n\turl = /nowhere\n\tignore = all\n";
         fs::write(&modules, ignored).unwrap();
         fs::write(repo.root.join(".git/index"), "garbage").unwrap();
-        let shown = history(&repo, hidden, tip, base, POINTERS).unwrap();
-        assert_eq!(links.told(&shown), ["c1:A s.dvc", "c2:D s.dvc"], "{format}");
+        let refused = history(&repo, Expect::Unsupported, tip, base, POINTERS);
+        assert!(refused.is_err(), "{format}");
         fs::remove_file(&modules).unwrap();
         fs::remove_file(repo.root.join(".git/index")).unwrap();
 
@@ -865,5 +877,60 @@ fn random_histories_agree_in_sha1() {
 fn random_histories_agree_in_sha256() {
     if alone!() {
         random_histories("sha256");
+    }
+}
+
+/// Under `core.precomposeUnicode`, which `git init` sets on macOS, `git`
+/// composes the paths of its command line before it matches them, and so
+/// does the program: a decomposed path finds the composed one that the
+/// history and the index hold. Elsewhere neither composes.
+#[test]
+fn decomposed_paths_are_composed_as_git_composes_them() {
+    if !alone!() {
+        return;
+    }
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = init(&directory.path().canonicalize().unwrap(), format);
+        git(&repo, ["config", "core.precomposeUnicode", "true"]);
+        let composed = "d/\u{fc}n\u{ef}.txt";
+        let decomposed = "d/u\u{308}n\u{ef}.txt";
+        fs::create_dir_all(repo.root.join("d")).unwrap();
+        fs::write(repo.root.join(composed), "one\n").unwrap();
+        fs::write(repo.root.join("d/\u{fc}.dvc"), "pointer\n").unwrap();
+        git(&repo, ["add", "-A"]);
+        git(&repo, ["commit", "-q", "-m", "one"]);
+        let first = git(&repo, ["rev-parse", "HEAD"]);
+        fs::write(repo.root.join(composed), "two\n").unwrap();
+        fs::write(repo.root.join("d/\u{fc}.dvc"), "pointer two\n").unwrap();
+        git(&repo, ["commit", "-q", "-am", "two"]);
+        let second = git(&repo, ["rev-parse", "HEAD"]);
+        let composes = cfg!(target_os = "macos");
+
+        let found = agree(&repo, Expect::Same, |side| side.ever_recorded(decomposed)).unwrap();
+        assert_eq!(found, composes, "{format}");
+        let kept = [
+            Changed::Literal(decomposed),
+            Changed::Named("u\u{308}n\u{ef}.txt"),
+            Changed::Ending(&["u\u{308}.dvc"]),
+        ];
+        for keep in kept {
+            let logged = agree(&repo, Expect::Same, |side| side.logged_commits(keep)).unwrap();
+            assert_eq!(!logged.is_empty(), composes, "{format} {keep:?}");
+            let changes = agree(&repo, Expect::Same, |side| {
+                side.tree_changes(&first, &second, keep)
+            })
+            .unwrap();
+            assert_eq!(changes.len(), usize::from(composes), "{format} {keep:?}");
+            history(&repo, Expect::Same, &second, &first, keep).unwrap();
+        }
+        for literal in [false, true] {
+            let pathspecs = [decomposed.to_owned()];
+            let listed = agree(&repo, Expect::Same, |side| {
+                side.staged_entries(None, &pathspecs, literal)
+            })
+            .unwrap();
+            assert_eq!(listed.len(), usize::from(composes), "{format}");
+        }
     }
 }

@@ -76,6 +76,10 @@ use crate::task_rename::{TaskRenameOptions, rename as rename_task};
 use crate::transaction::{Operation, TransactionOptions, execute as transact, task_status};
 
 fn main() {
+    // First, before any lock or temporary file is made: a termination
+    // signal then removes every one that is there before it ends the
+    // program.
+    git::remove_temporary_files_on_termination();
     let parsed = Cli::try_parse();
     // Directory lookups are offline, read-only shell utilities. Even the
     // background update cache must not be created as a side effect.

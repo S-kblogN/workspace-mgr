@@ -17,22 +17,33 @@ They must not read user credentials, contact a real cloud remote, or depend on
 deleting shared remote objects after the test.
 
 Every Git helper of `GitRepo` (`src/git.rs`) has one implementation: it is
-done in the process by the `gix` library (`src/git/library.rs`,
-`src/git/facts.rs`) or it runs the `git` executable, never both. The rules:
+done in the process by the `gix` library (`src/git/library.rs`, the files
+below `src/git/library/`, `src/git/facts.rs`) or it runs the `git`
+executable, never both. Only the remote is a reason to run `git`: fetches,
+ref listings of a remote and pushes. The rules:
 
 - Do not add a second body, a setting, an environment variable or a list
   that chooses between the two, and do not run `git` from a helper that is
   done in the process when the library cannot answer. Where the library
   cannot give the right answer, return `library::unsupported(...)` with the
   name of the setup (the error begins `unsupported Git setup:`), or an
-  ordinary error. If a helper cannot be made right for ordinary
-  repositories, the whole helper runs `git`; say why in
-  `docs/architecture.md` under "Helpers that run `git`".
+  ordinary error. A local helper that cannot be made right for ordinary
+  repositories does not go back to `git` on its own: that is a decision
+  for the maintainers, recorded in `docs/architecture.md` under "Helpers
+  that run `git`", where the packed size of a publication waits for one.
 - Functional equality with `git` is required for ordinary repositories;
   equal error texts are not. A difference that is left goes into "Known
   differences from `git`" in `docs/architecture.md`.
-- `gix` is named only in `src/git/library.rs` and `src/git/facts.rs`, and
-  a value from Git's configuration comes from `Facts`.
+- `gix` is named only in `src/git/library.rs`, the files below
+  `src/git/library/` and `src/git/facts.rs`, and a value from Git's
+  configuration comes from `Facts`.
+- No local work starts `git`. The integration tests in
+  `tests/publication_performance.rs` and `tests/refresh_performance.rs`
+  trace the `git` processes of `plan`, `publish`, `refresh` and the local
+  commands and fail on any but `version`, `fetch`, `ls-remote` and
+  `push`, and `git_runs_for_pushes_and_reads_from_a_remote_alone` in
+  `src/git.rs` fails on a call of a repository's runners in production
+  code that does not push.
 - `git` may be run as an oracle in tests. A helper that is done in the
   process needs a test in `src/git/backend_tests/` that calls the production
   helper through `agree(repo, Expect::Same, ...)`, which compares its answer

@@ -803,7 +803,7 @@ pub(crate) fn save_state(state_dir: &Path, state: &CloudUsageState) -> Result<()
 
 fn write_atomic(parent: &Path, path: &Path, encoded: &[u8]) -> Result<()> {
     fs::create_dir_all(parent).at(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     temporary.write_all(encoded).at(path)?;
     temporary.write_all(b"\n").at(path)?;
     temporary.flush().at(path)?;

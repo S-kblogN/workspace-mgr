@@ -1347,7 +1347,7 @@ pub(crate) fn reset_moved_pointer_cloud_metadata(repo: &GitRepo, pointer: &str) 
     let parent = path
         .parent()
         .ok_or_else(|| Error::message("storage metadata has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).at(parent)?;
+    let mut temporary = crate::git::TemporaryFile::new_in(parent).at(parent)?;
     temporary.write_all(rendered.as_bytes()).at(&path)?;
     temporary.flush().at(&path)?;
     temporary.persist(&path).map_err(|error| Error::Io {
