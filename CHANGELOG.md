@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file. The format
 is based on Keep a Changelog, and this project follows Semantic Versioning.
 
+## [0.8.29] - 2026-12-15
+
+### Changed
+
+- A blob above `core.bigFileThreshold` that nothing converts is written
+  out (`refresh`, `discard`, the preparation of a stored revision) as it
+  is read from its loose file or from a pack entry that is no delta,
+  rather than held in memory, as `git checkout-index` streams it. A
+  delta, and a blob that a filter, the line ends or `ident` change, are
+  read whole, as before.
+
 ## [0.8.28] - 2026-12-15
 
 The history is walked and compared inside the process with the `gix`

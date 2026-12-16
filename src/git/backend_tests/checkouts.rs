@@ -431,3 +431,93 @@ fn an_attributes_file_that_cannot_be_read_is_read_from_the_index() {
     let linked = read(&repo);
     assert_eq!(linked, unreadable);
 }
+
+/// Bytes that do not compress, the same for the same seed.
+fn noise(seed: u64, length: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+/// Blobs larger than `core.bigFileThreshold` that go to the work tree as
+/// they are stored are written as they are read, from their loose files or
+/// from pack entries that are no deltas; a delta, a blob that a conversion
+/// changes and a small blob are read whole. The work tree is the one `git`
+/// writes either way.
+#[test]
+fn big_blobs_are_checked_out_as_git_checks_them_out() {
+    use std::sync::atomic::Ordering;
+    if !alone!() {
+        return;
+    }
+    let streamed = || super::super::library::STREAMED.load(Ordering::SeqCst);
+    for format in ["sha1", "sha256"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let big = noise(1, 40_000);
+        let mut alike = big.clone();
+        alike[20_000] ^= 1;
+        let text = b"a line of text\n".repeat(1_000);
+        let script = noise(2, 20_000);
+        let repo = based(
+            &root,
+            format,
+            "",
+            &[
+                (".gitattributes", b"*.crlf text eol=crlf\n"),
+                ("big.bin", &big),
+                ("d/alike.bin", &alike),
+                ("text.crlf", &text),
+                ("run.sh", &script),
+                ("small.txt", b"small\n"),
+            ],
+        );
+        git(&repo, ["update-index", "--chmod=+x", "run.sh"]);
+        git(&repo, ["commit", "-q", "-m", "executable"]);
+        git(&repo, ["config", "core.bigFileThreshold", "1k"]);
+        let paths = ["big.bin", "d/alike.bin", "text.crlf", "run.sh", "small.txt"];
+        // Each side checks out in a copy of the repository, without them.
+        for path in paths {
+            fs::remove_file(repo.root.join(path)).unwrap();
+        }
+        let checked = |at: &str| {
+            let before = streamed();
+            let (tree, failed) = checked_out(&repo, None, &paths, None, false);
+            assert!(!failed, "{format} {at}");
+            let script = line(&tree, "f run.sh ");
+            assert!(script.starts_with("f run.sh x "), "{format} {at}");
+            streamed() - before
+        };
+
+        // Loose, as `git add` stored them: the three big ones that nothing
+        // converts stream.
+        assert_eq!(checked("loose"), 3, "{format}");
+
+        // Packed, where one of the two alike is a delta of the other.
+        let args = [
+            "-c",
+            "core.bigFileThreshold=512m",
+            "repack",
+            "-a",
+            "-d",
+            "-q",
+            "--window=10",
+            "--depth=10",
+        ];
+        git(&repo, args);
+        git(&repo, ["prune-packed"]);
+        assert_eq!(checked("packed"), 2, "{format}");
+
+        // Where the program does not look for the copies, as beside an
+        // incremental multi-pack index, each blob is read whole.
+        let chain = repo.root.join(".git/objects/pack/multi-pack-index.d");
+        fs::create_dir(&chain).unwrap();
+        assert_eq!(checked("unlocated"), 0, "{format}");
+    }
+}

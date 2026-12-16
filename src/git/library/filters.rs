@@ -172,6 +172,18 @@ struct Conversion {
     driver: Option<Rc<Driver>>,
 }
 
+impl Conversion {
+    /// `classify_conv_attrs`: whether `git` streams the blob through its
+    /// stream filters rather than convert it in memory, as it does where a
+    /// driver has a command or the line ends are left to a guess.
+    fn streamable(&self) -> bool {
+        let filtered = self.driver.as_ref().is_some_and(|driver| {
+            driver.process.is_some() || driver.smudge.is_some() || driver.clean.is_some()
+        });
+        !filtered && !matches!(self.crlf, CrlfAction::Auto | CrlfAction::AutoCrlf)
+    }
+}
+
 /// `struct text_stat`.
 #[derive(Debug, Default, Clone, Copy)]
 struct Stats {
@@ -1397,6 +1409,20 @@ impl Converter<'_> {
         }
     }
 
+    /// Whether the blob of `size` bytes for the work tree's file `path`
+    /// is larger than `core.bigFileThreshold` and goes there as it is
+    /// stored: `git` streams it through its null filter
+    /// (`get_stream_filter_ca`), with no `$Id$` to expand and no line ends
+    /// to convert.
+    pub(in crate::git) fn written_as_read(&mut self, path: &[u8], size: u64) -> Result<bool> {
+        if size <= self.big_file_threshold {
+            return Ok(false);
+        }
+        let conversion = self.conversion(path)?;
+        let converts = conversion.ident || self.output_crlf(conversion.crlf);
+        Ok(conversion.streamable() && !converts)
+    }
+
     /// The content `blob` of the entry `id` for the work tree's file
     /// `path`, as `git checkout-index` writes it. What needs no driver and
     /// no guess at its line ends `git` streams as it reads the blob
@@ -1410,10 +1436,7 @@ impl Converter<'_> {
         id: &gix::oid,
     ) -> Result<Vec<u8>> {
         let conversion = self.conversion(path)?;
-        let filtered = conversion.driver.as_ref().is_some_and(|driver| {
-            driver.process.is_some() || driver.smudge.is_some() || driver.clean.is_some()
-        });
-        if !filtered && !matches!(conversion.crlf, CrlfAction::Auto | CrlfAction::AutoCrlf) {
+        if conversion.streamable() {
             let data = match conversion.ident {
                 true => ident_streamed(&blob, &id.to_hex().to_string()),
                 false => blob,

@@ -608,7 +608,15 @@ How they work:
   smudge filters, converted whole in memory, with the
   attribute files of the work tree and of the index read as Git reads
   them while it writes, so that an attribute file the command replaced is
-  read from the index. A file gets the mode 0777 or 0666 before the umask,
+  read from the index. A blob above `core.bigFileThreshold` that nothing
+  converts (Git's null stream filter: no driver with a command, no line
+  ends left to a guess or converted, no `$Id$`) is written as it is read,
+  from its loose file or from a pack entry that is no delta, as Git
+  streams it (`streaming_write_entry`); where the file cannot be made or
+  the stream breaks off, a file begun goes and the blob is read whole, as
+  Git goes on, and so is a blob whose copy the program does not look for,
+  as beside an incremental multi-pack index, or whose replacement is
+  replaced again. A file gets the mode 0777 or 0666 before the umask,
   as it is executable or not; a link is made as a link, or as a file
   under `core.symlinks=false`. An entry that is missing, unresolved or
   marked to skip the work tree fails the command after the others are
@@ -1001,9 +1009,9 @@ and left:
 - `add_all` writes every new object loose: a file above
   `core.bigFileThreshold` that nothing converts is streamed into a loose
   object, where `git add` streams it into a pack of its own.
-  `checkout_index` converts every blob whole in memory, where Git streams
-  one that only line ends or `ident` change; the files written are the
-  same.
+  `checkout_index` reads whole a blob that only line ends or `ident`
+  change, and a loose blob up to `core.bigFileThreshold`, where Git
+  streams both; the files written are the same.
 - A long-running filter process is closed and waited for once the command
   is done with it, as Git does. One that breaks the protocol is asked to
   end with `SIGTERM`, as Git asks it, and killed if it is still there 2
@@ -1489,7 +1497,8 @@ its walk, `status`, staging, filters, writing files out and linked
 checkouts; 0.8.28 the walks of `git log --all` with Git's simplification
 and the comparison with rename detection, and a handler that removes the
 library's lock files and the program's temporary files on a termination
-signal. With `git` still, by decision: pushes and every read from a
+signal; 0.8.29 the writing out of a big blob that nothing converts as it
+is read, as Git streams it. With `git` still, by decision: pushes and every read from a
 remote; Git's version, which they check before they run and `setup` and
 `doctor` check as well; and the packed size of a publication, which
 estimates what a push stores (see

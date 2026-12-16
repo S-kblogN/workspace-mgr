@@ -23,6 +23,8 @@ mod attributes;
 mod checkout;
 #[cfg(test)]
 pub(in crate::git) use attributes::Value;
+#[cfg(test)]
+pub(in crate::git) use checkout::STREAMED;
 pub(crate) use status::{IgnoredFiles, StatusRequest, UntrackedFiles};
 pub(crate) use temporary::{TemporaryFile, TemporaryPath, remove_temporary_files_on_termination};
 pub(in crate::git) use walk::Untracked;
@@ -37,6 +39,7 @@ mod renames;
 mod sizes;
 mod staged;
 mod status;
+mod streamed;
 mod temporary;
 mod walk;
 mod whitespace;
